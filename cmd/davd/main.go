@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,6 +25,12 @@ import (
 )
 
 const healthcheckTimeout = 5 * time.Second
+
+type serverRuntime struct {
+	options       []server.Option
+	metricsServer *server.MetricsServer
+	workers       []func(context.Context)
+}
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -102,9 +109,50 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 	}()
 
-	srv := server.New(cfg, logger, buildServerOptions(ctx, cfg, localStore, db, masterKey, logger)...)
+	rt := buildServerRuntime(ctx, cfg, localStore, db, masterKey, logger)
+	srv := server.New(cfg, logger, rt.options...)
 
-	if err := srv.Run(ctx); err != nil {
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	var bgWG sync.WaitGroup
+	for _, worker := range rt.workers {
+		bgWG.Go(func() {
+			worker(runCtx)
+		})
+	}
+
+	srvCount := 1
+	if rt.metricsServer != nil {
+		srvCount = 2
+	}
+	errCh := make(chan error, srvCount)
+
+	var srvWG sync.WaitGroup
+	srvWG.Go(func() {
+		defer cancelRun()
+		errCh <- srv.Run(runCtx)
+	})
+	if rt.metricsServer != nil {
+		ms := rt.metricsServer
+		srvWG.Go(func() {
+			defer cancelRun()
+			errCh <- ms.Run(runCtx)
+		})
+	}
+
+	srvWG.Wait()
+	cancelRun()
+	bgWG.Wait()
+	close(errCh)
+
+	var errs []error
+	for err := range errCh {
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
 		logger.Error("server exited with error", "error", err)
 		return 1
 	}

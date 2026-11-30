@@ -114,22 +114,20 @@ func NewRevalidator(
 	return r
 }
 
-// Start runs the hourly background revalidation loop until ctx is cancelled.
-func (r *Revalidator) Start(ctx context.Context) {
-	go func() {
-		ticker := time.NewTicker(RevalidationInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if err := r.RevalidateAll(ctx); err != nil && ctx.Err() == nil {
-					r.logger.Warn("identity revalidation sweep finished with errors", "error", err)
-				}
+// Run executes the hourly background identity revalidation loop until ctx is cancelled.
+func (r *Revalidator) Run(ctx context.Context) {
+	ticker := time.NewTicker(RevalidationInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := r.RevalidateAll(ctx); err != nil && ctx.Err() == nil {
+				r.logger.Warn("identity revalidation sweep finished with errors", "error", err)
 			}
 		}
-	}()
+	}
 }
 
 // RevalidateAll revalidates every enabled user who has at least one active app password.
@@ -148,6 +146,10 @@ func (r *Revalidator) RevalidateAll(ctx context.Context) error {
 		staleCount int64
 	)
 	for _, u := range users {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
 		if u.Disabled || u.DeletedAt != nil {
 			continue
 		}

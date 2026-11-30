@@ -19,7 +19,7 @@ import (
 
 // Test-only HTTP Basic Auth stub compiled exclusively under -tags davdtest for
 // integration and litmus testing. Never included in release binaries.
-func buildServerOptions(_ context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, _ *auth.MasterKey, logger *slog.Logger) []server.Option {
+func buildServerRuntime(_ context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, _ *auth.MasterKey, logger *slog.Logger) serverRuntime {
 	logger.Warn("davdtest build tag active: test-only WebDAV auth stub enabled (NOT FOR PRODUCTION)")
 
 	locks := dav.NewLockManager()
@@ -50,13 +50,15 @@ func buildServerOptions(_ context.Context, cfg *config.Config, localStore *stora
 		davHandler.ServeHTTP(w, r.WithContext(authz.WithPrincipal(r.Context(), principal)))
 	})
 
-	return []server.Option{
-		server.WithReadyCheck("data_dir", server.DirWritableCheck(cfg.DataDir)),
-		server.WithReadyCheck("sqlite", db.Ping),
-		server.WithProtectedResourceMetadata(auth.ProtectedResourceMetadataHandler(cfg.PublicURL, cfg.OIDC.Issuer)),
-		server.WithShutdownHook(func(ctx context.Context) error {
-			return db.FlushCounters(ctx)
-		}),
-		server.WithDAVHandler(stubAuth),
+	return serverRuntime{
+		options: []server.Option{
+			server.WithReadyCheck("data_dir", server.DirWritableCheck(cfg.DataDir)),
+			server.WithReadyCheck("sqlite", db.Ping),
+			server.WithProtectedResourceMetadata(auth.ProtectedResourceMetadataHandler(cfg.PublicURL, cfg.OIDC.Issuer)),
+			server.WithShutdownHook(func(ctx context.Context) error {
+				return db.FlushCounters(ctx)
+			}),
+			server.WithDAVHandler(stubAuth),
+		},
 	}
 }

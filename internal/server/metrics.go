@@ -301,7 +301,13 @@ func (ms *MetricsServer) Run(ctx context.Context) error {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = ms.httpServer.Shutdown(shutdownCtx)
-		return <-errCh
+		var errs []error
+		if err := ms.httpServer.Shutdown(shutdownCtx); err != nil {
+			errs = append(errs, fmt.Errorf("metrics shutdown: %w", err))
+		}
+		if err := <-errCh; err != nil {
+			errs = append(errs, fmt.Errorf("metrics serve: %w", err))
+		}
+		return errors.Join(errs...)
 	}
 }

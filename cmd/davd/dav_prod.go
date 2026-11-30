@@ -15,9 +15,8 @@ import (
 	"github.com/abraham/davd/internal/store"
 )
 
-func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, masterKey *auth.MasterKey, logger *slog.Logger) []server.Option {
+func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, masterKey *auth.MasterKey, logger *slog.Logger) serverRuntime {
 	oidcSvc := auth.NewOIDCService(cfg.OIDC.Issuer.String(), nil, logger)
-	oidcSvc.StartAsync(ctx)
 
 	bearerAuth := auth.NewBearerAuthenticator(
 		oidcSvc,
@@ -43,7 +42,6 @@ func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *sto
 		nil,
 		logger,
 	)
-	revalidator.Start(ctx)
 
 	quotaMgr := storage.NewQuotaManager(cfg.DataDir, db)
 	if users, err := db.ListUsers(ctx); err == nil {
@@ -65,12 +63,13 @@ func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *sto
 		used := sa.UsedBytes
 		quotaMgr.ConfigureAccount("share:"+sh.Name, sh.Quota, &used)
 	}
-	storage.StartReconciler(ctx, localStore, quotaMgr, db.FlushCounters, logger)
-	storage.StartRetentionPurger(ctx, localStore, db, quotaMgr, logger)
 
 	locks := dav.NewLockManager()
 
-	var metrics *server.Metrics
+	var (
+		metrics       *server.Metrics
+		metricsServer *server.MetricsServer
+	)
 	if cfg.MetricsListen != "" {
 		metrics = server.NewMetrics(server.MetricsProviders{
 			ActiveLocks: locks.ActiveLocks,
@@ -87,12 +86,7 @@ func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *sto
 			},
 			QuotaSnapshot: quotaMgr.Snapshot,
 		})
-		ms := server.NewMetricsServer(cfg.MetricsListen, metrics, logger)
-		go func() {
-			if err := ms.Run(ctx); err != nil && ctx.Err() == nil {
-				logger.Error("metrics server exited with error", "error", err)
-			}
-		}()
+		metricsServer = server.NewMetricsServer(cfg.MetricsListen, metrics, logger)
 	}
 
 	portal := auth.NewPortalHandler(
@@ -141,5 +135,21 @@ func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *sto
 	if metrics != nil {
 		opts = append(opts, server.WithMetrics(metrics))
 	}
-	return opts
+
+	workers := []func(context.Context){
+		oidcSvc.Run,
+		revalidator.Run,
+		func(ctx context.Context) {
+			storage.RunReconciler(ctx, localStore, quotaMgr, db.FlushCounters, logger)
+		},
+		func(ctx context.Context) {
+			storage.RunRetentionPurger(ctx, localStore, db, quotaMgr, logger)
+		},
+	}
+
+	return serverRuntime{
+		options:       opts,
+		metricsServer: metricsServer,
+		workers:       workers,
+	}
 }

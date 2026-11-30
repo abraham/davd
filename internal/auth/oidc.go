@@ -107,30 +107,28 @@ func (s *OIDCService) Init(ctx context.Context) error {
 	return nil
 }
 
-// StartAsync runs initial OIDC discovery in the background with exponential backoff
-// until it succeeds once or ctx is cancelled.
-func (s *OIDCService) StartAsync(ctx context.Context) {
-	go func() {
-		delay := oidcRetryInitialDelay
-		for {
-			if err := s.Init(ctx); err == nil {
-				return
-			} else if ctx.Err() != nil {
-				return
-			} else {
-				s.logger.Warn("oidc discovery failed; retrying", "issuer", s.issuer, "retry_in", delay.String(), "error", err)
-			}
-
-			timer := time.NewTimer(delay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return
-			case <-timer.C:
-			}
-			delay = min(delay*2, oidcRetryMaxDelay)
+// Run performs initial OIDC discovery with exponential backoff until it succeeds
+// once or ctx is cancelled.
+func (s *OIDCService) Run(ctx context.Context) {
+	delay := oidcRetryInitialDelay
+	for {
+		if err := s.Init(ctx); err == nil {
+			return
+		} else if ctx.Err() != nil {
+			return
+		} else {
+			s.logger.Warn("oidc discovery failed; retrying", "issuer", s.issuer, "retry_in", delay.String(), "error", err)
 		}
-	}()
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		delay = min(delay*2, oidcRetryMaxDelay)
+	}
 }
 
 // IsReady reports whether initial OIDC discovery and JWKS warm have succeeded.

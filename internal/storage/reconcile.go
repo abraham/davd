@@ -105,25 +105,26 @@ func Reconcile(ctx context.Context, localStore *LocalStore, quotaMgr *QuotaManag
 	return report, nil
 }
 
-// StartReconciler runs an initial startup reconciliation scan and repeats daily until ctx is cancelled (§4.2).
-func StartReconciler(ctx context.Context, localStore *LocalStore, quotaMgr *QuotaManager, flusher func(context.Context) error, logger *slog.Logger) {
-	go func() {
-		if _, err := Reconcile(ctx, localStore, quotaMgr, flusher, logger); err != nil && ctx.Err() == nil {
-			logger.Warn("startup reconciliation failed", "error", err)
-		}
-		ticker := time.NewTicker(ReconcileInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if _, err := Reconcile(ctx, localStore, quotaMgr, flusher, logger); err != nil && ctx.Err() == nil {
-					logger.Warn("daily reconciliation failed", "error", err)
-				}
+// RunReconciler runs an initial startup reconciliation scan and repeats daily until ctx is cancelled (§4.2).
+func RunReconciler(ctx context.Context, localStore *LocalStore, quotaMgr *QuotaManager, flusher func(context.Context) error, logger *slog.Logger) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if _, err := Reconcile(ctx, localStore, quotaMgr, flusher, logger); err != nil && ctx.Err() == nil {
+		logger.Warn("startup reconciliation failed", "error", err)
+	}
+	ticker := time.NewTicker(ReconcileInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := Reconcile(ctx, localStore, quotaMgr, flusher, logger); err != nil && ctx.Err() == nil {
+				logger.Warn("daily reconciliation failed", "error", err)
 			}
 		}
-	}()
+	}
 }
 
 func scanRootUsage(ctx context.Context, rootDir, displayPrefix string) (total int64, nonNFC []string, err error) {

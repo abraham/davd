@@ -61,23 +61,24 @@ func PurgeExpiredDeletedUsers(ctx context.Context, localStore *LocalStore, st st
 	return purged, errors.Join(errs...)
 }
 
-// StartRetentionPurger runs a startup purge check and repeats daily until ctx is cancelled (§4.6).
-func StartRetentionPurger(ctx context.Context, localStore *LocalStore, st store.Store, quotaMgr *QuotaManager, logger *slog.Logger) {
-	go func() {
-		if _, err := PurgeExpiredDeletedUsers(ctx, localStore, st, quotaMgr, time.Now().UTC(), logger); err != nil && ctx.Err() == nil {
-			logger.Warn("startup deleted-user purge failed", "error", err)
-		}
-		ticker := time.NewTicker(ReconcileInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if _, err := PurgeExpiredDeletedUsers(ctx, localStore, st, quotaMgr, time.Now().UTC(), logger); err != nil && ctx.Err() == nil {
-					logger.Warn("daily deleted-user purge failed", "error", err)
-				}
+// RunRetentionPurger runs a startup purge check and repeats daily until ctx is cancelled (§4.6).
+func RunRetentionPurger(ctx context.Context, localStore *LocalStore, st store.Store, quotaMgr *QuotaManager, logger *slog.Logger) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if _, err := PurgeExpiredDeletedUsers(ctx, localStore, st, quotaMgr, time.Now().UTC(), logger); err != nil && ctx.Err() == nil {
+		logger.Warn("startup deleted-user purge failed", "error", err)
+	}
+	ticker := time.NewTicker(ReconcileInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := PurgeExpiredDeletedUsers(ctx, localStore, st, quotaMgr, time.Now().UTC(), logger); err != nil && ctx.Err() == nil {
+				logger.Warn("daily deleted-user purge failed", "error", err)
 			}
 		}
-	}()
+	}
 }

@@ -85,6 +85,14 @@ func WithAccountHandler(h http.Handler) Option {
 	}
 }
 
+// WithProtectedResourceMetadata mounts the RFC 9728 metadata handler at
+// /.well-known/oauth-protected-resource.
+func WithProtectedResourceMetadata(h http.Handler) Option {
+	return func(s *Server) {
+		s.metadataHandler = h
+	}
+}
+
 // Server wraps the chi router and HTTP/1.1 server lifecycle.
 type Server struct {
 	cfg             *config.Config
@@ -97,6 +105,7 @@ type Server struct {
 	shutdownTimeout time.Duration
 	davHandler      http.Handler
 	accountHandler  http.Handler
+	metadataHandler http.Handler
 
 	mu   sync.Mutex
 	addr net.Addr
@@ -126,6 +135,11 @@ func New(cfg *config.Config, logger *slog.Logger, opts ...Option) *Server {
 	// Health endpoints are always reachable locally without RequireHTTPS.
 	r.Get("/healthz", s.handleHealthz)
 	r.Get("/readyz", s.handleReadyz)
+
+	if s.metadataHandler != nil {
+		r.Method(http.MethodGet, "/.well-known/oauth-protected-resource", s.metadataHandler)
+		r.Method(http.MethodHead, "/.well-known/oauth-protected-resource", s.metadataHandler)
+	}
 
 	if s.davHandler != nil {
 		r.Group(func(r chi.Router) {

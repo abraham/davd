@@ -90,7 +90,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 	}()
 
-	srv := server.New(cfg, logger, buildServerOptions(cfg, localStore, db, logger)...)
+	srv := server.New(cfg, logger, buildServerOptions(ctx, cfg, localStore, db, logger)...)
 
 	if err := srv.Run(ctx); err != nil {
 		logger.Error("server exited with error", "error", err)

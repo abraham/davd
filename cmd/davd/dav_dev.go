@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 
+	"github.com/abraham/davd/internal/auth"
 	"github.com/abraham/davd/internal/authz"
 	"github.com/abraham/davd/internal/config"
 	"github.com/abraham/davd/internal/dav"
@@ -18,7 +19,7 @@ import (
 
 // Test-only HTTP Basic Auth stub compiled exclusively under -tags davdtest for
 // integration and litmus testing. Never included in release binaries.
-func buildServerOptions(cfg *config.Config, localStore *storage.LocalStore, db store.Store, logger *slog.Logger) []server.Option {
+func buildServerOptions(_ context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, logger *slog.Logger) []server.Option {
 	logger.Warn("davdtest build tag active: test-only WebDAV auth stub enabled (NOT FOR PRODUCTION)")
 
 	locks := dav.NewLockManager()
@@ -52,6 +53,7 @@ func buildServerOptions(cfg *config.Config, localStore *storage.LocalStore, db s
 	return []server.Option{
 		server.WithReadyCheck("data_dir", server.DirWritableCheck(cfg.DataDir)),
 		server.WithReadyCheck("sqlite", db.Ping),
+		server.WithProtectedResourceMetadata(auth.ProtectedResourceMetadataHandler(cfg.PublicURL, cfg.OIDC.Issuer)),
 		server.WithShutdownHook(func(ctx context.Context) error {
 			return db.FlushCounters(ctx)
 		}),

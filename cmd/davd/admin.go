@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"strings"
 	"text/tabwriter"
@@ -45,6 +46,8 @@ func runAdmin(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return runAdminQuota(ctx, *configPath, rest[1:], stdout, stderr)
 	case "reconcile":
 		return runAdminReconcile(ctx, *configPath, rest[1:], stdout, stderr)
+	case "backup":
+		return runAdminBackup(ctx, *configPath, rest[1:], stdout, stderr)
 	case "rotate-key":
 		return runAdminRotateKey(*configPath, rest[1:], stdout, stderr)
 	default:
@@ -55,11 +58,12 @@ func runAdmin(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 }
 
 func printAdminUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: davd admin [--config PATH] <users|tokens|quota|reconcile|rotate-key> ...")
-	fmt.Fprintln(w, "  users list|show <user-id>|disable <user-id>|enable <user-id>")
+	fmt.Fprintln(w, "usage: davd admin [--config PATH] <users|tokens|quota|reconcile|backup|rotate-key> ...")
+	fmt.Fprintln(w, "  users list|show <user-id>|disable <user-id>|enable <user-id>|delete <user-id>")
 	fmt.Fprintln(w, "  tokens list [--user <user-id>]|revoke <key-id>")
 	fmt.Fprintln(w, "  quota set <user-id> <size|default>")
 	fmt.Fprintln(w, "  reconcile")
+	fmt.Fprintln(w, "  backup <dest-dir>")
 	fmt.Fprintln(w, "  rotate-key")
 }
 
@@ -161,6 +165,23 @@ func runAdminUsers(ctx context.Context, defaultCfg string, args []string, stdout
 		}
 		audit.Log(ctx, auditLog, event, "user_id", pos[0])
 		fmt.Fprintf(stdout, "user %s %sd\n", pos[0], action)
+		return 0
+
+	case "delete":
+		if len(pos) != 1 {
+			fmt.Fprintln(stderr, "usage: davd admin users delete <user-id>")
+			return 2
+		}
+		now := time.Now().UTC()
+		if err := db.MarkUserDeleted(ctx, pos[0], now); err != nil {
+			fmt.Fprintf(stderr, "delete user: %v\n", err)
+			return 1
+		}
+		audit.Log(ctx, auditLog, audit.EventAdminUserDelete,
+			"user_id", pos[0],
+			"purge_after", now.Add(storage.DeletedUserRetention).Format(time.RFC3339),
+		)
+		fmt.Fprintf(stdout, "user %s marked for deletion (will be purged after 30 days; run 'users enable %s' to restore)\n", pos[0], pos[0])
 		return 0
 
 	default:
@@ -383,5 +404,72 @@ func runAdminReconcile(ctx context.Context, defaultCfg string, args []string, st
 	for _, p := range report.NonNFCPaths {
 		fmt.Fprintf(stdout, "non-NFC: %s\n", p)
 	}
+	return 0
+}
+
+func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("davd admin backup", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", defaultCfg, "path to YAML configuration file")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	pos := fs.Args()
+	if len(pos) != 1 || strings.TrimSpace(pos[0]) == "" {
+		fmt.Fprintln(stderr, "usage: davd admin backup [--config PATH] <dest-dir>")
+		return 2
+	}
+	destDir := filepath.Clean(pos[0])
+
+	cfg, db, err := openAdminStore(ctx, *configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "admin backup: %v\n", err)
+		return 1
+	}
+	defer db.Close()
+
+	if err := os.MkdirAll(destDir, 0o700); err != nil {
+		fmt.Fprintf(stderr, "create backup dir %q: %v\n", destDir, err)
+		return 1
+	}
+
+	destDB := filepath.Join(destDir, "davd.db")
+	if _, err := os.Stat(destDB); err == nil {
+		fmt.Fprintf(stderr, "backup destination %q already exists; choose a new directory\n", destDB)
+		return 1
+	}
+	if err := db.Backup(ctx, destDB); err != nil {
+		fmt.Fprintf(stderr, "backup sqlite db: %v\n", err)
+		return 1
+	}
+
+	// Copy davd.key if present (mode 0600).
+	srcKey := filepath.Join(cfg.DataDir, auth.MasterKeyFilename)
+	keyBackedUp := false
+	if keyBytes, err := os.ReadFile(srcKey); err == nil {
+		destKey := filepath.Join(destDir, auth.MasterKeyFilename)
+		if err := os.WriteFile(destKey, keyBytes, 0o600); err != nil {
+			fmt.Fprintf(stderr, "copy master key: %v\n", err)
+			return 1
+		}
+		keyBackedUp = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(stderr, "read master key %q: %v\n", srcKey, err)
+		return 1
+	}
+
+	auditLog := newLogger(stderr)
+	audit.Log(ctx, auditLog, audit.EventAdminBackup,
+		"dest", destDir,
+		"key_backed_up", keyBackedUp,
+	)
+	fmt.Fprintf(stdout, "backup written to %s (davd.db", destDir)
+	if keyBackedUp {
+		fmt.Fprint(stdout, " + davd.key")
+	}
+	fmt.Fprintln(stdout, ")")
 	return 0
 }

@@ -105,7 +105,8 @@ type Store interface {
 	RecordShareUsedBytes(shareName string, usedBytes int64)
 	FlushCounters(ctx context.Context) error
 
-	// Lifecycle
+	// Lifecycle & maintenance
+	Backup(ctx context.Context, destDBPath string) error
 	Ping(ctx context.Context) error
 	Close() error
 }

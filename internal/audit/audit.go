@@ -20,9 +20,12 @@ const (
 	EventReconcileCompleted       = "reconcile_completed"
 	EventAdminUserDisable         = "admin_user_disable"
 	EventAdminUserEnable          = "admin_user_enable"
+	EventAdminUserDelete          = "admin_user_delete"
+	EventUserPurged               = "user_purged"
 	EventAdminQuotaSet            = "admin_quota_set"
 	EventAdminTokenRevoke         = "admin_token_revoke"
 	EventAdminReconcile           = "admin_reconcile"
+	EventAdminBackup              = "admin_backup"
 	EventAdminRotateKey           = "admin_rotate_key"
 )
 

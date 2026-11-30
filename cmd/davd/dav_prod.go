@@ -66,6 +66,7 @@ func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *sto
 		quotaMgr.ConfigureAccount("share:"+sh.Name, sh.Quota, &used)
 	}
 	storage.StartReconciler(ctx, localStore, quotaMgr, db.FlushCounters, logger)
+	storage.StartRetentionPurger(ctx, localStore, db, quotaMgr, logger)
 
 	locks := dav.NewLockManager()
 

@@ -11,10 +11,12 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/abraham/davd/internal/storage"
+	"github.com/abraham/davd/internal/store"
 )
 
 func TestQuotaConcurrentOverwritesSettleExactly(t *testing.T) {
@@ -187,4 +189,59 @@ func TestReconcileHealsDriftAndReportsNonNFC(t *testing.T) {
 		}
 	}
 	_ = fmt.Sprintf("%v", report.NonNFCPaths)
+}
+
+func TestPurgeExpiredDeletedUsers30DayRetention(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	localStore := storage.NewLocalStore(dataDir)
+	if _, err := localStore.Init(); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	db, err := store.OpenSQLite(ctx, filepath.Join(dataDir, "davd.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer db.Close()
+
+	now := time.Date(2026, 11, 29, 21, 0, 0, 0, time.UTC)
+
+	// User 1: deleted 31 days ago -> MUST be purged (home dir + DB row + tokens).
+	uOld, _ := db.EnsureUser(ctx, store.UserIdentity{Issuer: "https://auth.example.com/", Subject: "old-del"})
+	_ = db.MarkUserDeleted(ctx, uOld.ID, now.Add(-31*24*time.Hour))
+	oldHome := filepath.Join(dataDir, "users", uOld.ID)
+	_ = os.MkdirAll(oldHome, 0o700)
+	_ = os.WriteFile(filepath.Join(oldHome, "secret.txt"), []byte("bye"), 0o600)
+
+	// User 2: deleted 15 days ago -> MUST be retained (< 30-day retention).
+	uRecent, _ := db.EnsureUser(ctx, store.UserIdentity{Issuer: "https://auth.example.com/", Subject: "recent-del"})
+	_ = db.MarkUserDeleted(ctx, uRecent.ID, now.Add(-15*24*time.Hour))
+	recentHome := filepath.Join(dataDir, "users", uRecent.ID)
+	_ = os.MkdirAll(recentHome, 0o700)
+	_ = os.WriteFile(filepath.Join(recentHome, "keep.txt"), []byte("stay"), 0o600)
+
+	qm := storage.NewQuotaManager(dataDir, db)
+	purged, err := storage.PurgeExpiredDeletedUsers(ctx, localStore, db, qm, now, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatalf("PurgeExpiredDeletedUsers: %v", err)
+	}
+	if purged != 1 {
+		t.Fatalf("purged = %d, want 1", purged)
+	}
+
+	// Old user's home dir and DB row must be gone.
+	if _, err := os.Stat(oldHome); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected old user home dir removed, stat err = %v", err)
+	}
+	if _, err := db.GetUser(ctx, uOld.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("expected old user row purged, err = %v", err)
+	}
+
+	// Recent deleted user must still exist for restoration.
+	if _, err := os.Stat(filepath.Join(recentHome, "keep.txt")); err != nil {
+		t.Errorf("recent deleted user's files were prematurely removed: %v", err)
+	}
+	if _, err := db.GetUser(ctx, uRecent.ID); err != nil {
+		t.Errorf("recent deleted user row was prematurely purged: %v", err)
+	}
 }

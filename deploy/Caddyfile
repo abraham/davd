@@ -1,0 +1,8 @@
+dav.example.com {
+	reverse_proxy davd:8080 {
+		# Disable response buffering for constant-memory streaming transfers.
+		flush_interval -1
+		header_up Host {http.request.host}
+		header_up X-Forwarded-Proto {http.request.scheme}
+	}
+}

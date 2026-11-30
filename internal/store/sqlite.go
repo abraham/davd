@@ -204,6 +204,25 @@ func (s *SQLiteStore) flushLoop(interval time.Duration) {
 	}
 }
 
+// Backup flushes pending counters and writes a consistent online SQLite snapshot
+// to destDBPath via VACUUM INTO (§4.6). destDBPath must not already exist.
+func (s *SQLiteStore) Backup(ctx context.Context, destDBPath string) error {
+	if strings.TrimSpace(destDBPath) == "" {
+		return fmt.Errorf("%w: backup destination path is required", ErrInvalidInput)
+	}
+	absDest, err := filepath.Abs(destDBPath)
+	if err != nil {
+		return fmt.Errorf("resolve backup path %q: %w", destDBPath, err)
+	}
+	if err := s.FlushCounters(ctx); err != nil {
+		return fmt.Errorf("flush counters before backup: %w", err)
+	}
+	if _, err := s.writer.ExecContext(ctx, `VACUUM INTO ?`, absDest); err != nil {
+		return fmt.Errorf("sqlite VACUUM INTO %q: %w", absDest, err)
+	}
+	return nil
+}
+
 // Ping verifies both reader and writer SQLite connections are healthy.
 func (s *SQLiteStore) Ping(ctx context.Context) error {
 	if err := s.reader.PingContext(ctx); err != nil {

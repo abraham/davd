@@ -1,0 +1,55 @@
+services:
+  davd:
+    image: ghcr.io/abraham/davd:latest
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 35s
+    volumes:
+      - davd_data:/data
+      - ./config.yaml:/etc/davd/config.yaml:ro
+    secrets:
+      - davd_oidc_secret
+    healthcheck:
+      test: ["CMD", "/davd", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 5s
+      retries: 3
+    networks:
+      - davd_internal
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      davd:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - davd_internal
+
+secrets:
+  davd_oidc_secret:
+    file: ./davd_oidc_secret
+
+volumes:
+  davd_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  davd_internal:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.30.0.0/24

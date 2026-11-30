@@ -159,3 +159,132 @@ func TestAdminUsersTokensAndRotateKey(t *testing.T) {
 		t.Errorf("expected audit=true log on rotate-key: %s", errBuf.String())
 	}
 }
+
+func TestBackupRestoreDrillAndUserDeleteRestore(t *testing.T) {
+	cfgPath := writeMinimalConfig(t, "127.0.0.1:0")
+	dataDir := filepath.Join(filepath.Dir(cfgPath), "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatalf("mkdir dataDir: %v", err)
+	}
+
+	ctx := context.Background()
+	mk, _, err := auth.LoadOrCreateMasterKey(dataDir)
+	if err != nil {
+		t.Fatalf("LoadOrCreateMasterKey: %v", err)
+	}
+
+	db, err := store.OpenSQLite(ctx, filepath.Join(dataDir, "davd.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	u, err := db.EnsureUser(ctx, store.UserIdentity{
+		Issuer:      "https://auth.example.com/application/o/davd/",
+		Subject:     "sub-backup",
+		DisplayName: "Backup User",
+		Email:       "backup@example.com",
+	})
+	if err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+	_ = db.UpdateUserIdentity(ctx, u.ID, []string{"dav-users"}, time.Now().UTC(), nil)
+
+	appSvc := auth.NewAppPasswordService(db, mk, "dav-users")
+	plaintext, _, err := appSvc.Mint(ctx, auth.MintAppPasswordRequest{
+		UserID:     u.ID,
+		Name:       "BackupDevice",
+		ExpiryDays: 90,
+	})
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	_ = db.Close()
+
+	// Create a user file on disk.
+	userFileDir := filepath.Join(dataDir, "users", u.ID)
+	_ = os.MkdirAll(userFileDir, 0o700)
+	_ = os.WriteFile(filepath.Join(userFileDir, "important.txt"), []byte("critical-payload"), 0o600)
+
+	// 1. Run davd admin backup <dest>.
+	backupDir := filepath.Join(t.TempDir(), "snap1")
+	var out, errBuf bytes.Buffer
+	if code := run(ctx, []string{"admin", "--config", cfgPath, "backup", backupDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("admin backup exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), `"audit":true`) {
+		t.Errorf("expected audit=true on backup: %s", errBuf.String())
+	}
+
+	// Verify backup artifacts (davd.db + davd.key with mode 0600).
+	if _, err := os.Stat(filepath.Join(backupDir, "davd.db")); err != nil {
+		t.Fatalf("backup missing davd.db: %v", err)
+	}
+	keyInfo, err := os.Stat(filepath.Join(backupDir, auth.MasterKeyFilename))
+	if err != nil {
+		t.Fatalf("backup missing davd.key: %v", err)
+	}
+	if keyInfo.Mode().Perm() != 0o600 {
+		t.Errorf("backup davd.key mode = %o, want 0600", keyInfo.Mode().Perm())
+	}
+
+	// 2. Restore drill into a brand new data_dir (restoring davd.db + davd.key + files).
+	restoreCfg := writeMinimalConfig(t, "127.0.0.1:0")
+	restoreDataDir := filepath.Join(filepath.Dir(restoreCfg), "data")
+	_ = os.MkdirAll(filepath.Join(restoreDataDir, "users", u.ID), 0o700)
+
+	dbBytes, _ := os.ReadFile(filepath.Join(backupDir, "davd.db"))
+	keyBytes, _ := os.ReadFile(filepath.Join(backupDir, auth.MasterKeyFilename))
+	_ = os.WriteFile(filepath.Join(restoreDataDir, "davd.db"), dbBytes, 0o600)
+	_ = os.WriteFile(filepath.Join(restoreDataDir, auth.MasterKeyFilename), keyBytes, 0o600)
+	_ = os.WriteFile(filepath.Join(restoreDataDir, "users", u.ID, "important.txt"), []byte("critical-payload"), 0o600)
+
+	// Reconcile restored data_dir and verify quota healed + app password still verifies!
+	out.Reset()
+	errBuf.Reset()
+	if code := run(ctx, []string{"admin", "--config", restoreCfg, "reconcile"}, &out, &errBuf); code != 0 {
+		t.Fatalf("restore reconcile exit=%d stderr=%s", code, errBuf.String())
+	}
+
+	restoredMK, _, err := auth.LoadOrCreateMasterKey(restoreDataDir)
+	if err != nil {
+		t.Fatalf("LoadOrCreateMasterKey restored: %v", err)
+	}
+	restoredDB, err := store.OpenSQLite(ctx, filepath.Join(restoreDataDir, "davd.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite restored: %v", err)
+	}
+	defer restoredDB.Close()
+
+	restoredUser, err := restoredDB.GetUser(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("GetUser restored: %v", err)
+	}
+	if restoredUser.UsedBytes != int64(len("critical-payload")) {
+		t.Errorf("restored used_bytes = %d, want %d", restoredUser.UsedBytes, len("critical-payload"))
+	}
+	restoredAppSvc := auth.NewAppPasswordService(restoredDB, restoredMK, "dav-users")
+	if _, err := restoredAppSvc.AuthenticateBasic(ctx, "backup@example.com", plaintext); err != nil {
+		t.Fatalf("app password failed after backup restore: %v", err)
+	}
+
+	// 3. davd admin users delete disables & revokes tokens immediately; users enable restores before 30 days.
+	out.Reset()
+	errBuf.Reset()
+	if code := run(ctx, []string{"admin", "--config", restoreCfg, "users", "delete", u.ID}, &out, &errBuf); code != 0 {
+		t.Fatalf("admin users delete exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), `"audit":true`) {
+		t.Errorf("expected audit=true on users delete: %s", errBuf.String())
+	}
+	deletedUser, _ := restoredDB.GetUser(ctx, u.ID)
+	if !deletedUser.Disabled || deletedUser.DeletedAt == nil {
+		t.Fatalf("expected user disabled + deleted_at set, got %+v", deletedUser)
+	}
+	// Restore via users enable.
+	if code := run(ctx, []string{"admin", "--config", restoreCfg, "users", "enable", u.ID}, &out, &errBuf); code != 0 {
+		t.Fatalf("admin users enable restore exit=%d", code)
+	}
+	enabledUser, _ := restoredDB.GetUser(ctx, u.ID)
+	if enabledUser.Disabled || enabledUser.DeletedAt != nil {
+		t.Errorf("expected user restored (enabled + deleted_at nil), got %+v", enabledUser)
+	}
+}

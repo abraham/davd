@@ -1,0 +1,16 @@
+.git
+.github
+.DS_Store
+scratch/
+deploy/
+tests/
+*.test
+*.out
+coverage.txt
+*.coverprofile
+*.db
+*.db-wal
+*.db-shm
+davd.key
+*.sock
+/davd

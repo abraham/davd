@@ -1,0 +1,29 @@
+# Minimal production configuration for davd.
+# Unknown keys, missing required keys, or invalid values abort startup.
+
+public_url: https://dav.example.com
+
+# Default: 127.0.0.1:8080 (or unix:/run/davd/davd.sock).
+# In deploy/docker-compose.yml, set listen: 0.0.0.0:8080 and scope trusted_proxies
+# to the internal compose network CIDR (172.30.0.0/24).
+listen: 127.0.0.1:8080
+data_dir: /data
+trusted_proxies:
+  - 127.0.0.1/32
+  - ::1/128
+
+oidc:
+  issuer: https://auth.example.com/application/o/davd/
+  client_id: davd
+  client_secret_file: /run/secrets/davd_oidc_secret
+
+# Optional settings (uncomment as needed):
+# required_group: dav-users
+# default_quota: 50GiB
+# metrics_listen: 127.0.0.1:9090
+# shares:
+#   - name: team
+#     quota: 500GiB
+#     access:
+#       engineering: write
+#       design: read

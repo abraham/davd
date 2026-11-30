@@ -1,0 +1,418 @@
+package dav
+
+import (
+	"context"
+	"encoding/xml"
+	"errors"
+	"io"
+	iofs "io/fs"
+	"net/http"
+	"os"
+	"path"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/abraham/davd/internal/dav/webdav"
+	"github.com/abraham/davd/internal/storage"
+)
+
+// Mount binds a virtual path prefix (e.g., "/home" or "/shared/team") to a storage.UserFS.
+type Mount struct {
+	Prefix   string
+	RootKey  string
+	FS       storage.UserFS
+	ReadOnly bool
+}
+
+// CompositeFS routes WebDAV filesystem operations across virtual top-level collections
+// ("/" and "/shared") and mounted storage.UserFS roots ("/home", "/shared/<name>").
+type CompositeFS struct {
+	mounts       []Mount
+	hasShares    bool
+	shareNames   []string
+	virtualMtime time.Time
+}
+
+var (
+	_ webdav.FileSystem          = (*CompositeFS)(nil)
+	_ webdav.FileInfoWrapper     = (*CompositeFS)(nil)
+	_ webdav.StagedFileSystem    = (*CompositeFS)(nil)
+	_ webdav.DeadPropsFileSystem = (*CompositeFS)(nil)
+)
+
+// NewCompositeFS builds a CompositeFS from the request's mounted roots.
+func NewCompositeFS(mounts []Mount) *CompositeFS {
+	cleaned := make([]Mount, len(mounts))
+	var shareNames []string
+	for i, m := range mounts {
+		m.Prefix = cleanMountPath(m.Prefix)
+		cleaned[i] = m
+		if strings.HasPrefix(m.Prefix, "/shared/") {
+			name := strings.TrimPrefix(m.Prefix, "/shared/")
+			if name != "" && !strings.Contains(name, "/") {
+				shareNames = append(shareNames, name)
+			}
+		}
+	}
+	slices.Sort(shareNames)
+	return &CompositeFS{
+		mounts:       cleaned,
+		hasShares:    len(shareNames) > 0,
+		shareNames:   shareNames,
+		virtualMtime: time.Unix(0, 0).UTC(),
+	}
+}
+
+func (c *CompositeFS) resolve(name string) (mount *Mount, rel string, ok bool) {
+	clean := cleanMountPath(storage.NormalizePath(name))
+	for i := range c.mounts {
+		m := &c.mounts[i]
+		if clean == m.Prefix {
+			return m, "/", true
+		}
+		if strings.HasPrefix(clean, m.Prefix+"/") {
+			return m, strings.TrimPrefix(clean, m.Prefix), true
+		}
+	}
+	return nil, "", false
+}
+
+func (c *CompositeFS) isVirtualDir(name string) (string, bool) {
+	clean := cleanMountPath(storage.NormalizePath(name))
+	if clean == "/" {
+		return "/", true
+	}
+	if clean == "/shared" && c.hasShares {
+		return "/shared", true
+	}
+	return "", false
+}
+
+// WrapFileInfo attaches ETag and ContentType to raw os.FileInfo from bare *os.File handles.
+// Values already implementing ETager and ContentTyper (such as statFileInfo from ReadDir)
+// are returned directly without allocating another wrapper.
+func (c *CompositeFS) WrapFileInfo(fi os.FileInfo) os.FileInfo {
+	if fi == nil {
+		return nil
+	}
+	if _, ok := fi.(webdav.ETager); ok {
+		if _, ok := fi.(webdav.ContentTyper); ok {
+			return fi
+		}
+	}
+	return storage.WrapFileInfo(fi)
+}
+
+func (c *CompositeFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	if vpath, ok := c.isVirtualDir(name); ok {
+		base := "/"
+		if vpath != "/" {
+			base = path.Base(vpath)
+		}
+		return &virtualDirInfo{name: base, modTime: c.virtualMtime}, nil
+	}
+	m, rel, ok := c.resolve(name)
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	fi, err := m.FS.Stat(ctx, rel)
+	if err != nil {
+		return nil, mapStorageErr(err)
+	}
+	if rel == "/" {
+		return storage.WrapFileInfoNamed(fi, path.Base(m.Prefix)), nil
+	}
+	return fi, nil
+}
+
+func (c *CompositeFS) OpenFile(ctx context.Context, name string, flag int, _ os.FileMode) (webdav.File, error) {
+	if flag&(os.O_WRONLY|os.O_RDWR|os.O_CREATE|os.O_TRUNC|os.O_APPEND) != 0 {
+		// Writes must go through StageWrite; OpenFile is read-only.
+		return nil, webdav.ErrForbidden
+	}
+
+	if vpath, ok := c.isVirtualDir(name); ok {
+		return c.openVirtualDir(vpath), nil
+	}
+
+	m, rel, ok := c.resolve(name)
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	rf, err := m.FS.OpenRead(ctx, rel)
+	if err != nil {
+		return nil, mapStorageErr(err)
+	}
+	// Preserve bare *os.File directly so net/http uses zero-copy sendfile!
+	if f, isOSFile := rf.(*os.File); isOSFile {
+		return f, nil
+	}
+	nameOverride := ""
+	if rel == "/" {
+		nameOverride = path.Base(m.Prefix)
+	}
+	return &readDirFileAdapter{ReadFile: rf, nameOverride: nameOverride}, nil
+}
+
+func (c *CompositeFS) StageWrite(ctx context.Context, name string) (webdav.StagedWriter, error) {
+	if _, ok := c.isVirtualDir(name); ok {
+		return nil, webdav.ErrMethodNotAllowed
+	}
+	m, rel, ok := c.resolve(name)
+	if !ok {
+		return nil, webdav.ErrForbidden
+	}
+	if m.ReadOnly {
+		return nil, webdav.ErrForbidden
+	}
+	if rel == "/" {
+		return nil, webdav.ErrMethodNotAllowed
+	}
+	u, err := m.FS.StageWrite(ctx, rel)
+	if err != nil {
+		return nil, mapStorageErr(err)
+	}
+	return &stagedWriterAdapter{StagedUpload: u}, nil
+}
+
+func (c *CompositeFS) Mkdir(ctx context.Context, name string, _ os.FileMode) error {
+	if _, ok := c.isVirtualDir(name); ok {
+		return webdav.ErrMethodNotAllowed
+	}
+	m, rel, ok := c.resolve(name)
+	if !ok {
+		return webdav.ErrForbidden
+	}
+	if m.ReadOnly {
+		return webdav.ErrForbidden
+	}
+	if rel == "/" {
+		return webdav.ErrMethodNotAllowed
+	}
+	return mapStorageErr(m.FS.Mkdir(ctx, rel))
+}
+
+func (c *CompositeFS) RemoveAll(ctx context.Context, name string) error {
+	if _, ok := c.isVirtualDir(name); ok {
+		return webdav.ErrForbidden
+	}
+	m, rel, ok := c.resolve(name)
+	if !ok {
+		return os.ErrNotExist
+	}
+	if m.ReadOnly || rel == "/" {
+		return webdav.ErrForbidden
+	}
+	return mapStorageErr(m.FS.RemoveAll(ctx, rel))
+}
+
+func (c *CompositeFS) Rename(ctx context.Context, oldName, newName string) error {
+	if _, ok := c.isVirtualDir(oldName); ok {
+		return webdav.ErrForbidden
+	}
+	if _, ok := c.isVirtualDir(newName); ok {
+		return webdav.ErrForbidden
+	}
+	srcMount, srcRel, ok := c.resolve(oldName)
+	if !ok {
+		return os.ErrNotExist
+	}
+	dstMount, dstRel, ok := c.resolve(newName)
+	if !ok {
+		return webdav.ErrForbidden
+	}
+	if srcMount.ReadOnly || dstMount.ReadOnly || srcRel == "/" || dstRel == "/" {
+		return webdav.ErrForbidden
+	}
+	if srcMount.RootKey != dstMount.RootKey {
+		return webdav.ErrCrossMount
+	}
+	return mapStorageErr(srcMount.FS.Rename(ctx, srcRel, dstRel))
+}
+
+func (c *CompositeFS) DeadProps(ctx context.Context, name string) (map[xml.Name]webdav.Property, error) {
+	if _, ok := c.isVirtualDir(name); ok {
+		return nil, nil
+	}
+	m, rel, ok := c.resolve(name)
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	raw, err := m.FS.DeadProps(ctx, rel)
+	if err != nil {
+		return nil, mapStorageErr(err)
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	out := make(map[xml.Name]webdav.Property, len(raw))
+	for k, v := range raw {
+		out[k] = webdav.Property{
+			XMLName:  v.XMLName,
+			Lang:     v.Lang,
+			InnerXML: v.InnerXML,
+		}
+	}
+	return out, nil
+}
+
+func (c *CompositeFS) PatchDeadProps(ctx context.Context, name string, patches []webdav.Proppatch) ([]webdav.Propstat, error) {
+	if _, ok := c.isVirtualDir(name); ok {
+		return nil, webdav.ErrForbidden
+	}
+	m, rel, ok := c.resolve(name)
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	if m.ReadOnly {
+		return nil, webdav.ErrForbidden
+	}
+
+	var storagePatches []storage.DeadPropPatch
+	var resultProps []webdav.Property
+	for _, p := range patches {
+		for _, prop := range p.Props {
+			storagePatches = append(storagePatches, storage.DeadPropPatch{
+				Remove: p.Remove,
+				Prop: storage.DeadProp{
+					XMLName:  prop.XMLName,
+					Lang:     prop.Lang,
+					InnerXML: prop.InnerXML,
+				},
+			})
+			resultProps = append(resultProps, webdav.Property{XMLName: prop.XMLName})
+		}
+	}
+	if err := m.FS.PatchDeadProps(ctx, rel, storagePatches); err != nil {
+		return nil, mapStorageErr(err)
+	}
+	return []webdav.Propstat{{
+		Status: http.StatusOK,
+		Props:  resultProps,
+	}}, nil
+}
+
+func (c *CompositeFS) openVirtualDir(vpath string) webdav.File {
+	var children []os.FileInfo
+	switch vpath {
+	case "/":
+		for _, m := range c.mounts {
+			if m.Prefix == "/home" {
+				children = append(children, &virtualDirInfo{name: "home", modTime: c.virtualMtime})
+				break
+			}
+		}
+		if c.hasShares {
+			children = append(children, &virtualDirInfo{name: "shared", modTime: c.virtualMtime})
+		}
+	case "/shared":
+		for _, name := range c.shareNames {
+			children = append(children, &virtualDirInfo{name: name, modTime: c.virtualMtime})
+		}
+	}
+	name := "/"
+	if vpath != "/" {
+		name = path.Base(vpath)
+	}
+	return &virtualDirFile{
+		info:     &virtualDirInfo{name: name, modTime: c.virtualMtime},
+		children: children,
+	}
+}
+
+func mapStorageErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, storage.ErrDeadPropsTooLarge):
+		return fmtErrWrap(webdav.ErrInsufficientStorage, err)
+	case errors.Is(err, storage.ErrIsDir):
+		return fmtErrWrap(webdav.ErrMethodNotAllowed, err)
+	case errors.Is(err, storage.ErrSymlink),
+		errors.Is(err, storage.ErrForbiddenPath),
+		errors.Is(err, storage.ErrPathTraversal):
+		return fmtErrWrap(webdav.ErrForbidden, err)
+	default:
+		return err
+	}
+}
+
+func fmtErrWrap(sentinel, cause error) error {
+	return errors.Join(sentinel, cause)
+}
+
+type stagedWriterAdapter struct {
+	storage.StagedUpload
+}
+
+func (s *stagedWriterAdapter) Commit() (os.FileInfo, bool, error) {
+	fi, existed, err := s.StagedUpload.Commit()
+	if err != nil {
+		return nil, existed, mapStorageErr(err)
+	}
+	return fi, existed, nil
+}
+
+// readDirFileAdapter adapts a directory storage.ReadFile to webdav.File and fs.ReadDirFile.
+type readDirFileAdapter struct {
+	storage.ReadFile
+	nameOverride string
+}
+
+func (d *readDirFileAdapter) Write([]byte) (int, error) {
+	return 0, webdav.ErrForbidden
+}
+
+func (d *readDirFileAdapter) Stat() (os.FileInfo, error) {
+	fi, err := d.ReadFile.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if d.nameOverride != "" {
+		return storage.WrapFileInfoNamed(fi, d.nameOverride), nil
+	}
+	return storage.WrapFileInfo(fi), nil
+}
+
+// Ensure readDirFileAdapter satisfies fs.ReadDirFile so walkFS takes the batched ReadDir fast path.
+var _ iofs.ReadDirFile = (*readDirFileAdapter)(nil)
+
+type virtualDirInfo struct {
+	name    string
+	modTime time.Time
+}
+
+func (v *virtualDirInfo) Name() string       { return v.name }
+func (v *virtualDirInfo) Size() int64        { return 0 }
+func (v *virtualDirInfo) Mode() os.FileMode  { return os.ModeDir | 0o555 }
+func (v *virtualDirInfo) ModTime() time.Time { return v.modTime }
+func (v *virtualDirInfo) IsDir() bool        { return true }
+func (v *virtualDirInfo) Sys() any           { return nil }
+
+type virtualDirFile struct {
+	info     *virtualDirInfo
+	children []os.FileInfo
+	pos      int
+}
+
+func (v *virtualDirFile) Close() error                   { return nil }
+func (v *virtualDirFile) Read([]byte) (int, error)       { return 0, io.EOF }
+func (v *virtualDirFile) Write([]byte) (int, error)      { return 0, webdav.ErrForbidden }
+func (v *virtualDirFile) Seek(int64, int) (int64, error) { return 0, os.ErrInvalid }
+func (v *virtualDirFile) Stat() (os.FileInfo, error)     { return v.info, nil }
+func (v *virtualDirFile) Readdir(count int) ([]os.FileInfo, error) {
+	if count <= 0 {
+		out := v.children[v.pos:]
+		v.pos = len(v.children)
+		return out, nil
+	}
+	if v.pos >= len(v.children) {
+		return nil, io.EOF
+	}
+	end := min(v.pos+count, len(v.children))
+	out := v.children[v.pos:end]
+	v.pos = end
+	return out, nil
+}

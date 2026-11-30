@@ -1,0 +1,657 @@
+package dav_test
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/abraham/davd/internal/config"
+	"github.com/abraham/davd/internal/dav"
+	"github.com/abraham/davd/internal/server"
+	"github.com/abraham/davd/internal/storage"
+)
+
+func setupDAVEnv(t *testing.T, opts ...dav.HandlerOption) (*dav.Handler, *storage.LocalStore, *dav.LockManager) {
+	t.Helper()
+	dataDir := t.TempDir()
+	store := storage.NewLocalStore(dataDir)
+	if _, err := store.Init(); err != nil {
+		t.Fatalf("LocalStore.Init: %v", err)
+	}
+	locks := dav.NewLockManager()
+	pubURL, _ := url.Parse("https://dav.example.com")
+
+	resolver := func(r *http.Request) (*dav.RequestMounts, error) {
+		user := r.Header.Get("X-Test-User")
+		if user == "" {
+			user = "alice"
+		}
+		homeFS, err := store.OpenUser(user)
+		if err != nil {
+			return nil, err
+		}
+		mounts := []dav.Mount{{
+			Prefix:  "/home",
+			RootKey: "user:" + user,
+			FS:      homeFS,
+		}}
+		closers := []io.Closer{homeFS}
+		if r.Header.Get("X-Test-Share") == "team" {
+			shFS, err := store.OpenShare("team")
+			if err != nil {
+				_ = homeFS.Close()
+				return nil, err
+			}
+			mounts = append(mounts, dav.Mount{
+				Prefix:  "/shared/team",
+				RootKey: "share:team",
+				FS:      shFS,
+			})
+			closers = append(closers, shFS)
+		}
+		return &dav.RequestMounts{
+			PrincipalID: user,
+			Mounts:      mounts,
+			Close: func() error {
+				var errs []error
+				for _, c := range closers {
+					errs = append(errs, c.Close())
+				}
+				return errors.Join(errs...)
+			},
+		}, nil
+	}
+
+	h := dav.NewHandler(pubURL, locks, resolver, slog.New(slog.NewJSONHandler(io.Discard, nil)), opts...)
+	return h, store, locks
+}
+
+func doReq(h http.Handler, method, target string, body io.Reader, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(method, target, body)
+	req.Host = "127.0.0.1:8080" // Simulate proxy-rewritten Host header.
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestVirtualRootAndOptionsAndPostRejected(t *testing.T) {
+	h, _, _ := setupDAVEnv(t)
+
+	// POST rejected with 405.
+	rec := doReq(h, http.MethodPost, "/dav/home/a.txt", strings.NewReader("x"), nil)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("POST status = %d, want 405", rec.Code)
+	}
+
+	// OPTIONS advertises DAV: 1, 2 and MS-Author-Via: DAV and never lists POST.
+	rec = doReq(h, http.MethodOptions, "/dav/home/", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("OPTIONS status = %d, want 200", rec.Code)
+	}
+	if rec.Header().Get("DAV") != "1, 2" {
+		t.Errorf("DAV = %q, want 1, 2", rec.Header().Get("DAV"))
+	}
+	if rec.Header().Get("MS-Author-Via") != "DAV" {
+		t.Errorf("MS-Author-Via = %q, want DAV", rec.Header().Get("MS-Author-Via"))
+	}
+	if strings.Contains(rec.Header().Get("Allow"), "POST") {
+		t.Errorf("Allow header should not include POST: %q", rec.Header().Get("Allow"))
+	}
+
+	// Virtual /dav/ lists home/ (and shared/ when shares mounted).
+	rec = doReq(h, "PROPFIND", "/dav/", nil, map[string]string{"Depth": "1", "X-Test-Share": "team"})
+	if rec.Code != 207 {
+		t.Fatalf("PROPFIND /dav/ status = %d, want 207: %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "/dav/home/") || !strings.Contains(body, "/dav/shared/") {
+		t.Errorf("expected /dav/home/ and /dav/shared/ in listing: %s", body)
+	}
+
+	// Cannot DELETE or PUT on virtual root or home mount root.
+	if rec := doReq(h, http.MethodDelete, "/dav/home", nil, nil); rec.Code != http.StatusForbidden {
+		t.Errorf("DELETE /dav/home status = %d, want 403", rec.Code)
+	}
+	if rec := doReq(h, http.MethodPut, "/dav/", strings.NewReader("x"), nil); rec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("PUT /dav/ status = %d, want 405", rec.Code)
+	}
+}
+
+func TestGetBrowserSafetyHeadersAndNoSniff(t *testing.T) {
+	h, _, _ := setupDAVEnv(t)
+
+	// Active MIME types (.html, .svg) get Content-Disposition: attachment.
+	for _, tc := range []struct {
+		path       string
+		content    string
+		wantAttach bool
+	}{
+		{"/dav/home/xss.html", "<script>alert(1)</script>", true},
+		{"/dav/home/icon.svg", "<svg onload=alert(1)/>", true},
+		{"/dav/home/data.xml", "<a/>", true},
+		{"/dav/home/script.js", "alert(1)", true},
+		{"/dav/home/note.txt", "plain text", false},
+		{"/dav/home/disguised.bin", "<html><script>alert(1)</script></html>", false},
+	} {
+		rec := doReq(h, http.MethodPut, tc.path, strings.NewReader(tc.content), nil)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("PUT %s status = %d, want 201", tc.path, rec.Code)
+		}
+
+		getRec := doReq(h, http.MethodGet, tc.path, nil, map[string]string{"Accept-Encoding": "gzip"})
+		if getRec.Code != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", tc.path, getRec.Code)
+		}
+		if got := getRec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Errorf("GET %s nosniff = %q", tc.path, got)
+		}
+		if got := getRec.Header().Get("Content-Security-Policy"); got != "sandbox; default-src 'none'" {
+			t.Errorf("GET %s CSP = %q", tc.path, got)
+		}
+		// GET must never gzip bodies.
+		if got := getRec.Header().Get("Content-Encoding"); got != "" {
+			t.Errorf("GET %s Content-Encoding = %q, want empty", tc.path, got)
+		}
+		disp := getRec.Header().Get("Content-Disposition")
+		if tc.wantAttach && disp != "attachment" {
+			t.Errorf("GET %s Content-Disposition = %q, want attachment", tc.path, disp)
+		}
+		if !tc.wantAttach && disp != "" {
+			t.Errorf("GET %s Content-Disposition = %q, want empty", tc.path, disp)
+		}
+	}
+}
+
+type failingReader struct {
+	prefix []byte
+	sent   bool
+}
+
+func (f *failingReader) Read(p []byte) (int, error) {
+	if !f.sent {
+		f.sent = true
+		n := copy(p, f.prefix)
+		return n, nil
+	}
+	return 0, errors.New("connection reset by peer")
+}
+
+func TestAtomicPutPreconditionsAndAbortSafety(t *testing.T) {
+	h, _, _ := setupDAVEnv(t)
+
+	// New file -> 201 + ETag.
+	rec := doReq(h, http.MethodPut, "/dav/home/file.txt", strings.NewReader("v1"), nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("PUT v1 status = %d, want 201", rec.Code)
+	}
+	etag1 := rec.Header().Get("ETag")
+	if etag1 == "" {
+		t.Fatalf("expected ETag on PUT response")
+	}
+
+	// If-None-Match: * on existing -> 412.
+	rec = doReq(h, http.MethodPut, "/dav/home/file.txt", strings.NewReader("v2"), map[string]string{
+		"If-None-Match": "*",
+	})
+	if rec.Code != http.StatusPreconditionFailed {
+		t.Fatalf("If-None-Match:* status = %d, want 412", rec.Code)
+	}
+
+	// If-Match wrong ETag -> 412.
+	rec = doReq(h, http.MethodPut, "/dav/home/file.txt", strings.NewReader("v2"), map[string]string{
+		"If-Match": `"wrong"`,
+	})
+	if rec.Code != http.StatusPreconditionFailed {
+		t.Fatalf("If-Match wrong status = %d, want 412", rec.Code)
+	}
+
+	// Aborted PUT mid-stream leaves v1 intact!
+	abortReq := httptest.NewRequest(http.MethodPut, "/dav/home/file.txt", &failingReader{prefix: []byte("partial")})
+	abortRec := httptest.NewRecorder()
+	h.ServeHTTP(abortRec, abortReq)
+	if abortRec.Code == http.StatusOK || abortRec.Code == http.StatusCreated || abortRec.Code == http.StatusNoContent {
+		t.Fatalf("aborted PUT unexpectedly succeeded with %d", abortRec.Code)
+	}
+
+	getRec := doReq(h, http.MethodGet, "/dav/home/file.txt", nil, nil)
+	if getRec.Body.String() != "v1" {
+		t.Fatalf("after aborted PUT, file body = %q, want v1", getRec.Body.String())
+	}
+
+	// If-Match current ETag -> 204 No Content + new ETag.
+	rec = doReq(h, http.MethodPut, "/dav/home/file.txt", strings.NewReader("v2"), map[string]string{
+		"If-Match": etag1,
+	})
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("PUT overwrite status = %d, want 204", rec.Code)
+	}
+	if etag2 := rec.Header().Get("ETag"); etag2 == "" || etag2 == etag1 {
+		t.Errorf("expected new distinct ETag on overwrite, got %q (old %q)", etag2, etag1)
+	}
+}
+
+func TestPropfindDepthGuardsGzipAndXMLBodyLimit(t *testing.T) {
+	h, _, _ := setupDAVEnv(t)
+	doReq(h, http.MethodPut, "/dav/home/hello.txt", strings.NewReader("world"), nil)
+
+	// Depth: infinity and missing Depth rejected with 403 <D:propfind-finite-depth/>.
+	for _, depth := range []string{"", "infinity"} {
+		hdrs := map[string]string{}
+		if depth != "" {
+			hdrs["Depth"] = depth
+		}
+		rec := doReq(h, "PROPFIND", "/dav/home/", nil, hdrs)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("PROPFIND Depth=%q status = %d, want 403", depth, rec.Code)
+		}
+		if !strings.Contains(rec.Body.String(), "propfind-finite-depth") {
+			t.Errorf("PROPFIND Depth=%q body = %q, want propfind-finite-depth", depth, rec.Body.String())
+		}
+	}
+
+	// Gzipped PROPFIND Depth: 1.
+	rec := doReq(h, "PROPFIND", "/dav/home/", nil, map[string]string{
+		"Depth":           "1",
+		"Accept-Encoding": "gzip, deflate",
+	})
+	if rec.Code != 207 {
+		t.Fatalf("gzip PROPFIND status = %d, want 207", rec.Code)
+	}
+	if rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("Content-Encoding = %q, want gzip", rec.Header().Get("Content-Encoding"))
+	}
+	zr, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	unzipped, err := io.ReadAll(zr)
+	_ = zr.Close()
+	if err != nil {
+		t.Fatalf("read gzipped PROPFIND: %v", err)
+	}
+	if !strings.Contains(string(unzipped), "/dav/home/hello.txt") {
+		t.Errorf("unzipped PROPFIND missing file: %s", string(unzipped))
+	}
+
+	// >1 MiB XML body rejected with 413 on PROPFIND, PROPPATCH, LOCK.
+	oversized := bytes.Repeat([]byte(" "), (1<<20)+1024)
+	for _, method := range []string{"PROPFIND", "PROPPATCH", "LOCK"} {
+		rec := doReq(h, method, "/dav/home/hello.txt", bytes.NewReader(oversized), map[string]string{"Depth": "0"})
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Errorf("%s oversized body status = %d, want 413", method, rec.Code)
+		}
+	}
+}
+
+func TestProppatchDeadPropsAnd507Limit(t *testing.T) {
+	h, _, _ := setupDAVEnv(t)
+	doReq(h, http.MethodPut, "/dav/home/doc.txt", strings.NewReader("hi"), nil)
+
+	patchXML := `<?xml version="1.0" encoding="utf-8"?>
+<D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:schemas-microsoft-com:">
+  <D:set><D:prop><Z:Win32LastModifiedTime>Mon, 01 Jun 2026 12:00:00 GMT</Z:Win32LastModifiedTime></D:prop></D:set>
+</D:propertyupdate>`
+
+	rec := doReq(h, "PROPPATCH", "/dav/home/doc.txt", strings.NewReader(patchXML), nil)
+	if rec.Code != 207 {
+		t.Fatalf("PROPPATCH status = %d, want 207: %s", rec.Code, rec.Body.String())
+	}
+
+	pfXML := `<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:" xmlns:Z="urn:schemas-microsoft-com:">
+  <D:prop><Z:Win32LastModifiedTime/></D:prop>
+</D:propfind>`
+	rec = doReq(h, "PROPFIND", "/dav/home/doc.txt", strings.NewReader(pfXML), map[string]string{"Depth": "0"})
+	if rec.Code != 207 || !strings.Contains(rec.Body.String(), "Mon, 01 Jun 2026 12:00:00 GMT") {
+		t.Fatalf("PROPFIND dead prop = (%d, %s)", rec.Code, rec.Body.String())
+	}
+
+	// Overflowing 3 KiB dead properties returns 507.
+	hugePatch := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
+<D:propertyupdate xmlns:D="DAV:" xmlns:Z="http://example.com/ns/">
+  <D:set><D:prop><Z:big>%s</Z:big></D:prop></D:set>
+</D:propertyupdate>`, strings.Repeat("A", 3500))
+	rec = doReq(h, "PROPPATCH", "/dav/home/doc.txt", strings.NewReader(hugePatch), nil)
+	if rec.Code != 507 {
+		t.Errorf("oversized PROPPATCH status = %d, want 507", rec.Code)
+	}
+}
+
+func TestDestinationValidationOverwriteAndCopyMove(t *testing.T) {
+	h, _, _ := setupDAVEnv(t, dav.WithMaxCopyEntries(3))
+
+	doReq(h, http.MethodPut, "/dav/home/src.txt", strings.NewReader("alpha"), nil)
+	doReq(h, http.MethodPut, "/dav/home/dst.txt", strings.NewReader("beta"), nil)
+
+	// Cross-host Destination rejected (502).
+	rec := doReq(h, "MOVE", "/dav/home/src.txt", nil, map[string]string{
+		"Destination": "https://evil.example.com/dav/home/out.txt",
+	})
+	if rec.Code != http.StatusBadGateway {
+		t.Errorf("cross-host MOVE status = %d, want 502", rec.Code)
+	}
+	// Non-HTTPS Destination rejected (502).
+	rec = doReq(h, "MOVE", "/dav/home/src.txt", nil, map[string]string{
+		"Destination": "http://dav.example.com/dav/home/out.txt",
+	})
+	if rec.Code != http.StatusBadGateway {
+		t.Errorf("http Destination status = %d, want 502", rec.Code)
+	}
+
+	// MOVE with Overwrite: F fails with 412.
+	rec = doReq(h, "MOVE", "/dav/home/src.txt", nil, map[string]string{
+		"Destination": "https://dav.example.com:443/dav/home/dst.txt",
+		"Overwrite":   "F",
+	})
+	if rec.Code != http.StatusPreconditionFailed {
+		t.Errorf("MOVE Overwrite:F status = %d, want 412", rec.Code)
+	}
+
+	// MOVE with omitted Overwrite defaults to T per RFC 4918 §9.9 -> 204!
+	rec = doReq(h, "MOVE", "/dav/home/src.txt", nil, map[string]string{
+		"Destination": "https://dav.example.com/dav/home/dst.txt",
+	})
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("MOVE omitted Overwrite status = %d, want 204: %s", rec.Code, rec.Body.String())
+	}
+	if got := doReq(h, http.MethodGet, "/dav/home/dst.txt", nil, nil).Body.String(); got != "alpha" {
+		t.Errorf("dst.txt after MOVE = %q, want alpha", got)
+	}
+
+	// Moving parent into child rejected with 403.
+	doReq(h, "MKCOL", "/dav/home/dir", nil, nil)
+	rec = doReq(h, "MOVE", "/dav/home/dir", nil, map[string]string{
+		"Destination": "https://dav.example.com/dav/home/dir/sub",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("MOVE parent into child status = %d, want 403", rec.Code)
+	}
+
+	// Recursive COPY exceeding MaxCopyEntries (3) returns 507 and cleans up partial destination.
+	doReq(h, "MKCOL", "/dav/home/big", nil, nil)
+	for i := range 4 {
+		doReq(h, http.MethodPut, fmt.Sprintf("/dav/home/big/f%d.txt", i), strings.NewReader("x"), nil)
+	}
+	rec = doReq(h, "COPY", "/dav/home/big", nil, map[string]string{
+		"Destination": "https://dav.example.com/dav/home/big-copy",
+	})
+	if rec.Code != 507 {
+		t.Fatalf("COPY over entry limit status = %d, want 507", rec.Code)
+	}
+	if check := doReq(h, "PROPFIND", "/dav/home/big-copy", nil, map[string]string{"Depth": "0"}); check.Code != http.StatusNotFound {
+		t.Errorf("expected failed COPY destination to be cleaned up, PROPFIND status = %d", check.Code)
+	}
+
+	// Cross-mount MOVE (/dav/home/dst.txt -> /dav/shared/team/moved.txt) copies + deletes.
+	rec = doReq(h, "MOVE", "/dav/home/dst.txt", nil, map[string]string{
+		"Destination":  "https://dav.example.com/dav/shared/team/moved.txt",
+		"X-Test-Share": "team",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("cross-mount MOVE status = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+	if got := doReq(h, http.MethodGet, "/dav/shared/team/moved.txt", nil, map[string]string{"X-Test-Share": "team"}).Body.String(); got != "alpha" {
+		t.Errorf("cross-mount moved content = %q, want alpha", got)
+	}
+	if check := doReq(h, http.MethodGet, "/dav/home/dst.txt", nil, nil); check.Code != http.StatusNotFound {
+		t.Errorf("expected cross-mount MOVE source to be deleted, status = %d", check.Code)
+	}
+}
+
+func TestPerRootLocksIsolationCapAndTTLClamp(t *testing.T) {
+	h, _, _ := setupDAVEnv(t)
+
+	lockBody := `<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+  <D:owner><D:href>mailto:alice@example.com</D:href></D:owner>
+</D:lockinfo>`
+
+	// Alice locks a file in shared/team with Timeout: Infinite -> clamped to Second-3600.
+	rec := doReq(h, "LOCK", "/dav/shared/team/locked.txt", strings.NewReader(lockBody), map[string]string{
+		"Timeout":      "Infinite",
+		"X-Test-User":  "alice",
+		"X-Test-Share": "team",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("Alice LOCK status = %d, want 201: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "<D:timeout>Second-3600</D:timeout>") {
+		t.Errorf("expected clamped 1h timeout in lock response: %s", rec.Body.String())
+	}
+	aliceToken := rec.Header().Get("Lock-Token")
+
+	// Bob cannot lock or overwrite Alice's locked file in the same share (423).
+	rec = doReq(h, "LOCK", "/dav/shared/team/locked.txt", strings.NewReader(lockBody), map[string]string{
+		"X-Test-User":  "bob",
+		"X-Test-Share": "team",
+	})
+	if rec.Code != 423 {
+		t.Errorf("Bob LOCK on Alice's share file = %d, want 423", rec.Code)
+	}
+	rec = doReq(h, http.MethodPut, "/dav/shared/team/locked.txt", strings.NewReader("bob"), map[string]string{
+		"X-Test-User":  "bob",
+		"X-Test-Share": "team",
+	})
+	if rec.Code != 423 {
+		t.Errorf("Bob PUT on Alice's share file = %d, want 423", rec.Code)
+	}
+	// Bob cannot unlock Alice's lock (403).
+	rec = doReq(h, "UNLOCK", "/dav/shared/team/locked.txt", nil, map[string]string{
+		"Lock-Token":   aliceToken,
+		"X-Test-User":  "bob",
+		"X-Test-Share": "team",
+	})
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("Bob UNLOCK of Alice's token = %d, want 403", rec.Code)
+	}
+
+	// Locks in Alice's home are invisible to Bob's home (same relative path /home/same.txt).
+	rec = doReq(h, "LOCK", "/dav/home/same.txt", strings.NewReader(lockBody), map[string]string{"X-Test-User": "alice"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("Alice home LOCK = %d, want 201", rec.Code)
+	}
+	rec = doReq(h, "LOCK", "/dav/home/same.txt", strings.NewReader(lockBody), map[string]string{"X-Test-User": "bob"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("Bob home LOCK = %d, want 201 (Alice's home lock leaked!)", rec.Code)
+	}
+
+	// Per-principal lock cap (256) blocks the 257th lock for carol.
+	var firstToken string
+	for i := range dav.MaxLocksPerPrincipal {
+		r := doReq(h, "LOCK", fmt.Sprintf("/dav/home/l%d.txt", i), strings.NewReader(lockBody), map[string]string{"X-Test-User": "carol"})
+		if r.Code != http.StatusCreated {
+			t.Fatalf("carol lock #%d failed with %d", i, r.Code)
+		}
+		if i == 0 {
+			firstToken = r.Header().Get("Lock-Token")
+		}
+	}
+	over := doReq(h, "LOCK", "/dav/home/over.txt", strings.NewReader(lockBody), map[string]string{"X-Test-User": "carol"})
+	if over.Code != 423 {
+		t.Fatalf("257th lock status = %d, want 423", over.Code)
+	}
+	// Unlocking one frees a slot.
+	un := doReq(h, "UNLOCK", "/dav/home/l0.txt", nil, map[string]string{
+		"X-Test-User": "carol",
+		"Lock-Token":  firstToken,
+	})
+	if un.Code != http.StatusNoContent {
+		t.Fatalf("UNLOCK status = %d, want 204", un.Code)
+	}
+	okAgain := doReq(h, "LOCK", "/dav/home/over.txt", strings.NewReader(lockBody), map[string]string{"X-Test-User": "carol"})
+	if okAgain.Code != http.StatusCreated {
+		t.Fatalf("lock after unlock status = %d, want 201", okAgain.Code)
+	}
+}
+
+type sendfileSpyRecorder struct {
+	*httptest.ResponseRecorder
+	sawOSFileInReadFrom bool
+}
+
+func (s *sendfileSpyRecorder) ReadFrom(src io.Reader) (int64, error) {
+	// net/http's TCPConn.ReadFrom enables kernel sendfile iff src is *os.File
+	// or a single *io.LimitedReader wrapping *os.File.
+	r := src
+	if lr, ok := r.(*io.LimitedReader); ok {
+		r = lr.R
+	}
+	if _, ok := r.(*os.File); ok {
+		s.sawOSFileInReadFrom = true
+	}
+	return io.Copy(s.ResponseRecorder, src)
+}
+
+// Early performance spike verification: confirms GET delivers bare *os.File through
+// the full server middleware chain (RequestID -> TrustedProxy -> AccessLog -> Recoverer
+// -> RequireHTTPS -> dav.Handler -> webdav.Handler -> CompositeFS) so net/http uses sendfile.
+func TestGetPreservesSendfileThroughFullServerMiddleware(t *testing.T) {
+	davHandler, _, _ := setupDAVEnv(t)
+
+	pubURL, _ := url.Parse("https://dav.example.com")
+	issURL, _ := url.Parse("https://auth.example.com/")
+	cfg := &config.Config{
+		PublicURL:     pubURL,
+		Listen:        "127.0.0.1:0",
+		ListenNetwork: "tcp",
+		ListenAddress: "127.0.0.1:0",
+		DataDir:       t.TempDir(),
+		TrustedProxies: []netip.Prefix{
+			netip.MustParsePrefix("127.0.0.1/32"),
+		},
+		OIDC: config.OIDCConfig{
+			Issuer:       issURL,
+			ClientID:     "davd",
+			ClientSecret: "secret",
+		},
+	}
+
+	srv := server.New(cfg, slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		server.WithDAVHandler(davHandler),
+	)
+
+	// Upload a file through the full server stack.
+	payload := bytes.Repeat([]byte("S"), 64*1024)
+	putReq := httptest.NewRequest(http.MethodPut, "/dav/home/blob.bin", bytes.NewReader(payload))
+	putReq.RemoteAddr = "127.0.0.1:12345"
+	putReq.Header.Set("X-Forwarded-Proto", "https")
+	putRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusCreated {
+		t.Fatalf("PUT status = %d, want 201", putRec.Code)
+	}
+
+	// Download via GET with sendfileSpyRecorder as the underlying ResponseWriter.
+	getReq := httptest.NewRequest(http.MethodGet, "/dav/home/blob.bin", nil)
+	getReq.RemoteAddr = "127.0.0.1:12345"
+	getReq.Header.Set("X-Forwarded-Proto", "https")
+	spy := &sendfileSpyRecorder{ResponseRecorder: httptest.NewRecorder()}
+	srv.Handler().ServeHTTP(spy, getReq)
+
+	if spy.Code != http.StatusOK {
+		t.Fatalf("GET status = %d, want 200", spy.Code)
+	}
+	if !bytes.Equal(spy.Body.Bytes(), payload) {
+		t.Fatalf("GET payload mismatch: got %d bytes, want %d", spy.Body.Len(), len(payload))
+	}
+	if !spy.sawOSFileInReadFrom {
+		t.Fatalf("GET did not preserve bare *os.File in io.ReaderFrom through middleware chain (sendfile would be disabled!)")
+	}
+}
+
+// Early performance spike benchmark: 10,000-entry PROPFIND Depth: 1.
+// §6 target: < 100 ms p99, < 2 MiB heap allocation per request.
+func BenchmarkPropfind10kDepth1(b *testing.B) {
+	dataDir := b.TempDir()
+	store := storage.NewLocalStore(dataDir)
+	if _, err := store.Init(); err != nil {
+		b.Fatalf("Init: %v", err)
+	}
+
+	// Populate 10,000 files directly in alice's home root.
+	homeDir := filepath.Join(dataDir, "users", "alice", "bigdir")
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		b.Fatalf("MkdirAll: %v", err)
+	}
+	for i := range 10_000 {
+		p := filepath.Join(homeDir, fmt.Sprintf("file-%05d.txt", i))
+		if err := os.WriteFile(p, []byte("hello"), 0o600); err != nil {
+			b.Fatalf("WriteFile: %v", err)
+		}
+	}
+
+	pubURL, _ := url.Parse("https://dav.example.com")
+	locks := dav.NewLockManager()
+	resolver := func(r *http.Request) (*dav.RequestMounts, error) {
+		homeFS, err := store.OpenUser("alice")
+		if err != nil {
+			return nil, err
+		}
+		return &dav.RequestMounts{
+			PrincipalID: "alice",
+			Mounts:      []dav.Mount{{Prefix: "/home", RootKey: "user:alice", FS: homeFS}},
+			Close:       homeFS.Close,
+		}, nil
+	}
+	h := dav.NewHandler(pubURL, locks, resolver, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+
+	livePropBody := `<?xml version="1.0" encoding="utf-8"?>
+<D:propfind xmlns:D="DAV:"><D:prop>
+  <D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:getetag/><D:getcontenttype/>
+</D:prop></D:propfind>`
+
+	// Discard ResponseWriter so we measure streaming PROPFIND heap without httptest.ResponseRecorder buffering the whole response.
+	for _, tc := range []struct {
+		name string
+		gzip bool
+	}{
+		{"LiveProps_Plain", false},
+		{"LiveProps_Gzip", true},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				req := httptest.NewRequest("PROPFIND", "/dav/home/bigdir/", strings.NewReader(livePropBody))
+				req.Header.Set("Depth", "1")
+				if tc.gzip {
+					req.Header.Set("Accept-Encoding", "gzip")
+				}
+				dw := &discardResponseWriter{hdr: make(http.Header)}
+				h.ServeHTTP(dw, req)
+				if dw.code != 207 {
+					b.Fatalf("PROPFIND status = %d, want 207", dw.code)
+				}
+			}
+		})
+	}
+}
+
+type discardResponseWriter struct {
+	hdr  http.Header
+	code int
+}
+
+func (d *discardResponseWriter) Header() http.Header         { return d.hdr }
+func (d *discardResponseWriter) WriteHeader(code int)        { d.code = code }
+func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
+
+// Keep context import used cleanly for future extensions.
+var _ = context.Background

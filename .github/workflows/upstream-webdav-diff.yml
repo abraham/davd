@@ -1,0 +1,68 @@
+name: Upstream WebDAV Diff
+
+on:
+  schedule:
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - name: Diff upstream golang.org/x/net/webdav against pinned commit
+        run: |
+          set -euo pipefail
+          pinned=$(sed -n 's|^// Pinned upstream commit: \([0-9a-f]\{40\}\)$|\1|p' internal/dav/webdav/doc.go)
+          if [ -z "$pinned" ]; then
+            echo "Could not find pinned upstream commit in internal/dav/webdav/doc.go" >&2
+            exit 1
+          fi
+
+          tmpdir=$(mktemp -d)
+          trap 'rm -rf "$tmpdir"' EXIT
+          git clone --filter=blob:none --sparse https://go.googlesource.com/net "$tmpdir/net"
+          git -C "$tmpdir/net" sparse-checkout set webdav
+
+          head_sha=$(git -C "$tmpdir/net" rev-parse HEAD)
+          commits=$(git -C "$tmpdir/net" log --oneline "${pinned}..${head_sha}" -- webdav/)
+          if [ -z "$commits" ]; then
+            echo "Upstream golang.org/x/net/webdav has no changes since ${pinned}."
+            exit 0
+          fi
+
+          diffstat=$(git -C "$tmpdir/net" diff --stat "${pinned}..${head_sha}" -- webdav/)
+          title="Upstream golang.org/x/net/webdav changed since ${pinned:0:12}"
+          body=$(cat <<EOF
+          Upstream \`golang.org/x/net/webdav\` has new commits since pinned commit \`${pinned}\` (latest: \`${head_sha}\`).
+
+          ### Commits
+          \`\`\`
+          ${commits}
+          \`\`\`
+
+          ### Diffstat
+          \`\`\`
+          ${diffstat}
+          \`\`\`
+
+          Review upstream changes for security fixes and update \`internal/dav/webdav/\` and the pinned commit in \`internal/dav/webdav/doc.go\`.
+          EOF
+          )
+
+          existing=$(gh issue list --state open --search "Upstream golang.org/x/net/webdav changed in:title" --json number -q '.[0].number' || true)
+          if [ -n "$existing" ]; then
+            gh issue edit "$existing" --title "$title" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

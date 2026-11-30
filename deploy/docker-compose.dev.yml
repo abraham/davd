@@ -1,0 +1,63 @@
+services:
+  davd:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      args:
+        BUILD_TAGS: davdtest
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    stop_grace_period: 35s
+    volumes:
+      - davd_dev_data:/data
+      - ./config.dev.yaml:/etc/davd/config.yaml:ro
+      - ./oidc-secret.dev:/run/secrets/davd_oidc_secret:ro
+    healthcheck:
+      test: ["CMD", "/davd", "healthcheck"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+    networks:
+      - davd_dev
+
+  caddy:
+    image: caddy:2-alpine
+    depends_on:
+      davd:
+        condition: service_healthy
+    volumes:
+      - ./Caddyfile.dev:/etc/caddy/Caddyfile:ro
+      - caddy_dev_data:/data
+    ports:
+      - "127.0.0.1:8443:8443"
+    networks:
+      - davd_dev
+
+  litmus:
+    profiles: ["litmus"]
+    build:
+      context: ../tests/litmus
+      dockerfile: Dockerfile
+    depends_on:
+      caddy:
+        condition: service_started
+      davd:
+        condition: service_healthy
+    environment:
+      DAVD_URL: https://caddy:8443/dav/home/
+      DAVD_USER: litmus
+      DAVD_PASS: litmus
+      TESTS: basic copymove props locks http
+    networks:
+      - davd_dev
+
+volumes:
+  davd_dev_data:
+  caddy_dev_data:
+
+networks:
+  davd_dev:
+    driver: bridge

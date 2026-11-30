@@ -76,9 +76,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		logger.Info("cleaned up orphaned staging files", "count", orphansRemoved)
 	}
 
-	srv := server.New(cfg, logger,
-		server.WithReadyCheck("data_dir", server.DirWritableCheck(cfg.DataDir)),
-	)
+	srv := server.New(cfg, logger, buildServerOptions(cfg, localStore, logger)...)
 
 	if err := srv.Run(ctx); err != nil {
 		logger.Error("server exited with error", "error", err)

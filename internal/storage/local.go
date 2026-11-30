@@ -599,7 +599,8 @@ func (u *stagedUpload) Close() error {
 	return errors.Join(errs...)
 }
 
-// filteredDir wraps a directory *os.File to hide .davd-tmp and symlinks from directory listings.
+// filteredDir wraps a directory *os.File to hide .davd-tmp and symlinks from directory listings
+// and resolve child FileInfo via descriptor-relative fstatat(AT_SYMLINK_NOFOLLOW).
 type filteredDir struct {
 	*os.File
 }
@@ -614,8 +615,12 @@ func (d *filteredDir) Stat() (os.FileInfo, error) {
 
 func (d *filteredDir) ReadDir(n int) ([]os.DirEntry, error) {
 	if n <= 0 {
-		entries, err := d.File.ReadDir(n)
-		return filterDirEntries(entries), err
+		raw, err := d.File.ReadDir(n)
+		entries, statErr := d.statEntries(raw)
+		if statErr != nil && err == nil {
+			err = statErr
+		}
+		return entries, err
 	}
 
 	// Keep reading batches until we collect up to n visible entries or hit EOF,
@@ -623,7 +628,11 @@ func (d *filteredDir) ReadDir(n int) ([]os.DirEntry, error) {
 	var out []os.DirEntry
 	for len(out) < n {
 		batch, err := d.File.ReadDir(n - len(out))
-		out = append(out, filterDirEntries(batch)...)
+		stated, statErr := d.statEntries(batch)
+		out = append(out, stated...)
+		if statErr != nil {
+			return out, statErr
+		}
 		if err != nil {
 			if errors.Is(err, io.EOF) && len(out) > 0 {
 				return out, nil
@@ -648,26 +657,58 @@ func (d *filteredDir) Readdir(count int) ([]os.FileInfo, error) {
 			}
 			return infos, infoErr
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			continue
-		}
-		infos = append(infos, WrapFileInfo(fi))
+		infos = append(infos, fi)
 	}
 	return infos, err
 }
 
-func filterDirEntries(entries []os.DirEntry) []os.DirEntry {
-	out := entries[:0]
-	for _, e := range entries {
-		if e.Name() == StagingDirName {
-			continue
-		}
-		if e.Type()&fs.ModeSymlink != 0 {
-			continue
-		}
-		out = append(out, e)
+type confinedDirEntry struct {
+	info *statFileInfo
+}
+
+func (e confinedDirEntry) Name() string               { return e.info.Name() }
+func (e confinedDirEntry) IsDir() bool                { return e.info.IsDir() }
+func (e confinedDirEntry) Type() fs.FileMode          { return e.info.Mode().Type() }
+func (e confinedDirEntry) Info() (fs.FileInfo, error) { return e.info, nil }
+
+func (d *filteredDir) statEntries(raw []os.DirEntry) ([]os.DirEntry, error) {
+	if len(raw) == 0 {
+		return nil, nil
 	}
-	return out
+	rc, err := d.File.SyscallConn()
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]os.DirEntry, 0, len(raw))
+	infos := make([]statFileInfo, 0, len(raw))
+	var opErr error
+	ctrlErr := rc.Control(func(dirFD uintptr) {
+		var st unix.Stat_t
+		for _, e := range raw {
+			name := e.Name()
+			if name == StagingDirName || e.Type()&fs.ModeSymlink != 0 {
+				continue
+			}
+			if err := unix.Fstatat(int(dirFD), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+				if errors.Is(err, unix.ENOENT) {
+					continue
+				}
+				opErr = err
+				return
+			}
+			// Defense in depth for filesystems where d_type is DT_UNKNOWN.
+			if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+				continue
+			}
+			infos = append(infos, makeStatFileInfo(name, &st))
+			out = append(out, confinedDirEntry{info: &infos[len(infos)-1]})
+		}
+	})
+	if ctrlErr != nil {
+		return out, ctrlErr
+	}
+	return out, opErr
 }
 
 func syncDir(root *os.Root, rel string) error {

@@ -1,0 +1,504 @@
+package webdav
+
+import (
+	"bufio"
+	"compress/gzip"
+	"context"
+	"encoding/xml"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+const (
+	// maxXMLBodyBytes caps XML request bodies on PROPFIND, PROPPATCH, and LOCK.
+	maxXMLBodyBytes = 1 << 20 // 1 MiB
+	// defaultMaxCopyEntries caps recursive COPY entry count.
+	defaultMaxCopyEntries = 100_000
+	// propfindDirBatchSize is the ReadDir batch size during PROPFIND walks.
+	propfindDirBatchSize = 256
+	// copyBufSize is the pooled streaming copy buffer size (64 KiB).
+	copyBufSize = 64 << 10
+	// xmlBufSize is the pooled bufio.Writer size for streaming multistatus XML.
+	xmlBufSize = 32 << 10
+)
+
+var (
+	// ErrInsufficientStorage maps to HTTP 507 Insufficient Storage.
+	ErrInsufficientStorage = errors.New("webdav: insufficient storage")
+	// ErrCrossMount signals that Rename cannot cross storage roots and MOVE should copy + delete.
+	ErrCrossMount = errors.New("webdav: cross-mount rename")
+	// ErrMethodNotAllowed maps to HTTP 405 Method Not Allowed.
+	ErrMethodNotAllowed = errors.New("webdav: method not allowed")
+)
+
+// FileInfoWrapper allows a FileSystem to attach ETager/ContentTyper wrappers to
+// raw os.FileInfo values returned by bare *os.File handles without wrapping *os.File.
+type FileInfoWrapper interface {
+	WrapFileInfo(fi os.FileInfo) os.FileInfo
+}
+
+// StagedWriter represents an atomic staged upload targeting a single file.
+// Close must discard any uncommitted temp file.
+type StagedWriter interface {
+	io.Writer
+	Commit() (fi os.FileInfo, existed bool, err error)
+	Close() error
+	Size() int64
+}
+
+// StagedFileSystem supports atomic committed PUT/COPY writes.
+type StagedFileSystem interface {
+	StageWrite(ctx context.Context, name string) (StagedWriter, error)
+}
+
+// DeadPropsFileSystem reads and patches WebDAV dead properties by path without
+// requiring File handles to wrap bare *os.File.
+type DeadPropsFileSystem interface {
+	DeadProps(ctx context.Context, name string) (map[xml.Name]Property, error)
+	PatchDeadProps(ctx context.Context, name string, patches []Proppatch) ([]Propstat, error)
+}
+
+// QuotaReservation is acquired before streaming an upload and settled or released afterward.
+type QuotaReservation interface {
+	Settle(actualDelta int64)
+	Release()
+}
+
+// QuotaReserver allows a FileSystem to reserve quota before reading a PUT body.
+type QuotaReserver interface {
+	ReserveQuota(ctx context.Context, name string, expectedSize int64) (QuotaReservation, error)
+}
+
+var copyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, copyBufSize)
+		return &b
+	},
+}
+
+var xmlBufioPool = sync.Pool{
+	New: func() any {
+		return bufio.NewWriterSize(io.Discard, xmlBufSize)
+	},
+}
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		zw, err := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		if err != nil {
+			panic(err)
+		}
+		return zw
+	},
+}
+
+func wrapFileInfo(fs FileSystem, fi os.FileInfo) os.FileInfo {
+	if fi == nil {
+		return nil
+	}
+	if w, ok := fs.(FileInfoWrapper); ok {
+		return w.WrapFileInfo(fi)
+	}
+	return fi
+}
+
+var activeMIMETypes = map[string]struct{}{
+	"text/html":              {},
+	"application/xhtml+xml":  {},
+	"text/xml":               {},
+	"application/xml":        {},
+	"image/svg+xml":          {},
+	"text/javascript":        {},
+	"application/javascript": {},
+	"application/ecmascript": {},
+}
+
+func isActiveMIMEType(contentType string) bool {
+	if contentType == "" {
+		return false
+	}
+	mt, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		mt = strings.TrimSpace(strings.Split(contentType, ";")[0])
+	}
+	mt = strings.ToLower(mt)
+	if _, ok := activeMIMETypes[mt]; ok {
+		return true
+	}
+	return strings.HasSuffix(mt, "+xml")
+}
+
+func acceptsGzip(r *http.Request) bool {
+	for _, hdr := range r.Header.Values("Accept-Encoding") {
+		for _, part := range strings.Split(hdr, ",") {
+			token := strings.TrimSpace(part)
+			if token == "" {
+				continue
+			}
+			enc, params, _ := strings.Cut(token, ";")
+			if !strings.EqualFold(strings.TrimSpace(enc), "gzip") {
+				continue
+			}
+			// Respect q=0 opt-out.
+			rejected := false
+			for _, p := range strings.Split(params, ";") {
+				k, v, ok := strings.Cut(strings.TrimSpace(p), "=")
+				if ok && strings.EqualFold(strings.TrimSpace(k), "q") {
+					if q, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && q == 0 {
+						rejected = true
+					}
+				}
+			}
+			if !rejected {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func expectedPutSize(r *http.Request) int64 {
+	if r.ContentLength >= 0 {
+		return r.ContentLength
+	}
+	if hdr := strings.TrimSpace(r.Header.Get("X-Expected-Entity-Length")); hdr != "" {
+		if n, err := strconv.ParseInt(hdr, 10, 64); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return 0
+}
+
+func isMaxBytesError(err error) bool {
+	var mbe *http.MaxBytesError
+	return errors.As(err, &mbe)
+}
+
+func mapFSError(err error, fallback int) int {
+	switch {
+	case err == nil:
+		return 0
+	case isMaxBytesError(err):
+		return http.StatusRequestEntityTooLarge
+	case errors.Is(err, ErrInsufficientStorage):
+		return StatusInsufficientStorage
+	case errors.Is(err, ErrMethodNotAllowed):
+		return http.StatusMethodNotAllowed
+	case errors.Is(err, ErrForbidden), errors.Is(err, os.ErrPermission):
+		return http.StatusForbidden
+	case errors.Is(err, os.ErrNotExist):
+		return http.StatusNotFound
+	case errors.Is(err, ErrLocked):
+		return StatusLocked
+	default:
+		return fallback
+	}
+}
+
+// checkPutPreconditions enforces If-Match and If-None-Match (RFC 9110 §13.1) before reading a PUT body.
+func (h *Handler) checkPutPreconditions(ctx context.Context, r *http.Request, reqPath string) (int, error) {
+	ifMatch := r.Header.Get("If-Match")
+	ifNoneMatch := r.Header.Get("If-None-Match")
+	if ifMatch == "" && ifNoneMatch == "" {
+		return 0, nil
+	}
+
+	fi, err := h.FileSystem.Stat(ctx, reqPath)
+	exists := err == nil
+	if err != nil && !os.IsNotExist(err) {
+		return mapFSError(err, http.StatusForbidden), err
+	}
+
+	var currentETag string
+	if exists {
+		currentETag, err = findETag(ctx, h.FileSystem, h.LockSystem, reqPath, wrapFileInfo(h.FileSystem, fi))
+		if err != nil {
+			return http.StatusInternalServerError, err
+		}
+	}
+
+	if ifMatch != "" {
+		if !exists {
+			return http.StatusPreconditionFailed, errPreconditionFailed
+		}
+		if !etagHeaderMatches(ifMatch, currentETag, true) {
+			return http.StatusPreconditionFailed, errPreconditionFailed
+		}
+	}
+
+	if ifNoneMatch != "" {
+		if exists && etagHeaderMatches(ifNoneMatch, currentETag, false) {
+			return http.StatusPreconditionFailed, errPreconditionFailed
+		}
+	}
+
+	return 0, nil
+}
+
+// etagHeaderMatches evaluates an If-Match (strong=true) or If-None-Match (strong=false) header.
+func etagHeaderMatches(header, current string, strong bool) bool {
+	s := strings.TrimSpace(header)
+	if s == "*" {
+		return true
+	}
+	if current == "" {
+		return false
+	}
+	curWeak := strings.HasPrefix(current, "W/")
+	curOpaque := strings.TrimPrefix(current, "W/")
+
+	for len(s) > 0 {
+		s = strings.TrimLeft(s, " \t,")
+		if len(s) == 0 {
+			break
+		}
+		var tag string
+		if strings.HasPrefix(s, "W/\"") {
+			end := strings.IndexByte(s[3:], '"')
+			if end < 0 {
+				break
+			}
+			tag = s[:3+end+1]
+			s = s[3+end+1:]
+		} else if s[0] == '"' {
+			end := strings.IndexByte(s[1:], '"')
+			if end < 0 {
+				break
+			}
+			tag = s[:1+end+1]
+			s = s[1+end+1:]
+		} else {
+			// Skip unrecognized token up to next comma.
+			if idx := strings.IndexByte(s, ','); idx >= 0 {
+				s = s[idx+1:]
+			} else {
+				break
+			}
+			continue
+		}
+
+		tagWeak := strings.HasPrefix(tag, "W/")
+		tagOpaque := strings.TrimPrefix(tag, "W/")
+		if strong {
+			if !tagWeak && !curWeak && tagOpaque == curOpaque {
+				return true
+			}
+		} else {
+			if tagOpaque == curOpaque {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ETagAppender is an optional zero-allocation interface for FileInfo ETags.
+type ETagAppender interface {
+	AppendETag(dst []byte) []byte
+}
+
+// writeLiveProps streams a <D:response> directly into mw.bw without reflection or per-entry
+// Propstat/Property/URL heap allocations when all requested properties are known DAV: live props.
+func (w *multistatusWriter) writeLiveProps(ctx context.Context, fs FileSystem, ls LockSystem, prefix, reqPath string, info os.FileInfo, pnames []xml.Name) error {
+	if err := w.writeHeader(); err != nil {
+		return err
+	}
+
+	bw := w.bw
+	isDir := info.IsDir()
+
+	_, _ = bw.WriteString("<D:response><D:href>")
+	writeEscapedHref(bw, prefix, reqPath, isDir)
+	_, _ = bw.WriteString("</D:href>")
+
+	var numBuf [96]byte
+	hasOK := false
+	hasNotFound := false
+
+	for _, pn := range pnames {
+		prop := liveProps[pn]
+		if prop.findFn == nil || (isDir && !prop.dir) {
+			hasNotFound = true
+			continue
+		}
+		if !hasOK {
+			_, _ = bw.WriteString("<D:propstat><D:prop>")
+			hasOK = true
+		}
+
+		switch pn.Local {
+		case "resourcetype":
+			if isDir {
+				_, _ = bw.WriteString(`<D:resourcetype><D:collection xmlns:D="DAV:"/></D:resourcetype>`)
+			} else {
+				_, _ = bw.WriteString(`<D:resourcetype></D:resourcetype>`)
+			}
+		case "displayname":
+			_, _ = bw.WriteString("<D:displayname>")
+			if slashClean(reqPath) != "/" {
+				writeXMLText(bw, info.Name())
+			}
+			_, _ = bw.WriteString("</D:displayname>")
+		case "getcontentlength":
+			_, _ = bw.WriteString("<D:getcontentlength>")
+			_, _ = bw.Write(strconv.AppendInt(numBuf[:0], info.Size(), 10))
+			_, _ = bw.WriteString("</D:getcontentlength>")
+		case "getlastmodified":
+			_, _ = bw.WriteString("<D:getlastmodified>")
+			_, _ = bw.Write(info.ModTime().UTC().AppendFormat(numBuf[:0], http.TimeFormat))
+			_, _ = bw.WriteString("</D:getlastmodified>")
+		case "getetag":
+			_, _ = bw.WriteString("<D:getetag>")
+			if ea, ok := info.(ETagAppender); ok {
+				writeXMLBytes(bw, ea.AppendETag(numBuf[:0]))
+			} else {
+				etag, err := findETag(ctx, fs, ls, reqPath, info)
+				if err != nil {
+					return err
+				}
+				writeXMLText(bw, etag)
+			}
+			_, _ = bw.WriteString("</D:getetag>")
+		case "getcontenttype":
+			ctype, err := findContentType(ctx, fs, ls, reqPath, info)
+			if err != nil {
+				return err
+			}
+			_, _ = bw.WriteString("<D:getcontenttype>")
+			writeXMLText(bw, ctype)
+			_, _ = bw.WriteString("</D:getcontenttype>")
+		case "supportedlock":
+			_, _ = bw.WriteString(`<D:supportedlock><D:lockentry xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry><D:lockentry xmlns:D="DAV:"><D:lockscope><D:shared/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>`)
+		default:
+			val, err := prop.findFn(ctx, fs, ls, reqPath, info)
+			if err != nil {
+				return err
+			}
+			_, _ = bw.WriteString("<D:")
+			_, _ = bw.WriteString(pn.Local)
+			_, _ = bw.WriteString(">")
+			_, _ = bw.WriteString(val)
+			_, _ = bw.WriteString("</D:")
+			_, _ = bw.WriteString(pn.Local)
+			_, _ = bw.WriteString(">")
+		}
+	}
+
+	if hasOK {
+		_, _ = bw.WriteString("</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>")
+	}
+	if hasNotFound {
+		_, _ = bw.WriteString("<D:propstat><D:prop>")
+		for _, pn := range pnames {
+			prop := liveProps[pn]
+			if prop.findFn != nil && (!isDir || prop.dir) {
+				continue
+			}
+			_, _ = bw.WriteString("<D:")
+			_, _ = bw.WriteString(pn.Local)
+			_, _ = bw.WriteString("></D:")
+			_, _ = bw.WriteString(pn.Local)
+			_, _ = bw.WriteString(">")
+		}
+		_, _ = bw.WriteString("</D:prop><D:status>HTTP/1.1 404 Not Found</D:status></D:propstat>")
+	}
+	if !hasOK && !hasNotFound {
+		_, _ = bw.WriteString("<D:propstat><D:prop></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>")
+	}
+
+	_, err := bw.WriteString("</D:response>")
+	return err
+}
+
+const upperHex = "0123456789ABCDEF"
+
+// writeEscapedHref streams a percent-encoded + XML-escaped href path directly to bw without allocating.
+func writeEscapedHref(bw *bufio.Writer, prefix, reqPath string, isDir bool) {
+	writePart := func(s string) {
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			switch {
+			case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+				c == '/' || c == '-' || c == '.' || c == '_' || c == '~' || c == '+' || c == ':' || c == '@':
+				_ = bw.WriteByte(c)
+			case c == '&':
+				_, _ = bw.WriteString("&amp;")
+			default:
+				var enc [3]byte
+				enc[0] = '%'
+				enc[1] = upperHex[c>>4]
+				enc[2] = upperHex[c&0x0f]
+				_, _ = bw.Write(enc[:])
+			}
+		}
+	}
+
+	p := strings.TrimSuffix(prefix, "/")
+	if p != "" {
+		writePart(p)
+	}
+	if reqPath == "" || reqPath == "/" {
+		if p == "" {
+			_ = bw.WriteByte('/')
+		} else if isDir {
+			_ = bw.WriteByte('/')
+		}
+		return
+	}
+	if reqPath[0] != '/' {
+		_ = bw.WriteByte('/')
+	}
+	writePart(reqPath)
+	if isDir && !strings.HasSuffix(reqPath, "/") {
+		_ = bw.WriteByte('/')
+	}
+}
+
+func writeXMLText(bw *bufio.Writer, s string) {
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; c {
+		case '&':
+			_, _ = bw.WriteString("&amp;")
+		case '<':
+			_, _ = bw.WriteString("&lt;")
+		case '>':
+			_, _ = bw.WriteString("&gt;")
+		case '"':
+			_, _ = bw.WriteString("&#34;")
+		case '\'':
+			_, _ = bw.WriteString("&#39;")
+		default:
+			_ = bw.WriteByte(c)
+		}
+	}
+}
+
+func writeXMLBytes(bw *bufio.Writer, b []byte) {
+	for _, c := range b {
+		switch c {
+		case '&':
+			_, _ = bw.WriteString("&amp;")
+		case '<':
+			_, _ = bw.WriteString("&lt;")
+		case '>':
+			_, _ = bw.WriteString("&gt;")
+		case '"':
+			_, _ = bw.WriteString("&#34;")
+		case '\'':
+			_, _ = bw.WriteString("&#39;")
+		default:
+			_ = bw.WriteByte(c)
+		}
+	}
+}
+
+var errPreconditionFailed = errors.New("webdav: precondition failed")
+var errCopyEntryLimitExceeded = errors.New("webdav: copy entry limit exceeded")
+var errInvalidOverwrite = errors.New("webdav: invalid Overwrite header")
+var errDestinationChildOfSource = errors.New("webdav: destination is a child of source")

@@ -487,3 +487,29 @@ func TestRecovererCatchesPanics(t *testing.T) {
 		t.Errorf("expected panic log entry, got: %s", logBuf.String())
 	}
 }
+
+func TestRouterPassesAllWebDAVMethodsToMount(t *testing.T) {
+	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+
+	var seen string
+	srv := server.New(cfg, logger,
+		server.WithDAVHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			seen = r.Method
+			w.WriteHeader(http.StatusOK)
+		})),
+	)
+
+	methods := []string{"OPTIONS", "GET", "HEAD", "PUT", "DELETE", "MKCOL", "COPY", "MOVE", "PROPFIND", "PROPPATCH", "LOCK", "UNLOCK"}
+	for _, m := range methods {
+		seen = ""
+		req := httptest.NewRequest(m, "/dav/home/item", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || seen != m {
+			t.Errorf("method %s: status=%d seen=%q, want (200, %q)", m, rec.Code, seen, m)
+		}
+	}
+}

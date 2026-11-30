@@ -17,6 +17,14 @@ import (
 	"github.com/abraham/davd/internal/config"
 )
 
+func init() {
+	// chi/v5 only routes standard HTTP methods through Mount unless WebDAV methods
+	// are explicitly registered.
+	for _, m := range []string{"PROPFIND", "PROPPATCH", "MKCOL", "COPY", "MOVE", "LOCK", "UNLOCK"} {
+		chi.RegisterMethod(m)
+	}
+}
+
 const (
 	// Fixed HTTP server timeouts per architecture spec (§5, §7).
 	ReadHeaderTimeout     = 10 * time.Second

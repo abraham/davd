@@ -1,0 +1,40 @@
+// Package webdav is a vendored fork of golang.org/x/net/webdav hardened for davd.
+//
+// Upstream repository: https://go.googlesource.com/net (subdirectory webdav)
+// Pinned upstream commit: fd4c9ad541370b6cd20aa7915cb34d3802ecc41c
+//
+// # Divergence List from Upstream
+//
+//  1. Rewritten PUT (webdav.go, davd_ext.go): stages uploads via optional
+//     StagedFileSystem with explicit Commit(), evaluates If-Match/If-None-Match
+//     and optional QuotaReserver (using Content-Length / X-Expected-Entity-Length)
+//     before reading the body, copies with pooled 64 KiB buffers, returns 201 on
+//     create and 204 on overwrite, and maps quota (507), MaxBytesError (413),
+//     conflict (409), and permission/forbidden (403) errors precisely.
+//  2. Efficient batched PROPFIND walk (file.go, prop.go, webdav.go): reads
+//     directories in batches via fs.ReadDirFile, reuses entry FileInfo without
+//     re-opening entries, applies optional FileInfoWrapper, reads dead properties
+//     via optional DeadPropsFileSystem only when requested, buffers multistatus
+//     XML output, and gzips responses at gzip.BestSpeed when accepted by client.
+//  3. Depth & COPY guards (webdav.go, file.go): rejects PROPFIND Depth: infinity
+//     and missing Depth with 403 <D:propfind-finite-depth/>, blocks parent-into-child
+//     COPY/MOVE, caps recursive COPY entries (default 100,000), copies dead
+//     properties on files and directories, and cleans up newly-created partial
+//     destination trees on COPY failure.
+//  4. Overwrite & cross-mount MOVE (webdav.go, file.go): treats omitted Overwrite
+//     as T on MOVE per RFC 4918 §9.9, validates Overwrite values, maps missing
+//     source (404) and missing destination parent (409), and supports cross-mount
+//     MOVE via copy + delete when Rename returns ErrCrossMount.
+//  5. XML body size limits (webdav.go, xml.go): caps PROPFIND, PROPPATCH, and
+//     LOCK request bodies at 1 MiB via http.MaxBytesReader (returning 413).
+//  6. Method & response hardening (webdav.go): rejects POST with 405 and omits it
+//     from Allow; sets X-Content-Type-Options: nosniff, Content-Security-Policy:
+//     sandbox; default-src 'none', and Content-Disposition: attachment for active
+//     MIME types on GET/HEAD; preserves bare *os.File in http.ServeContent for
+//     zero-copy sendfile; matches Handler.PublicHost in If-header resource tags.
+//  7. LOCK creation uses StagedFileSystem when available, returns 409 on
+//     missing parent collections, supports shared write locks (RFC 4918 §6.1),
+//     evaluates Condition.Not and Condition.ETag conjunctions in If headers
+//     (RFC 4918 §10.4.3), and rejects invalid empty prefixed xmlns declarations
+//     (XML Namespaces 1.0 §3) in internal/xml.
+package webdav

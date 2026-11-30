@@ -2,12 +2,16 @@ package storage
 
 import (
 	"context"
-	"fmt"
+	"io/fs"
 	"mime"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // fallbackMIMETypes covers common extensions that may be absent when /etc/mime.types
@@ -71,10 +75,33 @@ func (fi *FileInfo) Name() string {
 
 // ETag returns a strong quoted ETag derived from (inode, size, mtime_ns).
 func (fi *FileInfo) ETag(context.Context) (string, error) {
-	if st, ok := fi.FileInfo.Sys().(*syscall.Stat_t); ok && st != nil {
-		return fmt.Sprintf(`"%x-%x-%x"`, st.Ino, fi.FileInfo.Size(), fi.FileInfo.ModTime().UnixNano()), nil
+	var buf [64]byte
+	return string(fi.AppendETag(buf[:0])), nil
+}
+
+// AppendETag appends the strong quoted ETag to dst with zero heap allocations.
+func (fi *FileInfo) AppendETag(dst []byte) []byte {
+	if sfi, ok := fi.FileInfo.(*statFileInfo); ok {
+		return sfi.AppendETag(dst)
 	}
-	return fmt.Sprintf(`"%x-%x"`, fi.FileInfo.Size(), fi.FileInfo.ModTime().UnixNano()), nil
+	if st, ok := fi.FileInfo.Sys().(*syscall.Stat_t); ok && st != nil {
+		return appendInodeETag(dst, st.Ino, fi.FileInfo.Size(), fi.FileInfo.ModTime().UnixNano())
+	}
+	dst = append(dst, '"')
+	dst = strconv.AppendInt(dst, fi.FileInfo.Size(), 16)
+	dst = append(dst, '-')
+	dst = strconv.AppendInt(dst, fi.FileInfo.ModTime().UnixNano(), 16)
+	return append(dst, '"')
+}
+
+func appendInodeETag(dst []byte, ino uint64, size, mtimeNS int64) []byte {
+	dst = append(dst, '"')
+	dst = strconv.AppendUint(dst, ino, 16)
+	dst = append(dst, '-')
+	dst = strconv.AppendInt(dst, size, 16)
+	dst = append(dst, '-')
+	dst = strconv.AppendInt(dst, mtimeNS, 16)
+	return append(dst, '"')
 }
 
 // ContentType returns an extension-based MIME type for regular files, falling back to
@@ -83,14 +110,87 @@ func (fi *FileInfo) ContentType(context.Context) (string, error) {
 	if fi.FileInfo.IsDir() {
 		return "", ErrNotImplemented
 	}
-	ext := strings.ToLower(filepath.Ext(fi.Name()))
+	return contentTypeForName(fi.Name()), nil
+}
+
+func contentTypeForName(name string) string {
+	ext := filepath.Ext(name)
 	if ext != "" {
+		// Fast lowercase check without allocating when already lowercase ASCII.
+		ext = lowerASCII(ext)
 		if ct := mime.TypeByExtension(ext); ct != "" {
-			return ct, nil
+			return ct
 		}
 		if ct, ok := fallbackMIMETypes[ext]; ok {
-			return ct, nil
+			return ct
 		}
 	}
-	return "application/octet-stream", nil
+	return "application/octet-stream"
+}
+
+func lowerASCII(s string) string {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 'A' && s[i] <= 'Z' {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
+// statFileInfo implements os.FileInfo, ETager, and ContentTyper directly from
+// a unix.Stat_t obtained via fstatat, avoiding double wrapper allocation.
+type statFileInfo struct {
+	name    string
+	size    int64
+	mode    fs.FileMode
+	modTime time.Time
+	ino     uint64
+}
+
+func makeStatFileInfo(name string, st *unix.Stat_t) statFileInfo {
+	mode := fs.FileMode(st.Mode & 0o777)
+	switch st.Mode & unix.S_IFMT {
+	case unix.S_IFDIR:
+		mode |= fs.ModeDir
+	case unix.S_IFLNK:
+		mode |= fs.ModeSymlink
+	case unix.S_IFIFO:
+		mode |= fs.ModeNamedPipe
+	case unix.S_IFSOCK:
+		mode |= fs.ModeSocket
+	case unix.S_IFCHR:
+		mode |= fs.ModeDevice | fs.ModeCharDevice
+	case unix.S_IFBLK:
+		mode |= fs.ModeDevice
+	}
+	return statFileInfo{
+		name:    name,
+		size:    st.Size,
+		mode:    mode,
+		modTime: statMtime(st),
+		ino:     st.Ino,
+	}
+}
+
+func (s *statFileInfo) Name() string       { return s.name }
+func (s *statFileInfo) Size() int64        { return s.size }
+func (s *statFileInfo) Mode() fs.FileMode  { return s.mode }
+func (s *statFileInfo) ModTime() time.Time { return s.modTime }
+func (s *statFileInfo) IsDir() bool        { return s.mode.IsDir() }
+func (s *statFileInfo) Sys() any           { return nil }
+
+func (s *statFileInfo) ETag(context.Context) (string, error) {
+	var buf [64]byte
+	return string(s.AppendETag(buf[:0])), nil
+}
+
+func (s *statFileInfo) AppendETag(dst []byte) []byte {
+	return appendInodeETag(dst, s.ino, s.size, s.modTime.UnixNano())
+}
+
+func (s *statFileInfo) ContentType(context.Context) (string, error) {
+	if s.mode.IsDir() {
+		return "", ErrNotImplemented
+	}
+	return contentTypeForName(s.name), nil
 }

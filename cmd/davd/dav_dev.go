@@ -19,7 +19,7 @@ import (
 
 // Test-only HTTP Basic Auth stub compiled exclusively under -tags davdtest for
 // integration and litmus testing. Never included in release binaries.
-func buildServerRuntime(_ context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, _ *auth.MasterKey, logger *slog.Logger) serverRuntime {
+func buildServerRuntime(_ context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, _ *auth.MasterKey, logger *slog.Logger) (serverRuntime, error) {
 	logger.Warn("davdtest build tag active: test-only WebDAV auth stub enabled (NOT FOR PRODUCTION)")
 
 	locks := dav.NewLockManager()
@@ -60,5 +60,5 @@ func buildServerRuntime(_ context.Context, cfg *config.Config, localStore *stora
 			}),
 			server.WithDAVHandler(stubAuth),
 		},
-	}
+	}, nil
 }

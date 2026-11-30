@@ -5,13 +5,22 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/abraham/davd/internal/auth"
+	"github.com/abraham/davd/internal/config"
+	"github.com/abraham/davd/internal/storage"
+	"github.com/abraham/davd/internal/store"
 )
 
 func writeConfigWithMetrics(t *testing.T, listen, metricsListen string) string {
@@ -113,5 +122,85 @@ func TestServeDrainsMetricsAndBackgroundWorkersOnShutdown(t *testing.T) {
 	if resp, err := client.Get("http://" + metricsAddr + "/metrics"); err == nil {
 		_ = resp.Body.Close()
 		t.Errorf("metrics endpoint still reachable after shutdown (status=%d)", resp.StatusCode)
+	}
+}
+
+type failingQuotaStore struct {
+	store.Store
+	listUsersErr   error
+	ensureShareErr error
+}
+
+func (f *failingQuotaStore) ListUsers(ctx context.Context) ([]*store.User, error) {
+	if f.listUsersErr != nil {
+		return nil, f.listUsersErr
+	}
+	return nil, nil
+}
+
+func (f *failingQuotaStore) EnsureShare(ctx context.Context, name string) (*store.ShareAccounting, error) {
+	if f.ensureShareErr != nil {
+		return nil, f.ensureShareErr
+	}
+	return &store.ShareAccounting{Name: name}, nil
+}
+
+func TestBuildServerRuntimeFailsOnQuotaPreloadErrors(t *testing.T) {
+	dataDir := t.TempDir()
+	localStore := storage.NewLocalStore(dataDir)
+	mk, _, err := auth.LoadOrCreateMasterKey(dataDir)
+	if err != nil {
+		t.Fatalf("LoadOrCreateMasterKey: %v", err)
+	}
+
+	pubURL, _ := url.Parse("https://dav.example.com")
+	issURL, _ := url.Parse("https://auth.example.com/application/o/davd/")
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+
+	sentinelList := errors.New("db users read failed")
+	sentinelShare := errors.New("db share init failed")
+
+	tests := []struct {
+		name    string
+		shares  []config.ShareConfig
+		st      store.Store
+		wantErr error
+	}{
+		{
+			name:    "ListUsers failure aborts startup",
+			st:      &failingQuotaStore{listUsersErr: sentinelList},
+			wantErr: sentinelList,
+		},
+		{
+			name: "EnsureShare failure aborts startup",
+			shares: []config.ShareConfig{
+				{Name: "team", Access: map[string]config.AccessLevel{"eng": config.AccessWrite}},
+			},
+			st:      &failingQuotaStore{ensureShareErr: sentinelShare},
+			wantErr: sentinelShare,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := &config.Config{
+				PublicURL:     pubURL,
+				Listen:        "127.0.0.1:0",
+				ListenNetwork: "tcp",
+				ListenAddress: "127.0.0.1:0",
+				DataDir:       dataDir,
+				OIDC: config.OIDCConfig{
+					Issuer:       issURL,
+					ClientID:     "davd",
+					ClientSecret: "secret",
+				},
+				Shares: tt.shares,
+			}
+
+			_, err := buildServerRuntime(t.Context(), cfg, localStore, tt.st, mk, logger)
+			if !errors.Is(err, tt.wantErr) {
+				t.Fatalf("buildServerRuntime err = %v, want %v", err, tt.wantErr)
+			}
+		})
 	}
 }

@@ -109,7 +109,11 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 	}()
 
-	rt := buildServerRuntime(ctx, cfg, localStore, db, masterKey, logger)
+	rt, err := buildServerRuntime(ctx, cfg, localStore, db, masterKey, logger)
+	if err != nil {
+		logger.Error("failed to initialize server runtime", "error", err)
+		return 1
+	}
 	srv := server.New(cfg, logger, rt.options...)
 
 	runCtx, cancelRun := context.WithCancel(ctx)

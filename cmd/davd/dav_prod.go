@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 
 	"github.com/abraham/davd/internal/auth"
@@ -15,7 +16,7 @@ import (
 	"github.com/abraham/davd/internal/store"
 )
 
-func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, masterKey *auth.MasterKey, logger *slog.Logger) serverRuntime {
+func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, masterKey *auth.MasterKey, logger *slog.Logger) (serverRuntime, error) {
 	oidcSvc := auth.NewOIDCService(cfg.OIDC.Issuer.String(), nil, logger)
 
 	bearerAuth := auth.NewBearerAuthenticator(
@@ -44,21 +45,22 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 	)
 
 	quotaMgr := storage.NewQuotaManager(cfg.DataDir, db)
-	if users, err := db.ListUsers(ctx); err == nil {
-		for _, u := range users {
-			limit := cfg.DefaultQuota
-			if u.QuotaBytes != nil {
-				limit = *u.QuotaBytes
-			}
-			used := u.UsedBytes
-			quotaMgr.ConfigureAccount("user:"+u.ID, limit, &used)
+	users, err := db.ListUsers(ctx)
+	if err != nil {
+		return serverRuntime{}, fmt.Errorf("preload user quotas: %w", err)
+	}
+	for _, u := range users {
+		limit := cfg.DefaultQuota
+		if u.QuotaBytes != nil {
+			limit = *u.QuotaBytes
 		}
+		used := u.UsedBytes
+		quotaMgr.ConfigureAccount("user:"+u.ID, limit, &used)
 	}
 	for _, sh := range cfg.Shares {
 		sa, err := db.EnsureShare(ctx, sh.Name)
 		if err != nil {
-			logger.Warn("failed to initialize share accounting row", "share", sh.Name, "error", err)
-			continue
+			return serverRuntime{}, fmt.Errorf("preload share %q quota: %w", sh.Name, err)
 		}
 		used := sa.UsedBytes
 		quotaMgr.ConfigureAccount("share:"+sh.Name, sh.Quota, &used)
@@ -151,5 +153,5 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 		options:       opts,
 		metricsServer: metricsServer,
 		workers:       workers,
-	}
+	}, nil
 }

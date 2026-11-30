@@ -10,8 +10,14 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
+
 	"github.com/abraham/davd/internal/store"
 )
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
 
 func openTestDB(t *testing.T, opts ...store.Option) (*store.SQLiteStore, string) {
 	t.Helper()
@@ -25,6 +31,7 @@ func openTestDB(t *testing.T, opts ...store.Option) (*store.SQLiteStore, string)
 }
 
 func TestCanonicalUserID(t *testing.T) {
+	t.Parallel()
 	id1 := store.CanonicalUserID("https://auth.example.com/", "user-123")
 	id2 := store.CanonicalUserID("https://auth.example.com/", "user-123")
 	if id1 != id2 {
@@ -43,6 +50,7 @@ func TestCanonicalUserID(t *testing.T) {
 }
 
 func TestMigrationsIdempotentAndReopen(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "davd.db")
 
@@ -83,6 +91,7 @@ func TestMigrationsIdempotentAndReopen(t *testing.T) {
 }
 
 func TestUserJITProvisioningAndLifecycle(t *testing.T) {
+	t.Parallel()
 	st, _ := openTestDB(t)
 	ctx := t.Context()
 
@@ -173,6 +182,7 @@ func TestUserJITProvisioningAndLifecycle(t *testing.T) {
 }
 
 func TestAppTokensSoftDeleteAndForeignKeyCascade(t *testing.T) {
+	t.Parallel()
 	st, _ := openTestDB(t)
 	ctx := t.Context()
 
@@ -256,6 +266,7 @@ func TestAppTokensSoftDeleteAndForeignKeyCascade(t *testing.T) {
 }
 
 func TestBatchedCounterCoalescingAndCloseFlush(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "davd.db")
 
@@ -335,6 +346,7 @@ func TestBatchedCounterCoalescingAndCloseFlush(t *testing.T) {
 }
 
 func TestConcurrentStoreAccessUnderRace(t *testing.T) {
+	t.Parallel()
 	st, _ := openTestDB(t, store.WithFlushInterval(20*time.Millisecond))
 	ctx := t.Context()
 

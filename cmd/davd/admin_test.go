@@ -13,6 +13,7 @@ import (
 )
 
 func TestAdminUsersTokensAndRotateKey(t *testing.T) {
+	t.Parallel()
 	cfgPath := writeMinimalConfig(t, "127.0.0.1:0")
 	dataDir := filepath.Join(filepath.Dir(cfgPath), "data")
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
@@ -160,6 +161,7 @@ func TestAdminUsersTokensAndRotateKey(t *testing.T) {
 }
 
 func TestBackupRestoreDrillAndUserDeleteRestore(t *testing.T) {
+	t.Parallel()
 	cfgPath := writeMinimalConfig(t, "127.0.0.1:0")
 	dataDir := filepath.Join(filepath.Dir(cfgPath), "data")
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {

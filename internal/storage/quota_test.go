@@ -18,6 +18,7 @@ import (
 )
 
 func TestQuotaConcurrentOverwritesSettleExactly(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
 	lfs, err := storage.OpenLocalFS(rootDir)
 	if err != nil {
@@ -72,6 +73,7 @@ func TestQuotaConcurrentOverwritesSettleExactly(t *testing.T) {
 }
 
 func TestQuotaMidStreamOverflowAndOnePercentDiskFloor(t *testing.T) {
+	t.Parallel()
 	rootDir := t.TempDir()
 	lfs, err := storage.OpenLocalFS(rootDir)
 	if err != nil {
@@ -140,6 +142,7 @@ func TestQuotaMidStreamOverflowAndOnePercentDiskFloor(t *testing.T) {
 }
 
 func TestReconcileHealsDriftAndReportsNonNFC(t *testing.T) {
+	t.Parallel()
 	dataDir := t.TempDir()
 	localStore := storage.NewLocalStore(dataDir)
 	if _, err := localStore.Init(); err != nil {
@@ -188,6 +191,7 @@ func TestReconcileHealsDriftAndReportsNonNFC(t *testing.T) {
 }
 
 func TestPurgeExpiredDeletedUsers30DayRetention(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dataDir := t.TempDir()
 	localStore := storage.NewLocalStore(dataDir)

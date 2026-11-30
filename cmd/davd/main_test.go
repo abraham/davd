@@ -51,6 +51,7 @@ func pickFreePort(t *testing.T) string {
 }
 
 func TestServeMinimalConfigAndHealthcheckTCP(t *testing.T) {
+	t.Parallel()
 	addr := pickFreePort(t)
 	cfgPath := writeMinimalConfig(t, addr)
 
@@ -103,6 +104,7 @@ func TestServeMinimalConfigAndHealthcheckTCP(t *testing.T) {
 }
 
 func TestHealthcheckUnixSocket(t *testing.T) {
+	t.Parallel()
 	//nolint:usetesting // t.TempDir() path can exceed macOS 104-byte Unix socket sun_path limit
 	tmpDir, err := os.MkdirTemp("", "davd-hc-*")
 	if err != nil {
@@ -142,6 +144,7 @@ func TestHealthcheckUnixSocket(t *testing.T) {
 }
 
 func TestRunRejectsInvalidConfigAndUnknownSubcommand(t *testing.T) {
+	t.Parallel()
 	badCfg := filepath.Join(t.TempDir(), "bad.yaml")
 	if err := os.WriteFile(badCfg, []byte("public_url: http://insecure.example.com\n"), 0o600); err != nil {
 		t.Fatalf("write bad config: %v", err)
@@ -159,6 +162,7 @@ func TestRunRejectsInvalidConfigAndUnknownSubcommand(t *testing.T) {
 }
 
 func TestHealthcheckWildcardBindAddress(t *testing.T) {
+	t.Parallel()
 	_, port, err := net.SplitHostPort(pickFreePort(t))
 	if err != nil {
 		t.Fatalf("SplitHostPort: %v", err)

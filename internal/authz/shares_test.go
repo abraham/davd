@@ -63,6 +63,7 @@ func makePrincipal(t *testing.T, db store.Store, sub string, groups []string, re
 }
 
 func TestSharedSpacesGroupACLsAndListingVisibility(t *testing.T) {
+	t.Parallel()
 	shares := []config.ShareConfig{
 		{
 			Name: "team",
@@ -143,6 +144,7 @@ func TestSharedSpacesGroupACLsAndListingVisibility(t *testing.T) {
 }
 
 func TestSharedLockVisibilityAcrossUsers(t *testing.T) {
+	t.Parallel()
 	shares := []config.ShareConfig{{
 		Name:   "team",
 		Access: map[string]config.AccessLevel{"engineering": config.AccessWrite},
@@ -182,6 +184,7 @@ func TestSharedLockVisibilityAcrossUsers(t *testing.T) {
 }
 
 func TestTokenScopeIntersectionWithShares(t *testing.T) {
+	t.Parallel()
 	shares := []config.ShareConfig{
 		{Name: "team", Access: map[string]config.AccessLevel{"engineering": config.AccessWrite}},
 		{Name: "finance", Access: map[string]config.AccessLevel{"finance": config.AccessWrite}},
@@ -237,6 +240,7 @@ func TestTokenScopeIntersectionWithShares(t *testing.T) {
 }
 
 func TestCrossMountCopyMoveBoundariesAndDeadProps(t *testing.T) {
+	t.Parallel()
 	shares := []config.ShareConfig{
 		{
 			Name: "team",

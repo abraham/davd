@@ -18,6 +18,7 @@ func mustPrefixes(cidrs ...string) []netip.Prefix {
 }
 
 func TestTrustedProxyMiddleware(t *testing.T) {
+	t.Parallel()
 	defaultTrusted := mustPrefixes("127.0.0.1/32", "::1/128", "10.0.0.0/24")
 
 	tests := []struct {
@@ -222,6 +223,7 @@ func TestTrustedProxyMiddleware(t *testing.T) {
 }
 
 func TestProxyAuthHeadersIgnoredAndStripped(t *testing.T) {
+	t.Parallel()
 	headers := []string{
 		"Remote-User",
 		"X-Remote-User",
@@ -253,6 +255,7 @@ func TestProxyAuthHeadersIgnoredAndStripped(t *testing.T) {
 }
 
 func TestRequireHTTPSRejectsUnverifiedCredentials(t *testing.T) {
+	t.Parallel()
 	trusted := mustPrefixes("127.0.0.1/32")
 	called := false
 	h := server.TrustedProxy(trusted)(server.RequireHTTPS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -1,0 +1,368 @@
+package auth_test
+
+import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-jose/go-jose/v4"
+
+	"github.com/abraham/davd/internal/auth"
+	"github.com/abraham/davd/internal/authz"
+	"github.com/abraham/davd/internal/config"
+	"github.com/abraham/davd/internal/dav"
+	"github.com/abraham/davd/internal/server"
+	"github.com/abraham/davd/internal/storage"
+	"github.com/abraham/davd/internal/store"
+)
+
+func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
+	t.Parallel()
+	// Full mock HTTPS OIDC IdP with /authorize, /token (PKCE + refresh_token), /jwks, /userinfo.
+	rsaPriv, rsaPub := genRSAKey(t, "portal-k1")
+
+	var mu sync.Mutex
+	expectedCode := "auth-code-123"
+	var storedChallenge, storedNonce string
+	activeRefreshToken := "rt-initial-1"
+	refreshInvalidGrant := false
+	currentGroups := []string{"dav-users", "engineering"}
+
+	var idpSrv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                 idpSrv.URL,
+			"authorization_endpoint": idpSrv.URL + "/authorize",
+			"token_endpoint":         idpSrv.URL + "/token",
+			"jwks_uri":               idpSrv.URL + "/jwks",
+			"userinfo_endpoint":      idpSrv.URL + "/userinfo",
+		})
+	})
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{rsaPub}})
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		mu.Lock()
+		defer mu.Unlock()
+		switch r.FormValue("grant_type") {
+		case "authorization_code":
+			if r.FormValue("code") != expectedCode {
+				http.Error(w, `{"error":"invalid_grant"}`, http.StatusBadRequest)
+				return
+			}
+			// Verify PKCE S256 code_verifier matches code_challenge!
+			verifier := r.FormValue("code_verifier")
+			h := sha256.Sum256([]byte(verifier))
+			gotChallenge := base64.RawURLEncoding.EncodeToString(h[:])
+			if gotChallenge != storedChallenge {
+				http.Error(w, `{"error":"invalid_grant","error_description":"pkce mismatch"}`, http.StatusBadRequest)
+				return
+			}
+			idTok := signJWT(t, jose.RS256, rsaPriv, "portal-k1", "JWT", map[string]any{
+				"iss":    idpSrv.URL,
+				"sub":    "authentik-alice",
+				"aud":    "davd",
+				"exp":    time.Now().Add(10 * time.Minute).Unix(),
+				"iat":    time.Now().Unix(),
+				"nonce":  storedNonce,
+				"name":   "Alice",
+				"email":  "alice@example.com",
+				"groups": currentGroups,
+			})
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "at-1",
+				"token_type":    "Bearer",
+				"expires_in":    300,
+				"refresh_token": activeRefreshToken,
+				"id_token":      idTok,
+			})
+		case "refresh_token":
+			if refreshInvalidGrant || r.FormValue("refresh_token") != activeRefreshToken {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_grant"})
+				return
+			}
+			activeRefreshToken = "rt-rotated-2"
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"access_token":  "at-refreshed",
+				"token_type":    "Bearer",
+				"expires_in":    300,
+				"refresh_token": activeRefreshToken,
+			})
+		default:
+			http.Error(w, `{"error":"unsupported_grant_type"}`, http.StatusBadRequest)
+		}
+	})
+	mux.HandleFunc("/userinfo", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		groups := slices.Clone(currentGroups)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sub":    "authentik-alice",
+			"name":   "Alice",
+			"email":  "alice@example.com",
+			"groups": groups,
+		})
+	})
+
+	idpSrv = httptest.NewTLSServer(mux)
+	defer idpSrv.Close()
+
+	dataDir := t.TempDir()
+	localStore := storage.NewLocalStore(dataDir)
+	_, _ = localStore.Init()
+	st := openTestStore(t)
+	mk, _, _ := auth.LoadOrCreateMasterKey(dataDir)
+	logger := slog.New(slog.DiscardHandler)
+
+	var clockMu sync.Mutex
+	curTime := time.Now().UTC().Truncate(time.Second)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	oidcSvc := auth.NewOIDCService(idpSrv.URL, idpSrv.Client(), logger, auth.WithClock(clock))
+	if err := oidcSvc.Init(t.Context()); err != nil {
+		t.Fatalf("OIDCService.Init: %v", err)
+	}
+
+	pubURL, _ := url.Parse("https://dav.example.com")
+	issURL, _ := url.Parse(idpSrv.URL)
+
+	bearerAuth := auth.NewBearerAuthenticator(auth.BearerConfig{
+		OIDC:          oidcSvc,
+		Store:         st,
+		Issuer:        idpSrv.URL,
+		ClientID:      "davd",
+		RequiredGroup: "dav-users",
+		HTTPClient:    idpSrv.Client(),
+	}, auth.WithBearerClock(clock))
+	appSvc := auth.NewAppPasswordService(st, mk, "dav-users", auth.WithAppPasswordClock(clock))
+	revalidator := auth.NewRevalidator(auth.RevalidatorConfig{
+		OIDC:          oidcSvc,
+		Store:         st,
+		MasterKey:     mk,
+		AppPasswords:  appSvc,
+		Bearer:        bearerAuth,
+		ClientID:      "davd",
+		ClientSecret:  "client-sec",
+		RequiredGroup: "dav-users",
+		HTTPClient:    idpSrv.Client(),
+		Logger:        logger,
+	}, auth.WithRevalidatorClock(clock))
+	portal, err := auth.NewPortalHandler(auth.PortalConfig{
+		PublicURL:     pubURL,
+		OIDC:          oidcSvc,
+		Store:         st,
+		MasterKey:     mk,
+		AppPasswords:  appSvc,
+		ClientID:      "davd",
+		ClientSecret:  "client-sec",
+		RequiredGroup: "dav-users",
+		DefaultQuota:  50 << 30,
+		HTTPClient:    idpSrv.Client(),
+		Logger:        logger,
+	}, auth.WithPortalClock(clock))
+	if err != nil {
+		t.Fatalf("NewPortalHandler: %v", err)
+	}
+
+	davH := dav.NewHandler(pubURL, dav.NewLockManager(), authz.NewHomeMountResolver(localStore, st), logger)
+	protectedDAV := auth.Middleware(pubURL, bearerAuth, appSvc, logger)(davH)
+
+	srv := server.New(&config.Config{
+		PublicURL:      pubURL,
+		Listen:         "127.0.0.1:0",
+		ListenNetwork:  "tcp",
+		ListenAddress:  "127.0.0.1:0",
+		DataDir:        dataDir,
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+		OIDC:           config.OIDCConfig{Issuer: issURL, ClientID: "davd", ClientSecret: "client-sec"},
+	}, logger,
+		server.WithAccountHandler(portal),
+		server.WithDAVHandler(protectedDAV),
+	)
+
+	// Helper sending HTTPS-proxied requests carrying a cookie jar.
+	cookies := map[string]*http.Cookie{}
+	doPortal := func(method, target string, body io.Reader, hdrs map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, body)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Host = "dav.example.com"
+		req.Header.Set("X-Forwarded-Proto", "https")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		for _, c := range rec.Result().Cookies() {
+			if c.MaxAge < 0 {
+				delete(cookies, c.Name)
+			} else {
+				cookies[c.Name] = c
+			}
+		}
+		return rec
+	}
+
+	// 1. Start OIDC PKCE login at /_/login.
+	loginRec := doPortal(http.MethodGet, "/_/login", nil, nil)
+	if loginRec.Code != http.StatusFound {
+		t.Fatalf("GET /_/login = %d, want 302", loginRec.Code)
+	}
+	authURL, err := url.Parse(loginRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse authorize URL: %v", err)
+	}
+	q := authURL.Query()
+	if q.Get("code_challenge_method") != "S256" || q.Get("redirect_uri") != "https://dav.example.com/_/callback" {
+		t.Fatalf("unexpected authorize params: %v", q)
+	}
+	if !strings.Contains(q.Get("scope"), "offline_access") {
+		t.Fatalf("missing offline_access scope: %q", q.Get("scope"))
+	}
+	mu.Lock()
+	storedChallenge = q.Get("code_challenge")
+	storedNonce = q.Get("nonce")
+	mu.Unlock()
+
+	// Verify login cookie uses __Host- prefix, Secure, HttpOnly, SameSite=Lax.
+	lc := cookies["__Host-davd-login"]
+	if lc == nil || !lc.Secure || !lc.HttpOnly || lc.SameSite != http.SameSiteLaxMode || lc.Path != "/" {
+		t.Fatalf("invalid login cookie attributes: %+v", lc)
+	}
+
+	// 2. Complete OIDC callback.
+	cbURL := "/_/callback?code=" + expectedCode + "&state=" + url.QueryEscape(q.Get("state"))
+	cbRec := doPortal(http.MethodGet, cbURL, nil, nil)
+	if cbRec.Code != http.StatusSeeOther || cbRec.Header().Get("Location") != "/_/account" {
+		t.Fatalf("callback = (%d, %q), want (303, /_/account): %s", cbRec.Code, cbRec.Header().Get("Location"), cbRec.Body.String())
+	}
+	sc := cookies["__Host-davd-session"]
+	if sc == nil || !sc.Secure || !sc.HttpOnly || sc.MaxAge != int(auth.SessionLifetime.Seconds()) {
+		t.Fatalf("invalid session cookie: %+v", sc)
+	}
+
+	// 3. Cross-site POST to /_/account/tokens must be blocked by http.CrossOriginProtection (403)!
+	csrfRec := doPortal(http.MethodPost, "/_/account/tokens", strings.NewReader("name=Evil&expiry_days=30"), map[string]string{
+		"Content-Type":   "application/x-www-form-urlencoded",
+		"Sec-Fetch-Site": "cross-site",
+		"Origin":         "https://evil.example.com",
+	})
+	if csrfRec.Code != http.StatusForbidden {
+		t.Fatalf("cross-site POST status = %d, want 403", csrfRec.Code)
+	}
+
+	// 4. Same-origin POST mints an app password.
+	mintRec := doPortal(http.MethodPost, "/_/account/tokens", strings.NewReader("name=Finder&expiry_days=90"), map[string]string{
+		"Content-Type":   "application/x-www-form-urlencoded",
+		"Sec-Fetch-Site": "same-origin",
+		"Origin":         "https://dav.example.com",
+	})
+	if mintRec.Code != http.StatusSeeOther {
+		t.Fatalf("mint POST status = %d, want 303", mintRec.Code)
+	}
+
+	// 5. Render /_/account: token displayed ONCE with connection snippets and strict CSP/no-store.
+	acctRec := doPortal(http.MethodGet, "/_/account", nil, nil)
+	if acctRec.Code != http.StatusOK {
+		t.Fatalf("GET /_/account = %d, want 200", acctRec.Code)
+	}
+	if !strings.Contains(acctRec.Header().Get("Cache-Control"), "no-store") {
+		t.Errorf("missing Cache-Control: no-store on /_/account")
+	}
+	if !strings.Contains(acctRec.Header().Get("Content-Security-Policy"), "default-src 'none'") {
+		t.Errorf("missing strict CSP on /_/account")
+	}
+	re := regexp.MustCompile(`davd_[0-9A-Za-z]{12}_[0-9A-Za-z]{49}`)
+	mintedPlaintext := re.FindString(acctRec.Body.String())
+	if mintedPlaintext == "" {
+		t.Fatalf("minted app password not found in /_/account HTML")
+	}
+	if !strings.Contains(acctRec.Body.String(), "rclone config create") {
+		t.Errorf("missing rclone connection snippet in /_/account")
+	}
+	// Reloading /_/account must NOT display plaintext again!
+	acctRec2 := doPortal(http.MethodGet, "/_/account", nil, nil)
+	if strings.Contains(acctRec2.Body.String(), mintedPlaintext) {
+		t.Errorf("plaintext app password was displayed more than once on reload!")
+	}
+
+	// 6. Use minted App Password to PUT and GET via WebDAV Basic Auth.
+	putReq := httptest.NewRequest(http.MethodPut, "/dav/home/from-finder.txt", strings.NewReader("synced!"))
+	putReq.RemoteAddr = "127.0.0.1:12345"
+	putReq.Header.Set("X-Forwarded-Proto", "https")
+	putReq.SetBasicAuth("alice@example.com", mintedPlaintext)
+	putRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusCreated {
+		t.Fatalf("WebDAV PUT with minted app password = %d, want 201", putRec.Code)
+	}
+
+	// 7. Step-up enforcement: after 11 minutes, minting redirects to /_/login?stepup=1.
+	clockMu.Lock()
+	curTime = curTime.Add(11 * time.Minute)
+	clockMu.Unlock()
+	stepUpRec := doPortal(http.MethodPost, "/_/account/tokens", strings.NewReader("name=Second&expiry_days=30"), map[string]string{
+		"Content-Type":   "application/x-www-form-urlencoded",
+		"Sec-Fetch-Site": "same-origin",
+	})
+	if stepUpRec.Code != http.StatusSeeOther || !strings.Contains(stepUpRec.Header().Get("Location"), "stepup=1") {
+		t.Fatalf("expected step-up redirect after 11m, got (%d, %q)", stepUpRec.Code, stepUpRec.Header().Get("Location"))
+	}
+
+	// 8. Hourly identity revalidation updates groups snapshot and rotated refresh token.
+	mu.Lock()
+	currentGroups = []string{"dav-users", "design"}
+	mu.Unlock()
+	if err := revalidator.RevalidateAll(t.Context()); err != nil {
+		t.Fatalf("RevalidateAll success case: %v", err)
+	}
+	aliceID := store.CanonicalUserID(idpSrv.URL, "authentik-alice")
+	uAfter, _ := st.GetUser(t.Context(), aliceID)
+	if !slices.Equal(uAfter.GroupsSnapshot, []string{"dav-users", "design"}) {
+		t.Errorf("revalidated groups = %v, want [dav-users design]", uAfter.GroupsSnapshot)
+	}
+
+	// 9. When IdP returns invalid_grant (user disabled/offboarded in authentik),
+	//    RevalidateAll immediately disables user and rejects app password!
+	mu.Lock()
+	refreshInvalidGrant = true
+	mu.Unlock()
+	if err := revalidator.RevalidateAll(t.Context()); err != nil {
+		t.Fatalf("RevalidateAll invalid_grant should disable cleanly, got err: %v", err)
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "/dav/home/from-finder.txt", nil)
+	getReq.RemoteAddr = "127.0.0.1:12345"
+	getReq.Header.Set("X-Forwarded-Proto", "https")
+	getReq.SetBasicAuth("alice@example.com", mintedPlaintext)
+	getRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusForbidden {
+		t.Fatalf("after invalid_grant offboarding, WebDAV GET = %d, want 403", getRec.Code)
+	}
+}

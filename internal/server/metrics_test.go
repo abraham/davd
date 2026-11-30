@@ -16,6 +16,7 @@ import (
 )
 
 func TestMetricsIsolatedOnSeparateListenerAndBoundedCardinality(t *testing.T) {
+	t.Parallel()
 	qm := storage.NewQuotaManager(t.TempDir(), nil)
 	// Populate 25 accounts to verify top-N strictly bounds series cardinality to <= 10.
 	for i := range 25 {

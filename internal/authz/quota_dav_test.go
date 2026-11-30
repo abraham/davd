@@ -34,6 +34,7 @@ func (p *panicOnReadBody) Read([]byte) (int, error) {
 func (p *panicOnReadBody) Close() error { return nil }
 
 func TestWebDAVQuotaEarly507FinderHeaderShareChargingAndTransfer(t *testing.T) {
+	t.Parallel()
 	dataDir := t.TempDir()
 	localStore := storage.NewLocalStore(dataDir)
 	if _, err := localStore.Init(); err != nil {
@@ -129,6 +130,7 @@ func TestWebDAVQuotaEarly507FinderHeaderShareChargingAndTransfer(t *testing.T) {
 }
 
 func TestHTTPRatePerIPAndPerPrincipalRateLimiting(t *testing.T) {
+	t.Parallel()
 	pubURL, _ := url.Parse("https://dav.example.com")
 	issURL, _ := url.Parse("https://auth.example.com/")
 	logger := slog.New(slog.DiscardHandler)

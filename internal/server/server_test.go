@@ -20,9 +20,15 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
+
 	"github.com/abraham/davd/internal/config"
 	"github.com/abraham/davd/internal/server"
 )
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
 
 func testConfig(t *testing.T, listen, dataDir string) *config.Config {
 	t.Helper()
@@ -65,6 +71,7 @@ func waitForAddr(t *testing.T, srv *server.Server) net.Addr {
 }
 
 func TestHealthzAndReadyz(t *testing.T) {
+	t.Parallel()
 	dataDir := t.TempDir()
 	cfg := testConfig(t, "127.0.0.1:0", dataDir)
 	logger := slog.New(slog.DiscardHandler)
@@ -107,6 +114,7 @@ func TestHealthzAndReadyz(t *testing.T) {
 }
 
 func TestGracefulShutdownDrainsInFlightRequests(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
 	logger := slog.New(slog.DiscardHandler)
 
@@ -185,6 +193,7 @@ func TestGracefulShutdownDrainsInFlightRequests(t *testing.T) {
 }
 
 func TestUnixSocketListenerAndCleanup(t *testing.T) {
+	t.Parallel()
 	// Use /tmp directly because macOS t.TempDir paths can approach the 104-byte Unix socket limit.
 	//nolint:usetesting // t.TempDir() path can exceed macOS 104-byte Unix socket sun_path limit
 	tmpDir, err := os.MkdirTemp("", "davd-sock-*")
@@ -260,6 +269,7 @@ func TestUnixSocketListenerAndCleanup(t *testing.T) {
 }
 
 func TestUnixListenRefusesToRemoveRegularFile(t *testing.T) {
+	t.Parallel()
 	regularFile := filepath.Join(t.TempDir(), "not-a-socket")
 	if err := os.WriteFile(regularFile, []byte("keep me"), 0o600); err != nil {
 		t.Fatalf("write file: %v", err)
@@ -280,6 +290,7 @@ func TestUnixListenRefusesToRemoveRegularFile(t *testing.T) {
 }
 
 func TestAccessLogFieldsAndSecretRedaction(t *testing.T) {
+	t.Parallel()
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
@@ -361,6 +372,7 @@ func (r *readerFromRecorder) Flush() {
 }
 
 func TestMiddlewarePreservesReaderFromAndFlusher(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
 	logger := slog.New(slog.DiscardHandler)
 
@@ -412,6 +424,7 @@ func TestMiddlewarePreservesReaderFromAndFlusher(t *testing.T) {
 }
 
 func TestBodyInactivityDeadlineTimesOutStalledUpload(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
 	logger := slog.New(slog.DiscardHandler)
 
@@ -429,8 +442,16 @@ func TestBodyInactivityDeadlineTimesOutStalledUpload(t *testing.T) {
 		})),
 	)
 
-	ctx := t.Context()
-	go func() { _ = srv.Run(ctx) }()
+	ctx, cancel := context.WithCancel(t.Context())
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		_ = srv.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-runDone
+	})
 	addr := waitForAddr(t, srv)
 
 	// Open raw TCP connection, send headers + partial body, then stall past 150ms.
@@ -438,7 +459,7 @@ func TestBodyInactivityDeadlineTimesOutStalledUpload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}
-	defer conn.Close()
+	t.Cleanup(func() { _ = conn.Close() })
 
 	_, err = fmt.Fprintf(conn,
 		"PUT /dav/stall HTTP/1.1\r\nHost: dav.example.com\r\nX-Forwarded-Proto: https\r\nContent-Length: 100\r\n\r\nhello")
@@ -460,6 +481,7 @@ func TestBodyInactivityDeadlineTimesOutStalledUpload(t *testing.T) {
 }
 
 func TestRecovererCatchesPanics(t *testing.T) {
+	t.Parallel()
 	var logBuf bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
@@ -488,6 +510,7 @@ func TestRecovererCatchesPanics(t *testing.T) {
 }
 
 func TestRouterPassesAllWebDAVMethodsToMount(t *testing.T) {
+	t.Parallel()
 	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
 	logger := slog.New(slog.DiscardHandler)
 

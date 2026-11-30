@@ -90,6 +90,7 @@ func doReq(h http.Handler, method, target string, body io.Reader, headers map[st
 }
 
 func TestVirtualRootAndOptionsAndPostRejected(t *testing.T) {
+	t.Parallel()
 	h, _, _ := setupDAVEnv(t)
 
 	// POST rejected with 405.
@@ -133,6 +134,7 @@ func TestVirtualRootAndOptionsAndPostRejected(t *testing.T) {
 }
 
 func TestGetBrowserSafetyHeadersAndNoSniff(t *testing.T) {
+	t.Parallel()
 	h, _, _ := setupDAVEnv(t)
 
 	// Active MIME types (.html, .svg) get Content-Disposition: attachment.
@@ -192,6 +194,7 @@ func (f *failingReader) Read(p []byte) (int, error) {
 }
 
 func TestAtomicPutPreconditionsAndAbortSafety(t *testing.T) {
+	t.Parallel()
 	h, _, _ := setupDAVEnv(t)
 
 	// New file -> 201 + ETag.
@@ -246,6 +249,7 @@ func TestAtomicPutPreconditionsAndAbortSafety(t *testing.T) {
 }
 
 func TestPropfindDepthGuardsGzipAndXMLBodyLimit(t *testing.T) {
+	t.Parallel()
 	h, _, _ := setupDAVEnv(t)
 	doReq(h, http.MethodPut, "/dav/home/hello.txt", strings.NewReader("world"), nil)
 
@@ -299,6 +303,7 @@ func TestPropfindDepthGuardsGzipAndXMLBodyLimit(t *testing.T) {
 }
 
 func TestProppatchDeadPropsAnd507Limit(t *testing.T) {
+	t.Parallel()
 	h, _, _ := setupDAVEnv(t)
 	doReq(h, http.MethodPut, "/dav/home/doc.txt", strings.NewReader("hi"), nil)
 
@@ -333,6 +338,7 @@ func TestProppatchDeadPropsAnd507Limit(t *testing.T) {
 }
 
 func TestDestinationValidationOverwriteAndCopyMove(t *testing.T) {
+	t.Parallel()
 	h, _, _ := setupDAVEnv(t, dav.WithMaxCopyEntries(3))
 
 	doReq(h, http.MethodPut, "/dav/home/src.txt", strings.NewReader("alpha"), nil)
@@ -414,6 +420,7 @@ func TestDestinationValidationOverwriteAndCopyMove(t *testing.T) {
 }
 
 func TestPerRootLocksIsolationCapAndTTLClamp(t *testing.T) {
+	t.Parallel()
 	h, _, _ := setupDAVEnv(t)
 
 	lockBody := `<?xml version="1.0" encoding="utf-8"?>
@@ -523,6 +530,7 @@ func (s *sendfileSpyRecorder) ReadFrom(src io.Reader) (int64, error) {
 // the full server middleware chain (RequestID -> TrustedProxy -> AccessLog -> Recoverer
 // -> RequireHTTPS -> dav.Handler -> webdav.Handler -> CompositeFS) so net/http uses sendfile.
 func TestGetPreservesSendfileThroughFullServerMiddleware(t *testing.T) {
+	t.Parallel()
 	davHandler, _, _ := setupDAVEnv(t)
 
 	pubURL, _ := url.Parse("https://dav.example.com")

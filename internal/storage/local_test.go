@@ -15,10 +15,15 @@ import (
 	"testing"
 	"time"
 
+	"go.uber.org/goleak"
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/abraham/davd/internal/storage"
 )
+
+func TestMain(m *testing.M) {
+	goleak.VerifyTestMain(m)
+}
 
 func openTestFS(t *testing.T) (*storage.LocalFS, string) {
 	t.Helper()
@@ -66,6 +71,7 @@ func readAllFile(t *testing.T, lfs *storage.LocalFS, name string) []byte {
 }
 
 func TestReadHandleIsBareOSFileForSendfile(t *testing.T) {
+	t.Parallel()
 	lfs, _ := openTestFS(t)
 	commitFile(t, lfs, "/hello.txt", []byte("zero-copy"))
 
@@ -91,6 +97,7 @@ func TestReadHandleIsBareOSFileForSendfile(t *testing.T) {
 }
 
 func TestAbortedPutNeverReplacesOriginal(t *testing.T) {
+	t.Parallel()
 	lfs, rootDir := openTestFS(t)
 	ctx := t.Context()
 
@@ -155,6 +162,7 @@ func TestAbortedPutNeverReplacesOriginal(t *testing.T) {
 }
 
 func TestStageWritePreconditions(t *testing.T) {
+	t.Parallel()
 	lfs, _ := openTestFS(t)
 	ctx := t.Context()
 
@@ -176,6 +184,7 @@ func TestStageWritePreconditions(t *testing.T) {
 }
 
 func TestPathTraversalAndInvalidPathsBlocked(t *testing.T) {
+	t.Parallel()
 	parentDir := t.TempDir()
 	outsideFile := filepath.Join(parentDir, "secret.txt")
 	if err := os.WriteFile(outsideFile, []byte("top-secret"), 0o600); err != nil {
@@ -238,6 +247,7 @@ func TestPathTraversalAndInvalidPathsBlocked(t *testing.T) {
 }
 
 func TestSymlinksRefusedAndHidden(t *testing.T) {
+	t.Parallel()
 	parentDir := t.TempDir()
 	outsideDir := filepath.Join(parentDir, "outside")
 	if err := os.Mkdir(outsideDir, 0o700); err != nil {
@@ -381,6 +391,7 @@ func TestSymlinksRefusedAndHidden(t *testing.T) {
 }
 
 func TestNFCPathNormalization(t *testing.T) {
+	t.Parallel()
 	lfs, rootDir := openTestFS(t)
 	ctx := t.Context()
 
@@ -420,6 +431,7 @@ func TestNFCPathNormalization(t *testing.T) {
 }
 
 func TestETagAndContentTypeNoSniffing(t *testing.T) {
+	t.Parallel()
 	lfs, rootDir := openTestFS(t)
 	ctx := t.Context()
 
@@ -486,6 +498,7 @@ func TestETagAndContentTypeNoSniffing(t *testing.T) {
 }
 
 func TestDeadPropsRoundTripRenameAndSizeCap(t *testing.T) {
+	t.Parallel()
 	lfs, _ := openTestFS(t)
 	ctx := t.Context()
 
@@ -579,6 +592,7 @@ func TestDeadPropsRoundTripRenameAndSizeCap(t *testing.T) {
 }
 
 func TestLocalStoreInitProbeAndOrphanCleanup(t *testing.T) {
+	t.Parallel()
 	dataDir := t.TempDir()
 	store := storage.NewLocalStore(dataDir)
 
@@ -636,6 +650,7 @@ func TestLocalStoreInitProbeAndOrphanCleanup(t *testing.T) {
 }
 
 func TestConcurrentAtomicWritesReadsAndSymlinkRace(t *testing.T) {
+	t.Parallel()
 	lfs, rootDir := openTestFS(t)
 	ctx := t.Context()
 

@@ -57,6 +57,7 @@ func doAs(h http.Handler, p *authz.Principal, method, target string, body io.Rea
 }
 
 func TestMultiUserIsolationAndCrossRootCopyMoveBlocked(t *testing.T) {
+	t.Parallel()
 	h, db, localStore := setupMultiUserDAV(t)
 	ctx := t.Context()
 
@@ -169,6 +170,7 @@ func TestMultiUserIsolationAndCrossRootCopyMoveBlocked(t *testing.T) {
 }
 
 func TestProvisionPrincipalRequiredGroupAndDisabledAndUnauthenticated(t *testing.T) {
+	t.Parallel()
 	h, db, _ := setupMultiUserDAV(t)
 	ctx := t.Context()
 

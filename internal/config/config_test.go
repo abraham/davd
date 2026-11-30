@@ -23,6 +23,7 @@ func writeSecretFile(t *testing.T, content string) string {
 }
 
 func TestParseMinimalConfig(t *testing.T) {
+	t.Parallel()
 	secretFile := writeSecretFile(t, "super-secret-value\n")
 	raw := fmt.Sprintf(`
 public_url: https://dav.example.com/
@@ -74,6 +75,7 @@ oidc:
 }
 
 func TestParseFullConfig(t *testing.T) {
+	t.Parallel()
 	secretFile := writeSecretFile(t, "s3cr3t")
 	raw := fmt.Sprintf(`
 public_url: https://dav.example.com
@@ -136,6 +138,7 @@ shares:
 }
 
 func TestParseRejectsInvalidConfigs(t *testing.T) {
+	t.Parallel()
 	secretFile := writeSecretFile(t, "secret")
 	emptySecretFile := writeSecretFile(t, "   \n")
 	missingSecretFile := filepath.Join(t.TempDir(), "does-not-exist")
@@ -375,6 +378,7 @@ oidc:
 }
 
 func TestOIDCConfigRedactsSecretInLogs(t *testing.T) {
+	t.Parallel()
 	secretFile := writeSecretFile(t, "top-secret-token-value")
 	raw := fmt.Sprintf(`
 public_url: https://dav.example.com
@@ -403,6 +407,7 @@ oidc:
 }
 
 func TestLoadFromFile(t *testing.T) {
+	t.Parallel()
 	secretFile := writeSecretFile(t, "file-secret")
 	cfgPath := filepath.Join(t.TempDir(), "config.yaml")
 	content := fmt.Sprintf(`
@@ -430,6 +435,7 @@ oidc:
 }
 
 func TestParseByteSize(t *testing.T) {
+	t.Parallel()
 	good := []struct {
 		in   string
 		want int64

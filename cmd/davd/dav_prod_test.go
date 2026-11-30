@@ -47,6 +47,7 @@ oidc:
 }
 
 func TestServeFailsWhenMetricsListenInUse(t *testing.T) {
+	t.Parallel()
 	occupied, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen occupied port: %v", err)
@@ -66,6 +67,7 @@ func TestServeFailsWhenMetricsListenInUse(t *testing.T) {
 }
 
 func TestServeDrainsMetricsAndBackgroundWorkersOnShutdown(t *testing.T) {
+	t.Parallel()
 	listenAddr := pickFreePort(t)
 	metricsAddr := pickFreePort(t)
 	cfgPath := writeConfigWithMetrics(t, listenAddr, metricsAddr)
@@ -145,6 +147,7 @@ func (f *failingQuotaStore) EnsureShare(ctx context.Context, name string) (*stor
 }
 
 func TestBuildServerRuntimeFailsOnQuotaPreloadErrors(t *testing.T) {
+	t.Parallel()
 	dataDir := t.TempDir()
 	localStore := storage.NewLocalStore(dataDir)
 	mk, _, err := auth.LoadOrCreateMasterKey(dataDir)

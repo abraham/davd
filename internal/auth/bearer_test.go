@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
+	"go.uber.org/goleak"
 
 	"github.com/abraham/davd/internal/auth"
 	"github.com/abraham/davd/internal/authz"
@@ -32,6 +33,14 @@ import (
 	"github.com/abraham/davd/internal/storage"
 	"github.com/abraham/davd/internal/store"
 )
+
+func TestMain(m *testing.M) {
+	// hashicorp/golang-lru/v2/expirable.NewLRU spawns a process-lifetime eviction
+	// ticker with no Close method; ignore only that stack so all other leaks fail tests.
+	goleak.VerifyTestMain(m,
+		goleak.IgnoreTopFunction("github.com/hashicorp/golang-lru/v2/expirable.NewLRU[...].func1"),
+	)
+}
 
 type mockOIDCProvider struct {
 	srv *httptest.Server
@@ -171,6 +180,7 @@ func openTestStore(tb testing.TB) *store.SQLiteStore {
 }
 
 func TestJWTValidationMatrix(t *testing.T) {
+	t.Parallel()
 	idp := newMockOIDCProvider(t)
 	rsaPriv, rsaPub := genRSAKey(t, "rsa-1")
 	ec256Priv, ec256Pub := genECKey(t, elliptic.P256(), jose.ES256, "ec-256")
@@ -327,6 +337,7 @@ func TestJWTValidationMatrix(t *testing.T) {
 }
 
 func TestJWKSForgedKidRateLimitedAndKeyRotation(t *testing.T) {
+	t.Parallel()
 	idp := newMockOIDCProvider(t)
 	k1Priv, k1Pub := genRSAKey(t, "kid-1")
 	k2Priv, k2Pub := genRSAKey(t, "kid-2")
@@ -407,6 +418,7 @@ func TestJWKSForgedKidRateLimitedAndKeyRotation(t *testing.T) {
 }
 
 func TestUserInfoFallbackCachedAndDisabledUserRejected(t *testing.T) {
+	t.Parallel()
 	idp := newMockOIDCProvider(t)
 	priv, pub := genRSAKey(t, "k1")
 	idp.setKeys(pub)
@@ -468,6 +480,7 @@ func TestUserInfoFallbackCachedAndDisabledUserRejected(t *testing.T) {
 }
 
 func TestOIDCReadinessAndHTTPSDiscoveryEnforcement(t *testing.T) {
+	t.Parallel()
 	// Non-HTTPS jwks_uri must be rejected.
 	badIDP := newMockOIDCProvider(t)
 	badIDP.badJWKSURL = "http://insecure.example.com/jwks"
@@ -497,6 +510,7 @@ func TestOIDCReadinessAndHTTPSDiscoveryEnforcement(t *testing.T) {
 }
 
 func TestMiddlewareChallengesRFC9728MetadataAndEndToEndBearerDAV(t *testing.T) {
+	t.Parallel()
 	idp := newMockOIDCProvider(t)
 	priv, pub := genRSAKey(t, "k1")
 	idp.setKeys(pub)

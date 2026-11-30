@@ -142,7 +142,7 @@ func (b *BearerAuthenticator) Authenticate(ctx context.Context, rawToken string)
 	}
 
 	// 1. Parse JWS with strict asymmetric algorithm allowlist and check JOSE typ header.
-	jws, err := jose.ParseSigned(rawToken, AllowedSignatureAlgorithms)
+	jws, err := jose.ParseSignedCompact(rawToken, AllowedSignatureAlgorithms)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}

@@ -20,7 +20,7 @@ A small, fast, security-first multi-user WebDAV server (RFC 4918 Class 1 & 2) in
 # Container image (linux/amd64, linux/arm64)
 docker pull ghcr.io/abraham/davd:latest
 
-# Or build from source (Go 1.26+)
+# Or build from source (Go 1.27+)
 go install github.com/abraham/davd/cmd/davd@latest
 ```
 

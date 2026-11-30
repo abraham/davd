@@ -116,7 +116,7 @@ func (k *RateLimitedKeySet) FetchErrors() int64 {
 // VerifySignature verifies a JWS compact serialization against cached JWKS keys,
 // enforcing AllowedSignatureAlgorithms and rate-limiting unknown-kid refreshes.
 func (k *RateLimitedKeySet) VerifySignature(ctx context.Context, rawJWT string) ([]byte, error) {
-	jws, err := jose.ParseSigned(rawJWT, AllowedSignatureAlgorithms)
+	jws, err := jose.ParseSignedCompact(rawJWT, AllowedSignatureAlgorithms)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}

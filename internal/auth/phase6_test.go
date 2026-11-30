@@ -253,7 +253,7 @@ func TestScopedAppPasswordSegmentBoundaryAndFilteredAncestors(t *testing.T) {
 	} {
 		up, _ := homeFS.StageWrite(ctx, f.p)
 		_, _ = up.Write([]byte(f.c))
-		_, _, _ = up.Commit()
+		_, _, _ = up.Commit(ctx)
 	}
 	_ = homeFS.Close()
 

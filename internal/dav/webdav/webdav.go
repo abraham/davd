@@ -444,7 +444,7 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 			return http.StatusBadRequest, io.ErrUnexpectedEOF
 		}
 
-		fi, existed, commitErr := staged.Commit()
+		fi, existed, commitErr := staged.Commit(ctx)
 		if commitErr != nil {
 			if os.IsNotExist(commitErr) {
 				return http.StatusConflict, commitErr
@@ -712,7 +712,7 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 					}
 					return mapFSError(err, http.StatusInternalServerError), err
 				}
-				if _, _, err := staged.Commit(); err != nil {
+				if _, _, err := staged.Commit(ctx); err != nil {
 					_ = staged.Close()
 					if os.IsNotExist(err) {
 						return http.StatusConflict, err

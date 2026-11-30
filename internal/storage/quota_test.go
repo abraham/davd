@@ -52,7 +52,7 @@ func TestQuotaConcurrentOverwritesSettleExactly(t *testing.T) {
 					t.Errorf("Write: %v", err)
 					return
 				}
-				if _, _, err := u.Commit(); err != nil {
+				if _, _, err := u.Commit(ctx); err != nil {
 					_ = u.Close()
 					t.Errorf("Commit: %v", err)
 					return
@@ -94,7 +94,7 @@ func TestQuotaMidStreamOverflowAndOnePercentDiskFloor(t *testing.T) {
 		t.Fatalf("StageWrite seed: %v", err)
 	}
 	_, _ = u.Write(bytes.Repeat([]byte("A"), 40))
-	if _, _, err := u.Commit(); err != nil {
+	if _, _, err := u.Commit(ctx); err != nil {
 		t.Fatalf("Commit seed: %v", err)
 	}
 	if got := qm.Used("user:bob"); got != 40 {

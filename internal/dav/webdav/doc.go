@@ -6,7 +6,7 @@
 // # Divergence List from Upstream
 //
 //  1. Rewritten PUT (webdav.go, davd_ext.go): stages uploads via optional
-//     StagedFileSystem with explicit Commit(), evaluates If-Match/If-None-Match
+//     StagedFileSystem with explicit Commit(ctx), evaluates If-Match/If-None-Match
 //     and optional QuotaReserver (using Content-Length / X-Expected-Entity-Length)
 //     before reading the body, copies with pooled 64 KiB buffers, returns 201 on
 //     create and 204 on overwrite, and maps quota (507), MaxBytesError (413),

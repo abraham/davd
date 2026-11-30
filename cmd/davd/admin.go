@@ -49,7 +49,7 @@ func runAdmin(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	case "backup":
 		return runAdminBackup(ctx, *configPath, rest[1:], stdout, stderr)
 	case "rotate-key":
-		return runAdminRotateKey(*configPath, rest[1:], stdout, stderr)
+		return runAdminRotateKey(ctx, *configPath, rest[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown admin command %q\n", rest[0])
 		printAdminUsage(stderr)
@@ -296,7 +296,7 @@ func runAdminTokens(ctx context.Context, defaultCfg string, args []string, stdou
 	}
 }
 
-func runAdminRotateKey(defaultCfg string, args []string, stdout, stderr io.Writer) int {
+func runAdminRotateKey(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("davd admin rotate-key", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", defaultCfg, "path to YAML configuration file")
@@ -322,7 +322,7 @@ func runAdminRotateKey(defaultCfg string, args []string, stdout, stderr io.Write
 	}
 
 	auditLog := newLogger(stderr)
-	audit.Log(context.Background(), auditLog, audit.EventAdminRotateKey, "data_dir", cfg.DataDir)
+	audit.Log(ctx, auditLog, audit.EventAdminRotateKey, "data_dir", cfg.DataDir)
 	fmt.Fprintln(stdout, "master key rotated")
 	return 0
 }

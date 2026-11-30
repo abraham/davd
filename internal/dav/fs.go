@@ -504,8 +504,8 @@ func (s *stagedWriterAdapter) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-func (s *stagedWriterAdapter) Commit() (os.FileInfo, bool, error) {
-	fi, existed, err := s.StagedUpload.Commit()
+func (s *stagedWriterAdapter) Commit(ctx context.Context) (os.FileInfo, bool, error) {
+	fi, existed, err := s.StagedUpload.Commit(ctx)
 	if err != nil {
 		return nil, existed, mapStorageErr(err)
 	}

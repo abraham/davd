@@ -58,7 +58,7 @@ type StagedUpload interface {
 	io.Writer
 	// Commit fsyncs the staged file, atomically renames it into place, and fsyncs the parent directory.
 	// It returns the committed resource's FileInfo and whether a file previously existed at target.
-	Commit() (info *FileInfo, existed bool, err error)
+	Commit(ctx context.Context) (info *FileInfo, existed bool, err error)
 	// Close releases resources and discards any uncommitted staged file. Safe to call multiple times.
 	Close() error
 	// Size returns the number of bytes written to the staged file so far.

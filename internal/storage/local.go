@@ -532,9 +532,12 @@ func (u *stagedUpload) Size() int64 {
 	return u.written
 }
 
-func (u *stagedUpload) Commit() (*FileInfo, bool, error) {
+func (u *stagedUpload) Commit(ctx context.Context) (*FileInfo, bool, error) {
 	if u.closed || u.renamed {
 		return nil, false, os.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
 	}
 
 	var existed bool

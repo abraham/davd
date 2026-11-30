@@ -47,7 +47,7 @@ type FileInfoWrapper interface {
 // Close must discard any uncommitted temp file.
 type StagedWriter interface {
 	io.Writer
-	Commit() (fi os.FileInfo, existed bool, err error)
+	Commit(ctx context.Context) (fi os.FileInfo, existed bool, err error)
 	Close() error
 	Size() int64
 }

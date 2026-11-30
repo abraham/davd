@@ -413,7 +413,6 @@ func (q *QuotaFS) StageWrite(ctx context.Context, name string) (StagedUpload, er
 	return &quotaStagedUpload{
 		StagedUpload: inner,
 		fs:           q.UserFS,
-		ctx:          ctx,
 		targetName:   name,
 		acct:         q.mgr.account(q.accountKey),
 		res:          res,
@@ -438,7 +437,6 @@ func (q *QuotaFS) RemoveAll(ctx context.Context, name string) error {
 type quotaStagedUpload struct {
 	StagedUpload
 	fs         UserFS
-	ctx        context.Context
 	targetName string
 	acct       *quotaAccount
 	res        *QuotaReservation
@@ -457,18 +455,18 @@ func (u *quotaStagedUpload) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (u *quotaStagedUpload) Commit() (*FileInfo, bool, error) {
+func (u *quotaStagedUpload) Commit(ctx context.Context) (*FileInfo, bool, error) {
 	// Serialize overwrite stat + atomic rename + settle per account so concurrent
 	// overwrites of the same file always settle exact net bytes.
 	u.acct.commitMu.Lock()
 	defer u.acct.commitMu.Unlock()
 
 	var oldSize int64
-	if oldFI, err := u.fs.Stat(u.ctx, u.targetName); err == nil && !oldFI.IsDir() {
+	if oldFI, err := u.fs.Stat(ctx, u.targetName); err == nil && !oldFI.IsDir() {
 		oldSize = oldFI.Size()
 	}
 
-	fi, existed, err := u.StagedUpload.Commit()
+	fi, existed, err := u.StagedUpload.Commit(ctx)
 	if err != nil {
 		u.res.Release()
 		return nil, existed, err

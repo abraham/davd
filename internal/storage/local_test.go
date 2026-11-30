@@ -44,7 +44,7 @@ func commitFile(t *testing.T, lfs *storage.LocalFS, name string, data []byte) (*
 	if u.Size() != int64(len(data)) {
 		t.Fatalf("Size() = %d, want %d", u.Size(), len(data))
 	}
-	fi, existed, err := u.Commit()
+	fi, existed, err := u.Commit(t.Context())
 	if err != nil {
 		t.Fatalf("Commit(%q): %v", name, err)
 	}
@@ -119,7 +119,7 @@ func TestAbortedPutNeverReplacesOriginal(t *testing.T) {
 		t.Fatalf("second Close: %v", err)
 	}
 	// Commit after Close must fail.
-	if _, _, err := u.Commit(); !errors.Is(err, os.ErrClosed) {
+	if _, _, err := u.Commit(t.Context()); !errors.Is(err, os.ErrClosed) {
 		t.Errorf("Commit after Close = %v, want os.ErrClosed", err)
 	}
 
@@ -665,7 +665,7 @@ func TestConcurrentAtomicWritesReadsAndSymlinkRace(t *testing.T) {
 					t.Errorf("Write: %v", err)
 					return
 				}
-				if _, _, err := u.Commit(); err != nil {
+				if _, _, err := u.Commit(ctx); err != nil {
 					_ = u.Close()
 					t.Errorf("Commit: %v", err)
 					return
@@ -729,5 +729,30 @@ func TestConcurrentAtomicWritesReadsAndSymlinkRace(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Errorf("leaked %d staging files after concurrent test", len(entries))
+	}
+}
+
+func TestStagedCommitRespectsCanceledContext(t *testing.T) {
+	t.Parallel()
+	lfs, _ := openTestFS(t)
+
+	u, err := lfs.StageWrite(t.Context(), "/canceled.txt")
+	if err != nil {
+		t.Fatalf("StageWrite: %v", err)
+	}
+	defer u.Close()
+
+	if _, err := u.Write([]byte("hello")); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	if _, _, err := u.Commit(canceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Commit with canceled ctx = %v, want context.Canceled", err)
+	}
+	if _, err := lfs.Stat(t.Context(), "/canceled.txt"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected target file not to exist after canceled Commit, got err=%v", err)
 	}
 }

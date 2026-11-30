@@ -906,7 +906,7 @@ func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, ove
 				_ = staged.Close()
 				return mapFSError(copyErr, http.StatusInternalServerError), copyErr
 			}
-			if _, _, commitErr := staged.Commit(); commitErr != nil {
+			if _, _, commitErr := staged.Commit(ctx); commitErr != nil {
 				_ = staged.Close()
 				return mapFSError(commitErr, http.StatusInternalServerError), commitErr
 			}

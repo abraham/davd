@@ -128,7 +128,7 @@ func TestGracefulShutdownDrainsInFlightRequests(t *testing.T) {
 		server.WithShutdownTimeout(5*time.Second),
 	)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	runErr := make(chan error, 1)
 	go func() {
 		runErr <- srv.Run(ctx)
@@ -217,7 +217,7 @@ func TestUnixSocketListenerAndCleanup(t *testing.T) {
 		})),
 	)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	runErr := make(chan error, 1)
 	go func() {
 		runErr <- srv.Run(ctx)
@@ -268,7 +268,7 @@ func TestUnixListenRefusesToRemoveRegularFile(t *testing.T) {
 	cfg := testConfig(t, "unix:"+regularFile, t.TempDir())
 	srv := server.New(cfg, slog.New(slog.DiscardHandler))
 
-	err := srv.Run(context.Background())
+	err := srv.Run(t.Context())
 	if err == nil || !strings.Contains(err.Error(), "not a socket") {
 		t.Fatalf("expected error refusing non-socket file, got: %v", err)
 	}
@@ -451,8 +451,7 @@ func TestBodyInactivityDeadlineTimesOutStalledUpload(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected read timeout error on stalled body, got nil")
 		}
-		var netErr net.Error
-		if !errors.As(err, &netErr) || !netErr.Timeout() {
+		if netErr, ok := errors.AsType[net.Error](err); !ok || !netErr.Timeout() {
 			t.Errorf("expected timeout net.Error, got %T: %v", err, err)
 		}
 	case <-time.After(3 * time.Second):

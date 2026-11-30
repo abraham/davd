@@ -54,7 +54,7 @@ func TestServeMinimalConfigAndHealthcheckTCP(t *testing.T) {
 	addr := pickFreePort(t)
 	cfgPath := writeMinimalConfig(t, addr)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	var stdout, stderr bytes.Buffer
 	exitCh := make(chan int, 1)
 	go func() {
@@ -67,7 +67,7 @@ func TestServeMinimalConfigAndHealthcheckTCP(t *testing.T) {
 	var hcErr bytes.Buffer
 	for time.Now().Before(deadline) {
 		hcErr.Reset()
-		hcCode = run(context.Background(), []string{"healthcheck", "--config", cfgPath}, ioDiscard{}, &hcErr)
+		hcCode = run(t.Context(), []string{"healthcheck", "--config", cfgPath}, ioDiscard{}, &hcErr)
 		if hcCode == 0 {
 			break
 		}
@@ -97,7 +97,7 @@ func TestServeMinimalConfigAndHealthcheckTCP(t *testing.T) {
 
 	// Healthcheck after shutdown must exit 1.
 	hcErr.Reset()
-	if code := run(context.Background(), []string{"healthcheck", "--config", cfgPath}, ioDiscard{}, &hcErr); code != 1 {
+	if code := run(t.Context(), []string{"healthcheck", "--config", cfgPath}, ioDiscard{}, &hcErr); code != 1 {
 		t.Errorf("healthcheck after shutdown = %d, want 1", code)
 	}
 }
@@ -113,7 +113,7 @@ func TestHealthcheckUnixSocket(t *testing.T) {
 
 	cfgPath := writeMinimalConfig(t, "unix:"+sockPath)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	var stdout, stderr bytes.Buffer
 	exitCh := make(chan int, 1)
 	go func() {
@@ -123,7 +123,7 @@ func TestHealthcheckUnixSocket(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	var hcCode int
 	for time.Now().Before(deadline) {
-		hcCode = run(context.Background(), []string{"healthcheck", "--config", cfgPath}, ioDiscard{}, &bytes.Buffer{})
+		hcCode = run(t.Context(), []string{"healthcheck", "--config", cfgPath}, ioDiscard{}, &bytes.Buffer{})
 		if hcCode == 0 {
 			break
 		}
@@ -148,12 +148,12 @@ func TestRunRejectsInvalidConfigAndUnknownSubcommand(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	if code := run(context.Background(), []string{"--config", badCfg}, &stdout, &stderr); code != 1 {
+	if code := run(t.Context(), []string{"--config", badCfg}, &stdout, &stderr); code != 1 {
 		t.Errorf("invalid config exit code = %d, want 1", code)
 	}
 
 	stderr.Reset()
-	if code := run(context.Background(), []string{"unknown-cmd"}, &stdout, &stderr); code != 2 {
+	if code := run(t.Context(), []string{"unknown-cmd"}, &stdout, &stderr); code != 2 {
 		t.Errorf("unknown subcommand exit code = %d, want 2", code)
 	}
 }
@@ -165,7 +165,7 @@ func TestHealthcheckWildcardBindAddress(t *testing.T) {
 	}
 	cfgPath := writeMinimalConfig(t, "0.0.0.0:"+port)
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	var stdout, stderr bytes.Buffer
 	exitCh := make(chan int, 1)
 	go func() {
@@ -175,7 +175,7 @@ func TestHealthcheckWildcardBindAddress(t *testing.T) {
 	deadline := time.Now().Add(3 * time.Second)
 	var hcCode int
 	for time.Now().Before(deadline) {
-		hcCode = run(context.Background(), []string{"healthcheck", "--config", cfgPath}, ioDiscard{}, &bytes.Buffer{})
+		hcCode = run(t.Context(), []string{"healthcheck", "--config", cfgPath}, ioDiscard{}, &bytes.Buffer{})
 		if hcCode == 0 {
 			break
 		}

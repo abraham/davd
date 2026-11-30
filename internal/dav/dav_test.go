@@ -627,8 +627,7 @@ func BenchmarkPropfind10kDepth1(b *testing.B) {
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			b.ReportAllocs()
-			b.ResetTimer()
-			for range b.N {
+			for b.Loop() {
 				req := httptest.NewRequest("PROPFIND", "/dav/home/bigdir/", strings.NewReader(livePropBody))
 				req.Header.Set("Depth", "1")
 				if tc.gzip {

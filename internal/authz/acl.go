@@ -1,6 +1,7 @@
 package authz
 
 import (
+	"cmp"
 	"slices"
 
 	"github.com/abraham/davd/internal/config"
@@ -66,13 +67,7 @@ func AuthorizedShares(p *Principal, shares []config.ShareConfig) []AuthorizedSha
 		})
 	}
 	slices.SortFunc(out, func(a, b AuthorizedShare) int {
-		if a.Config.Name < b.Config.Name {
-			return -1
-		}
-		if a.Config.Name > b.Config.Name {
-			return 1
-		}
-		return 0
+		return cmp.Compare(a.Config.Name, b.Config.Name)
 	})
 	return out
 }

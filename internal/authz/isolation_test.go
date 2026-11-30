@@ -1,7 +1,6 @@
 package authz_test
 
 import (
-	"context"
 	"errors"
 	"io"
 	"log/slog"
@@ -26,7 +25,7 @@ func setupMultiUserDAV(t *testing.T) (*dav.Handler, *store.SQLiteStore, *storage
 	if _, err := localStore.Init(); err != nil {
 		t.Fatalf("LocalStore.Init: %v", err)
 	}
-	db, err := store.OpenSQLite(context.Background(), filepath.Join(dataDir, "davd.db"))
+	db, err := store.OpenSQLite(t.Context(), filepath.Join(dataDir, "davd.db"))
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
@@ -59,7 +58,7 @@ func doAs(h http.Handler, p *authz.Principal, method, target string, body io.Rea
 
 func TestMultiUserIsolationAndCrossRootCopyMoveBlocked(t *testing.T) {
 	h, db, localStore := setupMultiUserDAV(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	const issuer = "https://auth.example.com/application/o/davd/"
 	alice, err := authz.ProvisionPrincipal(ctx, db, store.UserIdentity{
@@ -171,7 +170,7 @@ func TestMultiUserIsolationAndCrossRootCopyMoveBlocked(t *testing.T) {
 
 func TestProvisionPrincipalRequiredGroupAndDisabledAndUnauthenticated(t *testing.T) {
 	h, db, _ := setupMultiUserDAV(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Missing required_group fails closed without provisioning.
 	_, err := authz.ProvisionPrincipal(ctx, db, store.UserIdentity{

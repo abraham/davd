@@ -115,8 +115,8 @@ func NormalizeTokenPathPrefix(raw string) (string, error) {
 	if cleaned == "/dav" {
 		return "", nil
 	}
-	if strings.HasPrefix(cleaned, "/dav/") {
-		cleaned = strings.TrimPrefix(cleaned, "/dav")
+	if after, ok := strings.CutPrefix(cleaned, "/dav/"); ok {
+		cleaned = "/" + after
 	}
 	if cleaned == "/" {
 		return "", nil

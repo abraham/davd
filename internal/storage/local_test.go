@@ -33,7 +33,7 @@ func openTestFS(t *testing.T) (*storage.LocalFS, string) {
 
 func commitFile(t *testing.T, lfs *storage.LocalFS, name string, data []byte) (*storage.FileInfo, bool) {
 	t.Helper()
-	u, err := lfs.StageWrite(context.Background(), name)
+	u, err := lfs.StageWrite(t.Context(), name)
 	if err != nil {
 		t.Fatalf("StageWrite(%q): %v", name, err)
 	}
@@ -53,7 +53,7 @@ func commitFile(t *testing.T, lfs *storage.LocalFS, name string, data []byte) (*
 
 func readAllFile(t *testing.T, lfs *storage.LocalFS, name string) []byte {
 	t.Helper()
-	rf, err := lfs.OpenRead(context.Background(), name)
+	rf, err := lfs.OpenRead(t.Context(), name)
 	if err != nil {
 		t.Fatalf("OpenRead(%q): %v", name, err)
 	}
@@ -69,7 +69,7 @@ func TestReadHandleIsBareOSFileForSendfile(t *testing.T) {
 	lfs, _ := openTestFS(t)
 	commitFile(t, lfs, "/hello.txt", []byte("zero-copy"))
 
-	rf, err := lfs.OpenRead(context.Background(), "/hello.txt")
+	rf, err := lfs.OpenRead(t.Context(), "/hello.txt")
 	if err != nil {
 		t.Fatalf("OpenRead file: %v", err)
 	}
@@ -79,7 +79,7 @@ func TestReadHandleIsBareOSFileForSendfile(t *testing.T) {
 		t.Fatalf("regular file OpenRead returned %T, want bare *os.File for sendfile", rf)
 	}
 
-	dir, err := lfs.OpenRead(context.Background(), "/")
+	dir, err := lfs.OpenRead(t.Context(), "/")
 	if err != nil {
 		t.Fatalf("OpenRead dir: %v", err)
 	}
@@ -92,7 +92,7 @@ func TestReadHandleIsBareOSFileForSendfile(t *testing.T) {
 
 func TestAbortedPutNeverReplacesOriginal(t *testing.T) {
 	lfs, rootDir := openTestFS(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	orig := []byte("original-intact-content")
 	fi1, existed1 := commitFile(t, lfs, "/report.txt", orig)
@@ -156,7 +156,7 @@ func TestAbortedPutNeverReplacesOriginal(t *testing.T) {
 
 func TestStageWritePreconditions(t *testing.T) {
 	lfs, _ := openTestFS(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Missing parent directory must fail with os.ErrNotExist.
 	if _, err := lfs.StageWrite(ctx, "/missing-parent/file.txt"); !errors.Is(err, os.ErrNotExist) {
@@ -192,7 +192,7 @@ func TestPathTraversalAndInvalidPathsBlocked(t *testing.T) {
 	}
 	defer lfs.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	badPaths := []struct {
 		path    string
 		wantErr error
@@ -259,7 +259,7 @@ func TestSymlinksRefusedAndHidden(t *testing.T) {
 	}
 	defer lfs.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	commitFile(t, lfs, "/real.txt", []byte("real"))
 
 	// Create out-of-band symlinks: one escaping root (file), one escaping root (dir), one internal.
@@ -382,7 +382,7 @@ func TestSymlinksRefusedAndHidden(t *testing.T) {
 
 func TestNFCPathNormalization(t *testing.T) {
 	lfs, rootDir := openTestFS(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	nfdDir := norm.NFD.String("/re\u0301sume\u0301")
 	nfcDir := norm.NFC.String("/re\u0301sume\u0301")
@@ -421,7 +421,7 @@ func TestNFCPathNormalization(t *testing.T) {
 
 func TestETagAndContentTypeNoSniffing(t *testing.T) {
 	lfs, rootDir := openTestFS(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Upload HTML content with a .bin extension — ContentType must NOT sniff HTML!
 	fiBin, _ := commitFile(t, lfs, "/not-html.bin", []byte("<html><script>alert(1)</script></html>"))
@@ -487,7 +487,7 @@ func TestETagAndContentTypeNoSniffing(t *testing.T) {
 
 func TestDeadPropsRoundTripRenameAndSizeCap(t *testing.T) {
 	lfs, _ := openTestFS(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	commitFile(t, lfs, "/doc.txt", []byte("body"))
 	if err := lfs.Mkdir(ctx, "/folder"); err != nil {
@@ -616,7 +616,7 @@ func TestLocalStoreInitProbeAndOrphanCleanup(t *testing.T) {
 	defer sh.Close()
 
 	commitFile(t, u1, "/private.txt", []byte("mine"))
-	if _, err := sh.Stat(context.Background(), "/private.txt"); !errors.Is(err, os.ErrNotExist) {
+	if _, err := sh.Stat(t.Context(), "/private.txt"); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("share unexpectedly saw user file: %v", err)
 	}
 
@@ -637,7 +637,7 @@ func TestLocalStoreInitProbeAndOrphanCleanup(t *testing.T) {
 
 func TestConcurrentAtomicWritesReadsAndSymlinkRace(t *testing.T) {
 	lfs, rootDir := openTestFS(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// Seed with valid payload of known marker format.
 	makePayload := func(gen int) []byte {
@@ -650,11 +650,9 @@ func TestConcurrentAtomicWritesReadsAndSymlinkRace(t *testing.T) {
 
 	// Writers performing committed overwrites.
 	for w := range 4 {
-		wg.Add(1)
-		go func(worker int) {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range 25 {
-				payload := makePayload(worker*100 + i)
+				payload := makePayload(w*100 + i)
 				u, err := lfs.StageWrite(ctx, "/shared.dat")
 				if err != nil {
 					t.Errorf("StageWrite: %v", err)
@@ -671,7 +669,7 @@ func TestConcurrentAtomicWritesReadsAndSymlinkRace(t *testing.T) {
 					return
 				}
 			}
-		}(w)
+		})
 	}
 
 	// Aborting writers that never commit.

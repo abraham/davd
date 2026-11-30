@@ -1,7 +1,6 @@
 package authz_test
 
 import (
-	"context"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -24,14 +23,14 @@ func setupSharedSpacesDAV(t *testing.T, shares []config.ShareConfig) (*dav.Handl
 	if _, err := localStore.Init(); err != nil {
 		t.Fatalf("LocalStore.Init: %v", err)
 	}
-	db, err := store.OpenSQLite(context.Background(), filepath.Join(dataDir, "davd.db"))
+	db, err := store.OpenSQLite(t.Context(), filepath.Join(dataDir, "davd.db"))
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
 
 	for _, sh := range shares {
-		if _, err := db.EnsureShare(context.Background(), sh.Name); err != nil {
+		if _, err := db.EnsureShare(t.Context(), sh.Name); err != nil {
 			t.Fatalf("EnsureShare(%q): %v", sh.Name, err)
 		}
 	}
@@ -49,7 +48,7 @@ func setupSharedSpacesDAV(t *testing.T, shares []config.ShareConfig) (*dav.Handl
 
 func makePrincipal(t *testing.T, db store.Store, sub string, groups []string, readOnly bool, pathPrefix string) *authz.Principal {
 	t.Helper()
-	p, err := authz.ProvisionPrincipal(context.Background(), db, store.UserIdentity{
+	p, err := authz.ProvisionPrincipal(t.Context(), db, store.UserIdentity{
 		Issuer:      "https://auth.example.com/",
 		Subject:     sub,
 		DisplayName: sub,

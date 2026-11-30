@@ -2,7 +2,6 @@ package authz_test
 
 import (
 	"bytes"
-	"context"
 	"io"
 	"log/slog"
 	"net/http"
@@ -40,7 +39,7 @@ func TestWebDAVQuotaEarly507FinderHeaderShareChargingAndTransfer(t *testing.T) {
 	if _, err := localStore.Init(); err != nil {
 		t.Fatalf("LocalStore.Init: %v", err)
 	}
-	db, err := store.OpenSQLite(context.Background(), filepath.Join(dataDir, "davd.db"))
+	db, err := store.OpenSQLite(t.Context(), filepath.Join(dataDir, "davd.db"))
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
@@ -51,7 +50,7 @@ func TestWebDAVQuotaEarly507FinderHeaderShareChargingAndTransfer(t *testing.T) {
 		Quota:  150, // 150-byte share quota
 		Access: map[string]config.AccessLevel{"engineering": config.AccessWrite},
 	}}
-	_, _ = db.EnsureShare(context.Background(), "team")
+	_, _ = db.EnsureShare(t.Context(), "team")
 
 	qm := storage.NewQuotaManager(dataDir, db)
 	qm.ConfigureAccount("share:team", 150, nil)

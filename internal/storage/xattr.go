@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"cmp"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -84,19 +85,10 @@ func writeDeadPropsFile(f *os.File, props map[xml.Name]DeadProp) error {
 	}
 	// Sort deterministically so serialized byte sizes are repeatable.
 	slices.SortFunc(list, func(a, b DeadProp) int {
-		if a.XMLName.Space != b.XMLName.Space {
-			if a.XMLName.Space < b.XMLName.Space {
-				return -1
-			}
-			return 1
-		}
-		if a.XMLName.Local < b.XMLName.Local {
-			return -1
-		}
-		if a.XMLName.Local > b.XMLName.Local {
-			return 1
-		}
-		return 0
+		return cmp.Or(
+			cmp.Compare(a.XMLName.Space, b.XMLName.Space),
+			cmp.Compare(a.XMLName.Local, b.XMLName.Local),
+		)
 	})
 
 	encoded, err := json.Marshal(deadPropsEnvelope{Props: list})

@@ -1,7 +1,6 @@
 package auth_test
 
 import (
-	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
@@ -185,7 +184,7 @@ func TestJWTValidationMatrix(t *testing.T) {
 	clock := func() time.Time { return now }
 
 	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.DiscardHandler), auth.WithClock(clock))
-	if err := oidcSvc.Init(context.Background()); err != nil {
+	if err := oidcSvc.Init(t.Context()); err != nil {
 		t.Fatalf("OIDCService.Init: %v", err)
 	}
 
@@ -240,7 +239,7 @@ func TestJWTValidationMatrix(t *testing.T) {
 
 	for _, tc := range validCases {
 		t.Run("valid/"+tc.name, func(t *testing.T) {
-			p, err := ba.Authenticate(context.Background(), tc.token)
+			p, err := ba.Authenticate(t.Context(), tc.token)
 			if err != nil {
 				t.Fatalf("Authenticate failed: %v", err)
 			}
@@ -319,7 +318,7 @@ func TestJWTValidationMatrix(t *testing.T) {
 
 	for _, tc := range invalidCases {
 		t.Run("reject/"+tc.name, func(t *testing.T) {
-			_, err := ba.Authenticate(context.Background(), tc.token)
+			_, err := ba.Authenticate(t.Context(), tc.token)
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("Authenticate error = %v, want %v", err, tc.wantErr)
 			}
@@ -343,7 +342,7 @@ func TestJWKSForgedKidRateLimitedAndKeyRotation(t *testing.T) {
 	}
 
 	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.DiscardHandler), auth.WithClock(clock))
-	if err := oidcSvc.Init(context.Background()); err != nil {
+	if err := oidcSvc.Init(t.Context()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	if got := idp.jwksFetches.Load(); got != 1 {
@@ -371,7 +370,7 @@ func TestJWKSForgedKidRateLimitedAndKeyRotation(t *testing.T) {
 
 	// Verify kid-1 works with zero extra fetches.
 	tok1 := signJWT(t, jose.RS256, k1Priv, "kid-1", "at+jwt", claims())
-	if _, err := ba.Authenticate(context.Background(), tok1); err != nil {
+	if _, err := ba.Authenticate(t.Context(), tok1); err != nil {
 		t.Fatalf("kid-1 Authenticate: %v", err)
 	}
 	if got := idp.jwksFetches.Load(); got != 1 {
@@ -381,7 +380,7 @@ func TestJWKSForgedKidRateLimitedAndKeyRotation(t *testing.T) {
 	// Flood 20 forged-kid tokens inside the 1-minute cooldown: ZERO upstream fetches allowed!
 	for range 20 {
 		forged := signJWT(t, jose.RS256, forgedPriv, "forged-kid", "at+jwt", claims())
-		if _, err := ba.Authenticate(context.Background(), forged); !errors.Is(err, auth.ErrInvalidToken) {
+		if _, err := ba.Authenticate(t.Context(), forged); !errors.Is(err, auth.ErrInvalidToken) {
 			t.Fatalf("forged-kid Authenticate = %v, want ErrInvalidToken", err)
 		}
 	}
@@ -399,7 +398,7 @@ func TestJWKSForgedKidRateLimitedAndKeyRotation(t *testing.T) {
 	mu.Unlock()
 
 	tok2 := signJWT(t, jose.RS256, k2Priv, "kid-2", "at+jwt", claims())
-	if _, err := ba.Authenticate(context.Background(), tok2); err != nil {
+	if _, err := ba.Authenticate(t.Context(), tok2); err != nil {
 		t.Fatalf("rotated kid-2 Authenticate failed: %v", err)
 	}
 	if got := idp.jwksFetches.Load(); got != 2 {
@@ -422,7 +421,7 @@ func TestUserInfoFallbackCachedAndDisabledUserRejected(t *testing.T) {
 	clock := func() time.Time { return now }
 
 	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.DiscardHandler), auth.WithClock(clock))
-	if err := oidcSvc.Init(context.Background()); err != nil {
+	if err := oidcSvc.Init(t.Context()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	st := openTestStore(t)
@@ -443,14 +442,14 @@ func TestUserInfoFallbackCachedAndDisabledUserRejected(t *testing.T) {
 		"exp": now.Add(5 * time.Minute).Unix(),
 	})
 
-	p1, err := ba.Authenticate(context.Background(), tok)
+	p1, err := ba.Authenticate(t.Context(), tok)
 	if err != nil {
 		t.Fatalf("first Authenticate: %v", err)
 	}
 	if !slices.Contains(p1.Groups, "design") || p1.Email != "bob@example.com" {
 		t.Errorf("userinfo fields not merged: %+v", p1)
 	}
-	if _, err := ba.Authenticate(context.Background(), tok); err != nil {
+	if _, err := ba.Authenticate(t.Context(), tok); err != nil {
 		t.Fatalf("second Authenticate: %v", err)
 	}
 	if got := idp.userInfoCalls.Load(); got != 1 {
@@ -458,12 +457,12 @@ func TestUserInfoFallbackCachedAndDisabledUserRejected(t *testing.T) {
 	}
 
 	// Disabling user in SQLite + cache invalidation rejects the still-unexpired JWT immediately.
-	if err := st.SetUserDisabled(context.Background(), p1.UserID, true); err != nil {
+	if err := st.SetUserDisabled(t.Context(), p1.UserID, true); err != nil {
 		t.Fatalf("SetUserDisabled: %v", err)
 	}
 	ba.InvalidateUserStatus(p1.UserID)
 
-	if _, err := ba.Authenticate(context.Background(), tok); !errors.Is(err, auth.ErrForbidden) {
+	if _, err := ba.Authenticate(t.Context(), tok); !errors.Is(err, auth.ErrForbidden) {
 		t.Errorf("disabled user Authenticate = %v, want ErrForbidden", err)
 	}
 }
@@ -473,10 +472,10 @@ func TestOIDCReadinessAndHTTPSDiscoveryEnforcement(t *testing.T) {
 	badIDP := newMockOIDCProvider(t)
 	badIDP.badJWKSURL = "http://insecure.example.com/jwks"
 	badSvc := auth.NewOIDCService(badIDP.srv.URL, badIDP.srv.Client(), slog.New(slog.DiscardHandler))
-	if err := badSvc.Init(context.Background()); err == nil || !strings.Contains(err.Error(), "https") {
+	if err := badSvc.Init(t.Context()); err == nil || !strings.Contains(err.Error(), "https") {
 		t.Fatalf("expected https error for http jwks_uri, got %v", err)
 	}
-	if err := badSvc.ReadyCheck(context.Background()); !errors.Is(err, auth.ErrOIDCNotReady) {
+	if err := badSvc.ReadyCheck(t.Context()); !errors.Is(err, auth.ErrOIDCNotReady) {
 		t.Errorf("ReadyCheck before Init = %v, want ErrOIDCNotReady", err)
 	}
 
@@ -485,14 +484,14 @@ func TestOIDCReadinessAndHTTPSDiscoveryEnforcement(t *testing.T) {
 	_, pub := genRSAKey(t, "k1")
 	idp.setKeys(pub)
 	svc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.DiscardHandler))
-	if err := svc.Init(context.Background()); err != nil {
+	if err := svc.Init(t.Context()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	if err := svc.ReadyCheck(context.Background()); err != nil {
+	if err := svc.ReadyCheck(t.Context()); err != nil {
 		t.Fatalf("ReadyCheck after Init: %v", err)
 	}
 	idp.srv.Close() // Simulate IdP outage.
-	if err := svc.ReadyCheck(context.Background()); err != nil {
+	if err := svc.ReadyCheck(t.Context()); err != nil {
 		t.Errorf("ReadyCheck failed during IdP outage after startup succeeded: %v", err)
 	}
 }
@@ -511,7 +510,7 @@ func TestMiddlewareChallengesRFC9728MetadataAndEndToEndBearerDAV(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
 
 	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), logger)
-	if err := oidcSvc.Init(context.Background()); err != nil {
+	if err := oidcSvc.Init(t.Context()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
 	ba := auth.NewBearerAuthenticator(auth.BearerConfig{
@@ -626,7 +625,7 @@ func BenchmarkBearerAuthenticateCached(b *testing.B) {
 	idp.setKeys(pub)
 
 	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.DiscardHandler))
-	if err := oidcSvc.Init(context.Background()); err != nil {
+	if err := oidcSvc.Init(b.Context()); err != nil {
 		b.Fatalf("Init: %v", err)
 	}
 	st := openTestStore(b)
@@ -648,14 +647,13 @@ func BenchmarkBearerAuthenticateCached(b *testing.B) {
 		"groups": []string{"dav-users"},
 	})
 	// Warm the user-status cache.
-	if _, err := ba.Authenticate(context.Background(), tok); err != nil {
+	if _, err := ba.Authenticate(b.Context(), tok); err != nil {
 		b.Fatalf("warm Authenticate: %v", err)
 	}
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		if _, err := ba.Authenticate(context.Background(), tok); err != nil {
+	for b.Loop() {
+		if _, err := ba.Authenticate(b.Context(), tok); err != nil {
 			b.Fatalf("Authenticate: %v", err)
 		}
 	}

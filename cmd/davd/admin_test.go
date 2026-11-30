@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -20,7 +19,7 @@ func TestAdminUsersTokensAndRotateKey(t *testing.T) {
 		t.Fatalf("mkdir dataDir: %v", err)
 	}
 
-	ctx := context.Background()
+	ctx := t.Context()
 	mk, _, err := auth.LoadOrCreateMasterKey(dataDir)
 	if err != nil {
 		t.Fatalf("LoadOrCreateMasterKey: %v", err)
@@ -167,7 +166,7 @@ func TestBackupRestoreDrillAndUserDeleteRestore(t *testing.T) {
 		t.Fatalf("mkdir dataDir: %v", err)
 	}
 
-	ctx := context.Background()
+	ctx := t.Context()
 	mk, _, err := auth.LoadOrCreateMasterKey(dataDir)
 	if err != nil {
 		t.Fatalf("LoadOrCreateMasterKey: %v", err)

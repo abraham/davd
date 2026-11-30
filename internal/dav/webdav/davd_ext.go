@@ -177,8 +177,8 @@ func expectedPutSize(r *http.Request) int64 {
 }
 
 func isMaxBytesError(err error) bool {
-	var mbe *http.MaxBytesError
-	return errors.As(err, &mbe)
+	_, ok := errors.AsType[*http.MaxBytesError](err)
+	return ok
 }
 
 func mapFSError(err error, fallback int) int {
@@ -212,7 +212,7 @@ func (h *Handler) checkPutPreconditions(ctx context.Context, r *http.Request, re
 
 	fi, err := h.FileSystem.Stat(ctx, reqPath)
 	exists := err == nil
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return mapFSError(err, http.StatusForbidden), err
 	}
 

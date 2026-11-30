@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -183,13 +184,10 @@ func (m *QuotaManager) Snapshot(topN int) QuotaSnapshot {
 	m.mu.RUnlock()
 
 	slices.SortFunc(all, func(a, b AccountUsage) int {
-		if a.UsedBytes > b.UsedBytes {
-			return -1
-		}
-		if a.UsedBytes < b.UsedBytes {
-			return 1
-		}
-		return strings.Compare(a.Kind, b.Kind)
+		return cmp.Or(
+			cmp.Compare(b.UsedBytes, a.UsedBytes),
+			cmp.Compare(a.Kind, b.Kind),
+		)
 	})
 	if topN > 0 && len(all) > topN {
 		all = all[:topN]

@@ -114,23 +114,21 @@ func TestConcurrentLargeTransfersMemoryFlatness(t *testing.T) {
 
 	// Concurrent 16 MiB streaming PUTs.
 	for i := range concurrency {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			req, _ := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/dav/home/blob-%d.bin", baseURL, idx), &zeroReader{rem: fileSize})
+		wg.Go(func() {
+			req, _ := http.NewRequest(http.MethodPut, fmt.Sprintf("%s/dav/home/blob-%d.bin", baseURL, i), &zeroReader{rem: fileSize})
 			req.ContentLength = fileSize
 			req.Header.Set("X-Forwarded-Proto", "https")
 			resp, err := client.Do(req)
 			if err != nil {
-				errCh <- fmt.Errorf("PUT %d: %w", idx, err)
+				errCh <- fmt.Errorf("PUT %d: %w", i, err)
 				return
 			}
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			if resp.StatusCode != http.StatusCreated {
-				errCh <- fmt.Errorf("PUT %d status = %d, want 201", idx, resp.StatusCode)
+				errCh <- fmt.Errorf("PUT %d status = %d, want 201", i, resp.StatusCode)
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
 
@@ -140,22 +138,20 @@ func TestConcurrentLargeTransfersMemoryFlatness(t *testing.T) {
 
 	// Concurrent 16 MiB streaming GETs.
 	for i := range concurrency {
-		wg.Add(1)
-		go func(idx int) {
-			defer wg.Done()
-			req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/dav/home/blob-%d.bin", baseURL, idx), nil)
+		wg.Go(func() {
+			req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/dav/home/blob-%d.bin", baseURL, i), nil)
 			req.Header.Set("X-Forwarded-Proto", "https")
 			resp, err := client.Do(req)
 			if err != nil {
-				errCh <- fmt.Errorf("GET %d: %w", idx, err)
+				errCh <- fmt.Errorf("GET %d: %w", i, err)
 				return
 			}
 			n, copyErr := io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			if copyErr != nil || resp.StatusCode != http.StatusOK || n != fileSize {
-				errCh <- fmt.Errorf("GET %d = (%d, %d bytes, %w)", idx, resp.StatusCode, n, copyErr)
+				errCh <- fmt.Errorf("GET %d = (%d, %d bytes, %w)", i, resp.StatusCode, n, copyErr)
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
 	close(errCh)
@@ -206,9 +202,8 @@ func BenchmarkPutStreaming32MiB(b *testing.B) {
 	const size = 32 << 20
 	b.SetBytes(size)
 	b.ReportAllocs()
-	b.ResetTimer()
 
-	for range b.N {
+	for b.Loop() {
 		req := httptest.NewRequest(http.MethodPut, "/dav/home/stream.bin", &zeroReader{rem: size})
 		req.ContentLength = size
 		rec := httptest.NewRecorder()

@@ -120,7 +120,7 @@ func TestAppPasswordFormatChecksumZeroDBHitAndScoping(t *testing.T) {
 	now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	ctx := context.Background()
+	ctx := t.Context()
 	u, err := st.EnsureUser(ctx, store.UserIdentity{
 		Issuer:      "https://auth.example.com/",
 		Subject:     "sub-alice",
@@ -239,7 +239,7 @@ func TestScopedAppPasswordSegmentBoundaryAndFilteredAncestors(t *testing.T) {
 	mk, _, _ := auth.LoadOrCreateMasterKey(dataDir)
 	now := time.Now().UTC()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	u, _ := st.EnsureUser(ctx, store.UserIdentity{Issuer: "https://auth.example.com/", Subject: "alice"})
 	_ = st.UpdateUserIdentity(ctx, u.ID, []string{"dav-users"}, now, nil)
 
@@ -337,7 +337,7 @@ func TestAuthFailureRateLimitingDoesNotCountProbesOrLockOtherTokens(t *testing.T
 	st := openTestStore(t)
 	mk, _, _ := auth.LoadOrCreateMasterKey(t.TempDir())
 	now := time.Now().UTC()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	u, _ := st.EnsureUser(ctx, store.UserIdentity{Issuer: "https://auth.example.com/", Subject: "alice"})
 	_ = st.UpdateUserIdentity(ctx, u.ID, []string{"dav-users"}, now, nil)
@@ -551,7 +551,7 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 	}
 
 	oidcSvc := auth.NewOIDCService(idpSrv.URL, idpSrv.Client(), logger, auth.WithClock(clock))
-	if err := oidcSvc.Init(context.Background()); err != nil {
+	if err := oidcSvc.Init(t.Context()); err != nil {
 		t.Fatalf("OIDCService.Init: %v", err)
 	}
 
@@ -747,11 +747,11 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 	mu.Lock()
 	currentGroups = []string{"dav-users", "design"}
 	mu.Unlock()
-	if err := revalidator.RevalidateAll(context.Background()); err != nil {
+	if err := revalidator.RevalidateAll(t.Context()); err != nil {
 		t.Fatalf("RevalidateAll success case: %v", err)
 	}
 	aliceID := store.CanonicalUserID(idpSrv.URL, "authentik-alice")
-	uAfter, _ := st.GetUser(context.Background(), aliceID)
+	uAfter, _ := st.GetUser(t.Context(), aliceID)
 	if !slices.Equal(uAfter.GroupsSnapshot, []string{"dav-users", "design"}) {
 		t.Errorf("revalidated groups = %v, want [dav-users design]", uAfter.GroupsSnapshot)
 	}
@@ -761,7 +761,7 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 	mu.Lock()
 	refreshInvalidGrant = true
 	mu.Unlock()
-	if err := revalidator.RevalidateAll(context.Background()); err != nil {
+	if err := revalidator.RevalidateAll(t.Context()); err != nil {
 		t.Fatalf("RevalidateAll invalid_grant should disable cleanly, got err: %v", err)
 	}
 
@@ -782,7 +782,7 @@ func BenchmarkAppPasswordAuthenticateCached(b *testing.B) {
 	if err != nil {
 		b.Fatalf("LoadOrCreateMasterKey: %v", err)
 	}
-	ctx := context.Background()
+	ctx := b.Context()
 	u, err := st.EnsureUser(ctx, store.UserIdentity{Issuer: "https://auth.example.com/", Subject: "bench"})
 	if err != nil {
 		b.Fatalf("EnsureUser: %v", err)
@@ -800,8 +800,7 @@ func BenchmarkAppPasswordAuthenticateCached(b *testing.B) {
 	}
 
 	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
+	for b.Loop() {
 		if _, err := svc.AuthenticateBasic(ctx, "bench", plain); err != nil {
 			b.Fatalf("AuthenticateBasic: %v", err)
 		}

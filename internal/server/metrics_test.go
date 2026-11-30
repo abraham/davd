@@ -61,7 +61,7 @@ func TestMetricsIsolatedOnSeparateListenerAndBoundedCardinality(t *testing.T) {
 
 	// 3. Start dedicated MetricsServer on 127.0.0.1:0 and scrape /metrics.
 	ms := server.NewMetricsServer("127.0.0.1:0", metrics, logger)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() { errCh <- ms.Run(ctx) }()

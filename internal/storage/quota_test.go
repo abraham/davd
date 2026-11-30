@@ -2,7 +2,6 @@ package storage_test
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -30,17 +29,15 @@ func TestQuotaConcurrentOverwritesSettleExactly(t *testing.T) {
 	qm.ConfigureAccount("user:alice", 1<<20, nil)
 	qfs := storage.NewQuotaFS(lfs, qm, "user:alice")
 
-	ctx := context.Background()
+	ctx := t.Context()
 	const workers = 8
 	const rounds = 20
 
 	var wg sync.WaitGroup
 	for w := range workers {
-		wg.Add(1)
-		go func(id int) {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range rounds {
-				size := 100 + ((id*rounds + i) % 500)
+				size := 100 + ((w*rounds + i) % 500)
 				u, err := qfs.StageWrite(ctx, "/contended.bin")
 				if err != nil {
 					t.Errorf("StageWrite: %v", err)
@@ -57,7 +54,7 @@ func TestQuotaConcurrentOverwritesSettleExactly(t *testing.T) {
 					return
 				}
 			}
-		}(w)
+		})
 	}
 	wg.Wait()
 
@@ -82,7 +79,7 @@ func TestQuotaMidStreamOverflowAndOnePercentDiskFloor(t *testing.T) {
 	}
 	defer lfs.Close()
 
-	ctx := context.Background()
+	ctx := t.Context()
 	qm := storage.NewQuotaManager(rootDir, nil)
 	qm.ConfigureAccount("user:bob", 100, nil)
 	qfs := storage.NewQuotaFS(lfs, qm, "user:bob")
@@ -166,7 +163,7 @@ func TestReconcileHealsDriftAndReportsNonNFC(t *testing.T) {
 	wrong := int64(999999)
 	qm.ConfigureAccount("user:alice", 0, &wrong)
 
-	report, err := storage.Reconcile(context.Background(), localStore, qm, nil, slog.New(slog.DiscardHandler))
+	report, err := storage.Reconcile(t.Context(), localStore, qm, nil, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
@@ -191,7 +188,7 @@ func TestReconcileHealsDriftAndReportsNonNFC(t *testing.T) {
 }
 
 func TestPurgeExpiredDeletedUsers30DayRetention(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dataDir := t.TempDir()
 	localStore := storage.NewLocalStore(dataDir)
 	if _, err := localStore.Init(); err != nil {

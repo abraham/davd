@@ -2,7 +2,6 @@ package store_test
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -17,7 +16,7 @@ import (
 func openTestDB(t *testing.T, opts ...store.Option) (*store.SQLiteStore, string) {
 	t.Helper()
 	dbPath := filepath.Join(t.TempDir(), "davd.db")
-	st, err := store.OpenSQLite(context.Background(), dbPath, opts...)
+	st, err := store.OpenSQLite(t.Context(), dbPath, opts...)
 	if err != nil {
 		t.Fatalf("OpenSQLite: %v", err)
 	}
@@ -44,7 +43,7 @@ func TestCanonicalUserID(t *testing.T) {
 }
 
 func TestMigrationsIdempotentAndReopen(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "davd.db")
 
 	st1, err := store.OpenSQLite(ctx, dbPath)
@@ -85,7 +84,7 @@ func TestMigrationsIdempotentAndReopen(t *testing.T) {
 
 func TestUserJITProvisioningAndLifecycle(t *testing.T) {
 	st, _ := openTestDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	// JIT provision Alice.
 	u1, err := st.EnsureUser(ctx, store.UserIdentity{
@@ -175,7 +174,7 @@ func TestUserJITProvisioningAndLifecycle(t *testing.T) {
 
 func TestAppTokensSoftDeleteAndForeignKeyCascade(t *testing.T) {
 	st, _ := openTestDB(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	u, err := st.EnsureUser(ctx, store.UserIdentity{
 		Issuer:  "https://auth.example.com/",
@@ -257,7 +256,7 @@ func TestAppTokensSoftDeleteAndForeignKeyCascade(t *testing.T) {
 }
 
 func TestBatchedCounterCoalescingAndCloseFlush(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "davd.db")
 
 	// Disable periodic flushing (1 hour) so we prove Close() flushes coalesced counters cleanly.
@@ -337,21 +336,19 @@ func TestBatchedCounterCoalescingAndCloseFlush(t *testing.T) {
 
 func TestConcurrentStoreAccessUnderRace(t *testing.T) {
 	st, _ := openTestDB(t, store.WithFlushInterval(20*time.Millisecond))
-	ctx := context.Background()
+	ctx := t.Context()
 
 	const workers = 12
 	const iters = 25
 
 	var wg sync.WaitGroup
 	for w := range workers {
-		wg.Add(1)
-		go func(worker int) {
-			defer wg.Done()
+		wg.Go(func() {
 			for i := range iters {
 				// Half collide on the same user (concurrent JIT upsert), half are distinct.
-				sub := fmt.Sprintf("user-%d", worker%4)
+				sub := fmt.Sprintf("user-%d", w%4)
 				if i%2 == 1 {
-					sub = fmt.Sprintf("user-%d-%d", worker, i)
+					sub = fmt.Sprintf("user-%d-%d", w, i)
 				}
 				u, err := st.EnsureUser(ctx, store.UserIdentity{
 					Issuer:      "https://auth.example.com/",
@@ -365,7 +362,7 @@ func TestConcurrentStoreAccessUnderRace(t *testing.T) {
 				}
 				st.RecordUserSeen(u.ID, time.Now())
 				st.RecordUserUsedBytes(u.ID, int64(i*1024))
-				st.RecordShareUsedBytes("team", int64(worker*100+i))
+				st.RecordShareUsedBytes("team", int64(w*100+i))
 
 				if _, err := st.GetUser(ctx, u.ID); err != nil {
 					t.Errorf("GetUser(%s): %v", u.ID, err)
@@ -379,7 +376,7 @@ func TestConcurrentStoreAccessUnderRace(t *testing.T) {
 				}
 				if i == 0 {
 					tok := &store.AppToken{
-						KeyID:      fmt.Sprintf("keyw%02d%06d", worker, i),
+						KeyID:      fmt.Sprintf("keyw%02d%06d", w, i),
 						UserID:     u.ID,
 						Name:       "device",
 						SecretHash: []byte("hash"),
@@ -392,7 +389,7 @@ func TestConcurrentStoreAccessUnderRace(t *testing.T) {
 					st.RecordTokenUsed(tok.KeyID, time.Now())
 				}
 			}
-		}(w)
+		})
 	}
 	wg.Wait()
 

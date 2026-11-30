@@ -336,21 +336,35 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var rawMap map[string]json.RawMessage
-	_ = idToken.Claims(&rawMap)
+	if err := idToken.Claims(&rawMap); err != nil {
+		p.recordSessionAuth("failure")
+		http.Error(w, "Malformed ID token claims", http.StatusUnauthorized)
+		return
+	}
 	_, hasGroups := rawMap["groups"]
 	groups := idClaims.Groups
 	displayName := firstNonEmpty(idClaims.Name, idClaims.PreferredUsername, idClaims.Email, idToken.Subject)
 	email := idClaims.Email
 
 	if !hasGroups && oauthTok.AccessToken != "" && p.oidc.UserInfoURL() != "" {
-		if uiGroups, uiName, uiEmail, uiErr := p.fetchCallbackUserInfo(reqCtx, oauthTok.AccessToken, idToken.Subject); uiErr == nil {
-			groups = uiGroups
-			if displayName == idToken.Subject && uiName != "" {
-				displayName = uiName
-			}
-			if email == "" && uiEmail != "" {
-				email = uiEmail
-			}
+		uiGroups, uiName, uiEmail, uiErr := p.fetchCallbackUserInfo(reqCtx, oauthTok.AccessToken, idToken.Subject)
+		if uiErr != nil {
+			p.recordSessionAuth("failure")
+			p.logger.WarnContext(r.Context(), "oidc callback userinfo failed",
+				"audit", true,
+				"event", "login_userinfo_failed",
+				"sub", idToken.Subject,
+				"error", uiErr,
+			)
+			http.Error(w, "Failed to retrieve user profile from identity provider", http.StatusBadGateway)
+			return
+		}
+		groups = uiGroups
+		if displayName == idToken.Subject && uiName != "" {
+			displayName = uiName
+		}
+		if email == "" && uiEmail != "" {
+			email = uiEmail
 		}
 	}
 

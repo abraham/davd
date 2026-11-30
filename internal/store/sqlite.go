@@ -225,6 +225,15 @@ func (s *SQLiteStore) Backup(ctx context.Context, destDBPath string) error {
 	return nil
 }
 
+// AuthEpoch returns the trigger-maintained auth invalidation counter.
+func (s *SQLiteStore) AuthEpoch(ctx context.Context) (int64, error) {
+	var epoch int64
+	if err := s.reader.QueryRowContext(ctx, `SELECT epoch FROM auth_epoch WHERE id = 1`).Scan(&epoch); err != nil {
+		return 0, fmt.Errorf("read auth epoch: %w", err)
+	}
+	return epoch, nil
+}
+
 // Ping verifies both reader and writer SQLite connections are healthy.
 func (s *SQLiteStore) Ping(ctx context.Context) error {
 	if err := s.reader.PingContext(ctx); err != nil {

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
@@ -43,6 +44,7 @@ type userStatusEntry struct {
 	disabled    bool
 	displayName string
 	email       string
+	epoch       int64
 }
 
 type userInfoEntry struct {
@@ -64,6 +66,7 @@ type BearerAuthenticator struct {
 
 	statusCache   *expirable.LRU[string, userStatusEntry]
 	userInfoCache *expirable.LRU[[32]byte, userInfoEntry]
+	authEpoch     atomic.Int64
 }
 
 // BearerOption customizes a BearerAuthenticator (primarily for tests).
@@ -119,6 +122,12 @@ func NewBearerAuthenticator(cfg BearerConfig, opts ...BearerOption) *BearerAuthe
 // InvalidateUserStatus immediately evicts a user from the short-TTL disabled-status cache.
 func (b *BearerAuthenticator) InvalidateUserStatus(userID string) {
 	b.statusCache.Remove(userID)
+}
+
+// ObserveAuthEpoch records the store's latest auth epoch; cached statuses loaded under an
+// older epoch are re-read from the store, picking up changes made by other processes.
+func (b *BearerAuthenticator) ObserveAuthEpoch(epoch int64) {
+	b.authEpoch.Store(epoch)
 }
 
 // Authenticate validates a raw JWT access token and returns the authenticated Principal.
@@ -226,7 +235,8 @@ func (b *BearerAuthenticator) Authenticate(ctx context.Context, rawToken string)
 
 	// 6. Check per-request disabled status (short-TTL cached) and JIT-provision on first sight.
 	userID := store.CanonicalUserID(b.issuer, claims.Subject)
-	if entry, ok := b.statusCache.Get(userID); ok {
+	epoch := b.authEpoch.Load()
+	if entry, ok := b.statusCache.Get(userID); ok && entry.epoch == epoch {
 		if entry.disabled {
 			return nil, ErrForbidden
 		}
@@ -251,6 +261,7 @@ func (b *BearerAuthenticator) Authenticate(ctx context.Context, rawToken string)
 			disabled:    u.Disabled,
 			displayName: u.DisplayName,
 			email:       u.Email,
+			epoch:       epoch,
 		})
 		if u.Disabled {
 			return nil, ErrForbidden

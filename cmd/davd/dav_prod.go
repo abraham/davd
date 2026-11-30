@@ -147,6 +147,7 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 	workers := []func(context.Context){
 		oidcSvc.Run,
 		revalidator.Run,
+		auth.NewAuthEpochWatcher(db, appPasswords, bearerAuth, logger).Run,
 		func(ctx context.Context) {
 			storage.RunReconciler(ctx, localStore, quotaMgr, db.FlushCounters, logger)
 		},

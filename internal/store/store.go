@@ -107,6 +107,10 @@ type Store interface {
 	RecordShareUsedBytes(shareName string, usedBytes int64)
 	FlushCounters(ctx context.Context) error
 
+	// AuthEpoch returns a counter that increases whenever any process revokes a token or
+	// disables, enables, deletes, or purges a user, so in-memory auth caches can be invalidated.
+	AuthEpoch(ctx context.Context) (int64, error)
+
 	// Lifecycle & maintenance
 	Backup(ctx context.Context, destDBPath string) error
 	Ping(ctx context.Context) error

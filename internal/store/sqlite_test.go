@@ -265,6 +265,64 @@ func TestAppTokensSoftDeleteAndForeignKeyCascade(t *testing.T) {
 	}
 }
 
+func TestAuthEpochBumpsOnlyOnAccessChanges(t *testing.T) {
+	t.Parallel()
+	st, _ := openTestDB(t)
+	ctx := t.Context()
+
+	epoch := func() int64 {
+		t.Helper()
+		e, err := st.AuthEpoch(ctx)
+		if err != nil {
+			t.Fatalf("AuthEpoch: %v", err)
+		}
+		return e
+	}
+	mustBump := func(desc string, fn func() error) {
+		t.Helper()
+		before := epoch()
+		if err := fn(); err != nil {
+			t.Fatalf("%s: %v", desc, err)
+		}
+		if after := epoch(); after <= before {
+			t.Errorf("%s: auth epoch %d -> %d, want increase", desc, before, after)
+		}
+	}
+	mustNotBump := func(desc string, fn func() error) {
+		t.Helper()
+		before := epoch()
+		if err := fn(); err != nil {
+			t.Fatalf("%s: %v", desc, err)
+		}
+		if after := epoch(); after != before {
+			t.Errorf("%s: auth epoch %d -> %d, want unchanged", desc, before, after)
+		}
+	}
+
+	u, err := st.EnsureUser(ctx, store.UserIdentity{Issuer: "https://auth.example.com/", Subject: "sub-epoch"})
+	if err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+	now := time.Now().UTC()
+	newToken := func(keyID string) error {
+		return st.CreateAppToken(ctx, &store.AppToken{
+			KeyID: keyID, UserID: u.ID, Name: keyID, SecretHash: []byte("h"), ExpiresAt: now.Add(time.Hour),
+		})
+	}
+
+	mustNotBump("create token", func() error { return newToken("key000000001") })
+	mustNotBump("update identity", func() error { return st.UpdateUserIdentity(ctx, u.ID, []string{"g"}, now, nil) })
+	mustNotBump("set quota", func() error { q := int64(1); return st.SetUserQuota(ctx, u.ID, &q) })
+	mustNotBump("enable already-enabled user", func() error { return st.SetUserDisabled(ctx, u.ID, false) })
+
+	mustBump("revoke token", func() error { return st.RevokeAppToken(ctx, "key000000001", now) })
+	mustNotBump("re-revoke token", func() error { return st.RevokeAppToken(ctx, "key000000001", now.Add(time.Minute)) })
+	mustBump("disable user", func() error { return st.SetUserDisabled(ctx, u.ID, true) })
+	mustBump("enable user", func() error { return st.SetUserDisabled(ctx, u.ID, false) })
+	mustBump("mark user deleted", func() error { return st.MarkUserDeleted(ctx, u.ID, now) })
+	mustBump("purge user", func() error { return st.PurgeUser(ctx, u.ID) })
+}
+
 func TestBatchedCounterCoalescingAndCloseFlush(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()

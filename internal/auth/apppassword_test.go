@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -287,5 +288,72 @@ func BenchmarkAppPasswordAuthenticateCached(b *testing.B) {
 		if _, err := svc.AuthenticateBasic(ctx, "bench", plain); err != nil {
 			b.Fatalf("AuthenticateBasic: %v", err)
 		}
+	}
+}
+
+func TestAuthEpochWatcherAppliesOutOfProcessRevocations(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dbPath := filepath.Join(t.TempDir(), "davd.db")
+	daemonStore, err := store.OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite daemon: %v", err)
+	}
+	t.Cleanup(func() { _ = daemonStore.Close() })
+	// A second store on the same file stands in for a separate `davd admin` process.
+	adminStore, err := store.OpenSQLite(ctx, dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite admin: %v", err)
+	}
+	t.Cleanup(func() { _ = adminStore.Close() })
+
+	mk, _, err := auth.LoadOrCreateMasterKey(t.TempDir())
+	if err != nil {
+		t.Fatalf("LoadOrCreateMasterKey: %v", err)
+	}
+	now := time.Now().UTC()
+	u, err := daemonStore.EnsureUser(ctx, store.UserIdentity{Issuer: "https://auth.example.com/", Subject: "sub-epoch"})
+	if err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+	if err := daemonStore.UpdateUserIdentity(ctx, u.ID, nil, now, nil); err != nil {
+		t.Fatalf("UpdateUserIdentity: %v", err)
+	}
+
+	svc := auth.NewAppPasswordService(daemonStore, mk, "")
+	watcher := auth.NewAuthEpochWatcher(daemonStore, svc, nil, slog.New(slog.DiscardHandler))
+	watcher.Poll(ctx)
+
+	plainA, tokA, err := svc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "A", ExpiryDays: 30})
+	if err != nil {
+		t.Fatalf("Mint A: %v", err)
+	}
+	plainB, _, err := svc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "B", ExpiryDays: 30})
+	if err != nil {
+		t.Fatalf("Mint B: %v", err)
+	}
+	for _, p := range []string{plainA, plainB} {
+		if _, err := svc.AuthenticateBasic(ctx, "u", p); err != nil {
+			t.Fatalf("initial AuthenticateBasic: %v", err)
+		}
+	}
+
+	if err := adminStore.RevokeAppToken(ctx, tokA.KeyID, now); err != nil {
+		t.Fatalf("admin RevokeAppToken: %v", err)
+	}
+	watcher.Poll(ctx)
+	if _, err := svc.AuthenticateBasic(ctx, "u", plainA); !errors.Is(err, auth.ErrInvalidAppPassword) {
+		t.Errorf("revoked token after poll = %v, want ErrInvalidAppPassword", err)
+	}
+	if _, err := svc.AuthenticateBasic(ctx, "u", plainB); err != nil {
+		t.Errorf("unrevoked token after poll = %v, want success", err)
+	}
+
+	if err := adminStore.SetUserDisabled(ctx, u.ID, true); err != nil {
+		t.Fatalf("admin SetUserDisabled: %v", err)
+	}
+	watcher.Poll(ctx)
+	if _, err := svc.AuthenticateBasic(ctx, "u", plainB); !errors.Is(err, auth.ErrForbidden) {
+		t.Errorf("disabled user's token after poll = %v, want ErrForbidden", err)
 	}
 }

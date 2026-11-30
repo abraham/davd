@@ -13,6 +13,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
@@ -141,6 +142,7 @@ type MintAppPasswordRequest struct {
 type cachedAppToken struct {
 	token *store.AppToken
 	user  *store.User
+	epoch int64
 }
 
 // AppPasswordService mints, revokes, and verifies scoped app passwords with HMAC-SHA256 + 60 s caching.
@@ -150,6 +152,7 @@ type AppPasswordService struct {
 	requiredGroup string
 	now           func() time.Time
 	cache         *expirable.LRU[string, cachedAppToken]
+	authEpoch     atomic.Int64
 }
 
 // AppPasswordOption configures an AppPasswordService (primarily for tests).
@@ -234,6 +237,12 @@ func (s *AppPasswordService) InvalidateToken(keyID string) {
 	s.cache.Remove(keyID)
 }
 
+// ObserveAuthEpoch records the store's latest auth epoch; cached entries loaded under an
+// older epoch are re-read from the store, picking up revocations made by other processes.
+func (s *AppPasswordService) ObserveAuthEpoch(epoch int64) {
+	s.authEpoch.Store(epoch)
+}
+
 // InvalidateUser removes all cached tokens belonging to userID immediately.
 func (s *AppPasswordService) InvalidateUser(userID string) {
 	for _, k := range s.cache.Keys() {
@@ -251,8 +260,10 @@ func (s *AppPasswordService) AuthenticateBasic(ctx context.Context, _ string, pa
 		return nil, ErrInvalidAppPassword
 	}
 
+	// Read the epoch before the store so a revocation racing this lookup still invalidates the entry.
+	epoch := s.authEpoch.Load()
 	entry, ok := s.cache.Get(parsed.KeyID)
-	if !ok {
+	if !ok || entry.epoch != epoch {
 		tok, err := s.store.GetAppToken(ctx, parsed.KeyID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -267,7 +278,7 @@ func (s *AppPasswordService) AuthenticateBasic(ctx context.Context, _ string, pa
 			}
 			return nil, fmt.Errorf("lookup token owner: %w", err)
 		}
-		entry = cachedAppToken{token: tok, user: u}
+		entry = cachedAppToken{token: tok, user: u, epoch: epoch}
 		s.cache.Add(parsed.KeyID, entry)
 	}
 

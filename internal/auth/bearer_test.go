@@ -477,6 +477,16 @@ func TestUserInfoFallbackCachedAndDisabledUserRejected(t *testing.T) {
 	if _, err := ba.Authenticate(t.Context(), tok); !errors.Is(err, auth.ErrForbidden) {
 		t.Errorf("disabled user Authenticate = %v, want ErrForbidden", err)
 	}
+
+	// Re-enabling without explicit invalidation (as `davd admin users enable` does from another
+	// process) takes effect once the auth epoch watcher observes the change.
+	if err := st.SetUserDisabled(t.Context(), p1.UserID, false); err != nil {
+		t.Fatalf("SetUserDisabled(false): %v", err)
+	}
+	auth.NewAuthEpochWatcher(st, nil, ba, slog.New(slog.DiscardHandler)).Poll(t.Context())
+	if _, err := ba.Authenticate(t.Context(), tok); err != nil {
+		t.Errorf("re-enabled user Authenticate after epoch poll = %v, want success", err)
+	}
 }
 
 func TestOIDCReadinessAndHTTPSDiscoveryEnforcement(t *testing.T) {

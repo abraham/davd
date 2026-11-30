@@ -41,6 +41,9 @@ func statfsDiskSpace(p string) (availBytes, totalBytes uint64, err error) {
 	if err := unix.Statfs(p, &st); err != nil {
 		return 0, 0, err
 	}
+	if st.Bsize <= 0 {
+		return 0, 0, nil
+	}
 	bsize := uint64(st.Bsize)
 	return st.Bavail * bsize, st.Blocks * bsize, nil
 }

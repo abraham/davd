@@ -21,16 +21,18 @@ func writeMinimalConfig(t *testing.T, listen string) string {
 		t.Fatalf("write secret: %v", err)
 	}
 	cfgPath := filepath.Join(dir, "config.yaml")
+	dataDir := filepath.Join(dir, "data")
 	var listenLine string
 	if listen != "" {
 		listenLine = fmt.Sprintf("listen: %s\n", listen)
 	}
 	content := fmt.Sprintf(`public_url: https://dav.example.com
+data_dir: %s
 %soidc:
   issuer: https://auth.example.com/application/o/davd/
   client_id: davd
   client_secret_file: %s
-`, listenLine, secretPath)
+`, dataDir, listenLine, secretPath)
 	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}

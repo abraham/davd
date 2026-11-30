@@ -17,6 +17,7 @@ import (
 
 	"github.com/abraham/davd/internal/config"
 	"github.com/abraham/davd/internal/server"
+	"github.com/abraham/davd/internal/storage"
 )
 
 const healthcheckTimeout = 5 * time.Second
@@ -63,6 +64,16 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if err != nil {
 		logger.Error("failed to load configuration", "error", err)
 		return 1
+	}
+
+	localStore := storage.NewLocalStore(cfg.DataDir)
+	orphansRemoved, err := localStore.Init()
+	if err != nil {
+		logger.Error("failed to initialize storage", "data_dir", cfg.DataDir, "error", err)
+		return 1
+	}
+	if orphansRemoved > 0 {
+		logger.Info("cleaned up orphaned staging files", "count", orphansRemoved)
 	}
 
 	srv := server.New(cfg, logger,

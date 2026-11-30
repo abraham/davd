@@ -1,9 +1,11 @@
 package auth
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -370,4 +372,153 @@ func TestPortalCallbackFailsClosedWhenUserInfoFails(t *testing.T) {
 	if okRec.Code != http.StatusSeeOther || okRec.Header().Get("Location") != "/_/account" {
 		t.Fatalf("callback after userinfo recovery = (%d, %q), want (303, /_/account)", okRec.Code, okRec.Header().Get("Location"))
 	}
+
+	// 3. Callback ?error= must not reflect untrusted query text in response body.
+	const untrustedPayload = "access_denied_unique_marker_12345"
+	errRec := httptest.NewRecorder()
+	portal.ServeHTTP(errRec, httptest.NewRequest(http.MethodGet, "/callback?error="+untrustedPayload, nil))
+	if errRec.Code != http.StatusUnauthorized {
+		t.Fatalf("callback with error param = %d, want 401", errRec.Code)
+	}
+	if strings.Contains(errRec.Body.String(), untrustedPayload) {
+		t.Fatalf("callback reflected untrusted error query param in body: %q", errRec.Body.String())
+	}
+}
+
+type failingCreateTokenStore struct {
+	store.Store
+	createErr error
+}
+
+func (f *failingCreateTokenStore) CreateAppToken(context.Context, *store.AppToken) error {
+	return f.createErr
+}
+
+func TestPortalMintBodyLimitAndErrorRedaction(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	pubURL, _ := url.Parse("https://dav.example.com")
+	issuer := "https://auth.example.com/application/o/davd/"
+
+	dir := t.TempDir()
+	mk, _, err := LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatalf("LoadOrCreateMasterKey: %v", err)
+	}
+	baseStore, err := store.OpenSQLite(t.Context(), filepath.Join(dir, "davd.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = baseStore.Close() })
+
+	u, err := baseStore.EnsureUser(t.Context(), store.UserIdentity{
+		Issuer:      issuer,
+		Subject:     "alice",
+		DisplayName: "Alice",
+		Email:       "alice@example.com",
+	})
+	if err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+
+	internalErrText := "sqlite internal constraint detail /data/davd.db"
+	wrappedStore := &failingCreateTokenStore{
+		Store:     baseStore,
+		createErr: errors.New(internalErrText),
+	}
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	oidcSvc := NewOIDCService(issuer, nil, logger)
+	appSvc := NewAppPasswordService(wrappedStore, mk, "", WithAppPasswordClock(clock))
+	portal := NewPortalHandler(pubURL, oidcSvc, wrappedStore, mk, appSvc, "davd", "secret", "", 0, nil, logger, WithPortalClock(clock))
+
+	encoded, err := portal.cookies.Encode(sessionCookieName, sessionCookie{
+		UserID:    u.ID,
+		AuthTime:  now.Unix(),
+		IssuedAt:  now.Unix(),
+		ExpiresAt: now.Add(SessionLifetime).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("encode session cookie: %v", err)
+	}
+	sessCookie := &http.Cookie{Name: sessionCookieName, Value: encoded}
+
+	t.Run("oversized POST body returns 413", func(t *testing.T) {
+		body := "name=" + strings.Repeat("a", maxPortalFormBytes+1024) + "&expiry_days=30"
+		req := httptest.NewRequest(http.MethodPost, "/account/tokens", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "https://dav.example.com")
+		req.AddCookie(sessCookie)
+
+		rec := httptest.NewRecorder()
+		portal.ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized mint POST = %d, want 413", rec.Code)
+		}
+	})
+
+	t.Run("validation error is shown to user", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/account/tokens", strings.NewReader("name=Mac&expiry_days=30&path_prefix=../escape"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "https://dav.example.com")
+		req.AddCookie(sessCookie)
+
+		rec := httptest.NewRecorder()
+		portal.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("validation error POST = %d, want 303", rec.Code)
+		}
+
+		var fc flashCookie
+		found := false
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == flashCookieName {
+				if err := portal.cookies.Decode(flashCookieName, c.Value, &fc); err != nil {
+					t.Fatalf("decode flash cookie: %v", err)
+				}
+				found = true
+			}
+		}
+		if !found || !strings.Contains(fc.ErrorMessage, "traversal") {
+			t.Fatalf("expected validation message in flash cookie, got found=%v msg=%q", found, fc.ErrorMessage)
+		}
+	})
+
+	t.Run("internal store error is redacted in flash cookie", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/account/tokens", strings.NewReader("name=Mac&expiry_days=30"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "https://dav.example.com")
+		req.AddCookie(sessCookie)
+
+		rec := httptest.NewRecorder()
+		portal.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther {
+			t.Fatalf("internal error POST = %d, want 303", rec.Code)
+		}
+
+		var fc flashCookie
+		found := false
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == flashCookieName {
+				if err := portal.cookies.Decode(flashCookieName, c.Value, &fc); err != nil {
+					t.Fatalf("decode flash cookie: %v", err)
+				}
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected flash cookie on internal error")
+		}
+		if strings.Contains(fc.ErrorMessage, internalErrText) {
+			t.Fatalf("internal error leaked into flash cookie: %q", fc.ErrorMessage)
+		}
+		if fc.ErrorMessage != "Failed to create app password" {
+			t.Fatalf("flash message = %q, want generic error", fc.ErrorMessage)
+		}
+	})
 }

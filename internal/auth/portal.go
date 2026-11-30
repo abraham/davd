@@ -39,6 +39,8 @@ const (
 	loginStateLifetime = 10 * time.Minute
 	// flashLifetime caps the one-time minted token display cookie.
 	flashLifetime = 5 * time.Minute
+	// maxPortalFormBytes caps POST form bodies submitted to the browser portal.
+	maxPortalFormBytes = 64 << 10 // 64 KiB
 )
 
 var oidcBrowserScopes = []string{oidc.ScopeOpenID, "profile", "email", oidc.ScopeOfflineAccess}
@@ -262,7 +264,13 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	p.clearCookie(w, loginCookieName)
 
 	if errParam := r.URL.Query().Get("error"); errParam != "" {
-		http.Error(w, "OIDC login failed: "+errParam, http.StatusUnauthorized)
+		p.recordSessionAuth("failure")
+		p.logger.WarnContext(r.Context(), "oidc provider returned login error",
+			"audit", true,
+			"event", "login_provider_error",
+			"oidc_error", errParam,
+		)
+		http.Error(w, "OIDC login failed", http.StatusUnauthorized)
 		return
 	}
 
@@ -574,7 +582,12 @@ func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	r.Body = http.MaxBytesReader(w, r.Body, maxPortalFormBytes)
 	if err := r.ParseForm(); err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+			return
+		}
 		p.redirectWithError(w, r, "Invalid form submission")
 		return
 	}
@@ -596,7 +609,15 @@ func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) 
 		PathPrefix: pathPrefix,
 	})
 	if err != nil {
-		p.redirectWithError(w, r, err.Error())
+		if errors.Is(err, ErrInvalidAppPasswordInput) {
+			p.redirectWithError(w, r, err.Error())
+			return
+		}
+		p.logger.ErrorContext(r.Context(), "mint app password failed",
+			"user_id", sess.UserID,
+			"error", err,
+		)
+		p.redirectWithError(w, r, "Failed to create app password")
 		return
 	}
 

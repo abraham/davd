@@ -44,9 +44,18 @@ var (
 	// ErrInvalidAppPassword indicates a malformed, bad-checksum, unknown, wrong-secret,
 	// expired, revoked, or stale app password.
 	ErrInvalidAppPassword = errors.New("auth: invalid app password")
+	// ErrInvalidAppPasswordInput indicates a user-fixable validation error when minting an app password.
+	ErrInvalidAppPasswordInput = errors.New("auth: invalid app password input")
 	// ErrIdentityStale indicates the user has not been revalidated within 24 hours (§2.4).
 	ErrIdentityStale = errors.New("auth: user identity revalidation is stale")
 )
+
+type appPasswordInputError struct {
+	msg string
+}
+
+func (e *appPasswordInputError) Error() string { return e.msg }
+func (e *appPasswordInputError) Unwrap() error { return ErrInvalidAppPasswordInput }
 
 // ParsedAppPassword holds the validated components of a davd_<key_id>_<secret><checksum> token.
 type ParsedAppPassword struct {
@@ -87,15 +96,15 @@ func NormalizeTokenPathPrefix(raw string) (string, error) {
 		return "", nil
 	}
 	if strings.ContainsRune(trimmed, 0) {
-		return "", fmt.Errorf("path_prefix must not contain NUL bytes")
+		return "", &appPasswordInputError{msg: "path_prefix must not contain NUL bytes"}
 	}
 	nfc := storage.NormalizePath(trimmed)
 	for _, seg := range strings.Split(nfc, "/") {
 		if seg == ".." {
-			return "", fmt.Errorf("path_prefix must not contain traversal segments")
+			return "", &appPasswordInputError{msg: "path_prefix must not contain traversal segments"}
 		}
 		if seg == storage.StagingDirName {
-			return "", fmt.Errorf("path_prefix must not reference %s", storage.StagingDirName)
+			return "", &appPasswordInputError{msg: fmt.Sprintf("path_prefix must not reference %s", storage.StagingDirName)}
 		}
 	}
 	if !strings.HasPrefix(nfc, "/") {
@@ -173,10 +182,10 @@ func NewAppPasswordService(st store.Store, mk *MasterKey, requiredGroup string, 
 func (s *AppPasswordService) Mint(ctx context.Context, req MintAppPasswordRequest) (plaintext string, tok *store.AppToken, err error) {
 	name := strings.TrimSpace(req.Name)
 	if name == "" || len(name) > 100 {
-		return "", nil, fmt.Errorf("device name must be 1–100 characters")
+		return "", nil, &appPasswordInputError{msg: "device name must be 1–100 characters"}
 	}
 	if !slices.Contains(AllowedAppPasswordDays, req.ExpiryDays) {
-		return "", nil, fmt.Errorf("expiry must be one of 30, 90, or 365 days (got %d)", req.ExpiryDays)
+		return "", nil, &appPasswordInputError{msg: fmt.Sprintf("expiry must be one of 30, 90, or 365 days (got %d)", req.ExpiryDays)}
 	}
 	normPrefix, err := NormalizeTokenPathPrefix(req.PathPrefix)
 	if err != nil {

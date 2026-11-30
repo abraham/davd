@@ -3,40 +3,26 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 
+	"github.com/abraham/davd/internal/authz"
 	"github.com/abraham/davd/internal/config"
 	"github.com/abraham/davd/internal/dav"
 	"github.com/abraham/davd/internal/server"
 	"github.com/abraham/davd/internal/storage"
+	"github.com/abraham/davd/internal/store"
 )
 
 // Test-only HTTP Basic Auth stub compiled exclusively under -tags davdtest for
 // integration and litmus testing. Never included in release binaries.
-func buildServerOptions(cfg *config.Config, store *storage.LocalStore, logger *slog.Logger) []server.Option {
+func buildServerOptions(cfg *config.Config, localStore *storage.LocalStore, db store.Store, logger *slog.Logger) []server.Option {
 	logger.Warn("davdtest build tag active: test-only WebDAV auth stub enabled (NOT FOR PRODUCTION)")
 
 	locks := dav.NewLockManager()
-	davHandler := dav.NewHandler(cfg.PublicURL, locks, func(r *http.Request) (*dav.RequestMounts, error) {
-		user, _, _ := r.BasicAuth()
-		if user == "" {
-			user = "litmus"
-		}
-		homeFS, err := store.OpenUser(user)
-		if err != nil {
-			return nil, err
-		}
-		return &dav.RequestMounts{
-			PrincipalID: user,
-			Mounts: []dav.Mount{{
-				Prefix:  "/home",
-				RootKey: "user:" + user,
-				FS:      homeFS,
-			}},
-			Close: homeFS.Close,
-		}, nil
-	}, logger)
+	davHandler := dav.NewHandler(cfg.PublicURL, locks, authz.NewHomeMountResolver(localStore, db), logger)
 
 	stubAuth := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
@@ -45,12 +31,30 @@ func buildServerOptions(cfg *config.Config, store *storage.LocalStore, logger *s
 			http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
 			return
 		}
-		server.SetLogPrincipal(r.Context(), user, "davdtest_basic")
-		davHandler.ServeHTTP(w, r)
+		principal, err := authz.ProvisionPrincipal(r.Context(), db, store.UserIdentity{
+			Issuer:      cfg.OIDC.Issuer.String(),
+			Subject:     user,
+			DisplayName: user,
+		}, nil, cfg.RequiredGroup, "davdtest_basic")
+		if err != nil {
+			if errors.Is(err, authz.ErrForbidden) || errors.Is(err, authz.ErrUserDisabled) {
+				http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+				return
+			}
+			logger.ErrorContext(r.Context(), "failed to provision test principal", "error", err)
+			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			return
+		}
+		server.SetLogPrincipal(r.Context(), principal.UserID, principal.AuthMethod)
+		davHandler.ServeHTTP(w, r.WithContext(authz.WithPrincipal(r.Context(), principal)))
 	})
 
 	return []server.Option{
 		server.WithReadyCheck("data_dir", server.DirWritableCheck(cfg.DataDir)),
+		server.WithReadyCheck("sqlite", db.Ping),
+		server.WithShutdownHook(func(ctx context.Context) error {
+			return db.FlushCounters(ctx)
+		}),
 		server.WithDAVHandler(stubAuth),
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/abraham/davd/internal/config"
 	"github.com/abraham/davd/internal/server"
 	"github.com/abraham/davd/internal/storage"
+	"github.com/abraham/davd/internal/store"
 )
 
 const healthcheckTimeout = 5 * time.Second
@@ -76,7 +78,19 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		logger.Info("cleaned up orphaned staging files", "count", orphansRemoved)
 	}
 
-	srv := server.New(cfg, logger, buildServerOptions(cfg, localStore, logger)...)
+	dbPath := filepath.Join(cfg.DataDir, "davd.db")
+	db, err := store.OpenSQLite(ctx, dbPath, store.WithLogger(logger))
+	if err != nil {
+		logger.Error("failed to open sqlite store", "path", dbPath, "error", err)
+		return 1
+	}
+	defer func() {
+		if closeErr := db.Close(); closeErr != nil {
+			logger.Warn("failed to close sqlite store", "error", closeErr)
+		}
+	}()
+
+	srv := server.New(cfg, logger, buildServerOptions(cfg, localStore, db, logger)...)
 
 	if err := srv.Run(ctx); err != nil {
 		logger.Error("server exited with error", "error", err)

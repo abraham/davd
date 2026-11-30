@@ -59,8 +59,14 @@ func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *sto
 		logger,
 	)
 
+	for _, sh := range cfg.Shares {
+		if _, err := db.EnsureShare(ctx, sh.Name); err != nil {
+			logger.Warn("failed to initialize share accounting row", "share", sh.Name, "error", err)
+		}
+	}
+
 	locks := dav.NewLockManager()
-	davHandler := dav.NewHandler(cfg.PublicURL, locks, authz.NewHomeMountResolver(localStore, db), logger)
+	davHandler := dav.NewHandler(cfg.PublicURL, locks, authz.NewMountResolver(localStore, db, cfg.Shares), logger)
 	protectedDAV := auth.Middleware(
 		cfg.PublicURL,
 		bearerAuth,

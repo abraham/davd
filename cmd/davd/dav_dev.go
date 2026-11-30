@@ -23,7 +23,7 @@ func buildServerOptions(_ context.Context, cfg *config.Config, localStore *stora
 	logger.Warn("davdtest build tag active: test-only WebDAV auth stub enabled (NOT FOR PRODUCTION)")
 
 	locks := dav.NewLockManager()
-	davHandler := dav.NewHandler(cfg.PublicURL, locks, authz.NewHomeMountResolver(localStore, db), logger)
+	davHandler := dav.NewHandler(cfg.PublicURL, locks, authz.NewMountResolver(localStore, db, cfg.Shares), logger)
 
 	stubAuth := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()

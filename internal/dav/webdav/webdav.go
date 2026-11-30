@@ -611,7 +611,19 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 		}
 	}
 	// RFC 4918 §9.9.3: omitted Overwrite defaults to "T".
-	return moveFilesWithLimit(ctx, h.FileSystem, src, dst, overwrite, h.maxCopyEntries())
+	st, mvErr := moveFilesWithLimit(ctx, h.FileSystem, src, dst, overwrite, h.maxCopyEntries())
+	var pme *partialMoveError
+	if st == StatusMulti && errors.As(mvErr, &pme) {
+		mw := multistatusWriter{w: w}
+		href := (&url.URL{Path: path.Join(h.Prefix, pme.path)}).EscapedPath()
+		_ = mw.write(&response{
+			Href:   []string{href},
+			Status: fmt.Sprintf("HTTP/1.1 %d %s", pme.status, StatusText(pme.status)),
+		})
+		_ = mw.close()
+		return 0, mvErr
+	}
+	return st, mvErr
 }
 
 func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus int, retErr error) {

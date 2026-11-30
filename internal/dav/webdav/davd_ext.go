@@ -502,3 +502,15 @@ var errPreconditionFailed = errors.New("webdav: precondition failed")
 var errCopyEntryLimitExceeded = errors.New("webdav: copy entry limit exceeded")
 var errInvalidOverwrite = errors.New("webdav: invalid Overwrite header")
 var errDestinationChildOfSource = errors.New("webdav: destination is a child of source")
+
+type partialMoveError struct {
+	path   string
+	status int
+	err    error
+}
+
+func (e *partialMoveError) Error() string {
+	return "webdav: cross-mount MOVE copied destination but failed deleting source: " + e.err.Error()
+}
+
+func (e *partialMoveError) Unwrap() error { return e.err }

@@ -25,8 +25,9 @@ var ErrLockLimitExceeded = fmt.Errorf("%w: lock limit exceeded", webdav.ErrLocke
 
 // LockMount maps a virtual mount prefix (e.g., "/home", "/shared/team") to a physical storage root key.
 type LockMount struct {
-	Prefix  string // clean leading-slash path, e.g. "/home" or "/shared/team"
-	RootKey string // unique physical root key, e.g. "user:<id>" or "share:team"
+	Prefix   string // clean leading-slash path, e.g. "/home" or "/shared/team"
+	RootKey  string // unique physical root key, e.g. "user:<id>" or "share:team"
+	ReadOnly bool
 }
 
 type tokenRecord struct {
@@ -58,19 +59,29 @@ func NewLockManager() *LockManager {
 	}
 }
 
-// ForRequest returns a request-scoped composite LockSystem bound to principalID and its mounted roots.
-func (m *LockManager) ForRequest(principalID string, mounts []LockMount) webdav.LockSystem {
+// ForRequest returns a request-scoped composite LockSystem bound to principalID, its mounted roots,
+// and optional segment-boundary pathPrefix scope.
+func (m *LockManager) ForRequest(principalID string, mounts []LockMount, pathPrefix ...string) webdav.LockSystem {
 	cloned := make([]LockMount, len(mounts))
 	for i, mt := range mounts {
 		cloned[i] = LockMount{
-			Prefix:  cleanMountPath(mt.Prefix),
-			RootKey: mt.RootKey,
+			Prefix:   cleanMountPath(mt.Prefix),
+			RootKey:  mt.RootKey,
+			ReadOnly: mt.ReadOnly,
+		}
+	}
+	scope := ""
+	if len(pathPrefix) > 0 && strings.TrimSpace(pathPrefix[0]) != "" {
+		sc := cleanMountPath(pathPrefix[0])
+		if sc != "/" {
+			scope = sc
 		}
 	}
 	return &compositeLockSystem{
 		mgr:         m,
 		principalID: principalID,
 		mounts:      cloned,
+		pathPrefix:  scope,
 	}
 }
 
@@ -111,6 +122,15 @@ type compositeLockSystem struct {
 	mgr         *LockManager
 	principalID string
 	mounts      []LockMount
+	pathPrefix  string
+}
+
+func (c *compositeLockSystem) inScope(name string) bool {
+	if c.pathPrefix == "" {
+		return true
+	}
+	clean := cleanMountPath(name)
+	return clean == c.pathPrefix || strings.HasPrefix(clean, c.pathPrefix+"/")
 }
 
 func (c *compositeLockSystem) resolve(name string) (mount LockMount, rel string, ok bool) {
@@ -139,8 +159,11 @@ func (c *compositeLockSystem) mountPrefixForRoot(rootKey string) string {
 }
 
 func (c *compositeLockSystem) Create(now time.Time, details webdav.LockDetails) (string, error) {
+	if !c.inScope(details.Root) {
+		return "", webdav.ErrForbidden
+	}
 	mt, relRoot, ok := c.resolve(details.Root)
-	if !ok {
+	if !ok || mt.ReadOnly {
 		return "", webdav.ErrForbidden
 	}
 

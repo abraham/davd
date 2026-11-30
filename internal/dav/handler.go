@@ -110,9 +110,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cfs := NewScopedCompositeFS(rm.Mounts, rm.PathPrefix)
 	lockMounts := make([]LockMount, len(rm.Mounts))
 	for i, m := range rm.Mounts {
-		lockMounts[i] = LockMount{Prefix: m.Prefix, RootKey: m.RootKey}
+		lockMounts[i] = LockMount{Prefix: m.Prefix, RootKey: m.RootKey, ReadOnly: m.ReadOnly}
 	}
-	cls := h.locks.ForRequest(rm.PrincipalID, lockMounts)
+	cls := h.locks.ForRequest(rm.PrincipalID, lockMounts, rm.PathPrefix)
 
 	wh := &webdav.Handler{
 		Prefix:          h.prefix,

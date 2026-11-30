@@ -677,13 +677,17 @@ func moveFilesWithLimit(ctx context.Context, fs FileSystem, src, dst string, ove
 	}
 	if err := fs.Rename(ctx, src, dst); err != nil {
 		if errors.Is(err, ErrCrossMount) {
-			// Cross-mount MOVE: copy + delete.
+			// Cross-mount MOVE: copy + delete. Not atomic; partial delete failure returns 207 (§4.1).
 			cStatus, cErr := copyFiles(ctx, fs, src, dst, true, infiniteDepth, maxCopyEntries)
 			if cErr != nil {
 				return cStatus, cErr
 			}
 			if delErr := fs.RemoveAll(ctx, src); delErr != nil {
-				return mapFSError(delErr, StatusMulti), delErr
+				return StatusMulti, &partialMoveError{
+					path:   src,
+					status: mapFSError(delErr, http.StatusForbidden),
+					err:    delErr,
+				}
 			}
 			if created {
 				return http.StatusCreated, nil

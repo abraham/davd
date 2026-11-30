@@ -196,7 +196,8 @@ func (c *CompositeFS) OpenFile(ctx context.Context, name string, flag int, _ os.
 	}
 
 	if relScope == scopeAncestor {
-		// Return a filtered directory view showing only the single child leading toward pathPrefix (§4.1).
+		// Return a filtered directory view showing only the single child leading toward pathPrefix (§4.1),
+		// never synthesizing entries for unauthorized/unmounted shares.
 		clean := cleanMountPath(storage.NormalizePath(name))
 		nextSeg := c.nextSegmentTowardScope(clean)
 		dirName := "/"
@@ -208,7 +209,9 @@ func (c *CompositeFS) OpenFile(ctx context.Context, name string, flag int, _ os.
 			childPath := path.Join(clean, nextSeg)
 			if childFI, err := c.Stat(ctx, childPath); err == nil {
 				children = append(children, childFI)
-			} else {
+			} else if _, isVirt := c.isVirtualDir(childPath); isVirt {
+				children = append(children, &virtualDirInfo{name: nextSeg, modTime: c.virtualMtime})
+			} else if _, _, mounted := c.resolve(childPath); mounted {
 				children = append(children, &virtualDirInfo{name: nextSeg, modTime: c.virtualMtime})
 			}
 		}

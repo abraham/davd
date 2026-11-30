@@ -79,7 +79,16 @@ func openAdminStore(ctx context.Context, configPath string) (*config.Config, *st
 	return cfg, db, nil
 }
 
-func runAdminUsers(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) int {
+func closeAdminStore(db *store.SQLiteStore, stderr io.Writer, exitCode *int) {
+	if err := db.Close(); err != nil {
+		fmt.Fprintf(stderr, "close sqlite store: %v\n", err)
+		if *exitCode == 0 {
+			*exitCode = 1
+		}
+	}
+}
+
+func runAdminUsers(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) (code int) {
 	if len(args) == 0 {
 		printAdminUsage(stderr)
 		return 2
@@ -101,7 +110,7 @@ func runAdminUsers(ctx context.Context, defaultCfg string, args []string, stdout
 		fmt.Fprintf(stderr, "admin users: %v\n", err)
 		return 1
 	}
-	defer db.Close()
+	defer closeAdminStore(db, stderr, &code)
 
 	auditLog := newLogger(stderr)
 
@@ -122,7 +131,10 @@ func runAdminUsers(ctx context.Context, defaultCfg string, args []string, stdout
 			fmt.Fprintf(tw, "%s\t%s\t%s\t%t\t%d\t%s\n",
 				u.ID, u.Email, u.DisplayName, u.Disabled, u.UsedBytes, u.LastSeenAt.UTC().Format(time.RFC3339))
 		}
-		_ = tw.Flush()
+		if err := tw.Flush(); err != nil {
+			fmt.Fprintf(stderr, "write output: %v\n", err)
+			return 1
+		}
 		return 0
 
 	case "show":
@@ -191,7 +203,7 @@ func runAdminUsers(ctx context.Context, defaultCfg string, args []string, stdout
 	}
 }
 
-func runAdminTokens(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) int {
+func runAdminTokens(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) (code int) {
 	if len(args) == 0 {
 		printAdminUsage(stderr)
 		return 2
@@ -214,7 +226,7 @@ func runAdminTokens(ctx context.Context, defaultCfg string, args []string, stdou
 		fmt.Fprintf(stderr, "admin tokens: %v\n", err)
 		return 1
 	}
-	defer db.Close()
+	defer closeAdminStore(db, stderr, &code)
 
 	auditLog := newLogger(stderr)
 
@@ -258,7 +270,10 @@ func runAdminTokens(ctx context.Context, defaultCfg string, args []string, stdou
 				tok.KeyID, tok.UserID, tok.Name, tok.ReadOnly, tok.PathPrefix,
 				tok.ExpiresAt.UTC().Format(time.RFC3339), revStr)
 		}
-		_ = tw.Flush()
+		if err := tw.Flush(); err != nil {
+			fmt.Fprintf(stderr, "write output: %v\n", err)
+			return 1
+		}
 		return 0
 
 	case "revoke":
@@ -312,7 +327,7 @@ func runAdminRotateKey(defaultCfg string, args []string, stdout, stderr io.Write
 	return 0
 }
 
-func runAdminQuota(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) int {
+func runAdminQuota(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) (code int) {
 	if len(args) == 0 || args[0] != "set" {
 		fmt.Fprintln(stderr, "usage: davd admin quota set [--config PATH] <user-id> <size|default>")
 		return 2
@@ -348,7 +363,7 @@ func runAdminQuota(ctx context.Context, defaultCfg string, args []string, stdout
 		fmt.Fprintf(stderr, "admin quota set: %v\n", err)
 		return 1
 	}
-	defer db.Close()
+	defer closeAdminStore(db, stderr, &code)
 
 	if err := db.SetUserQuota(ctx, userID, quotaVal); err != nil {
 		fmt.Fprintf(stderr, "set quota: %v\n", err)
@@ -361,7 +376,7 @@ func runAdminQuota(ctx context.Context, defaultCfg string, args []string, stdout
 	return 0
 }
 
-func runAdminReconcile(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) int {
+func runAdminReconcile(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) (code int) {
 	fs := flag.NewFlagSet("davd admin reconcile", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", defaultCfg, "path to YAML configuration file")
@@ -381,7 +396,7 @@ func runAdminReconcile(ctx context.Context, defaultCfg string, args []string, st
 		fmt.Fprintf(stderr, "admin reconcile: %v\n", err)
 		return 1
 	}
-	defer db.Close()
+	defer closeAdminStore(db, stderr, &code)
 
 	localStore := storage.NewLocalStore(cfg.DataDir)
 	quotaMgr := storage.NewQuotaManager(cfg.DataDir, db)
@@ -407,7 +422,7 @@ func runAdminReconcile(ctx context.Context, defaultCfg string, args []string, st
 	return 0
 }
 
-func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) int {
+func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) (code int) {
 	fs := flag.NewFlagSet("davd admin backup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", defaultCfg, "path to YAML configuration file")
@@ -429,7 +444,7 @@ func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdou
 		fmt.Fprintf(stderr, "admin backup: %v\n", err)
 		return 1
 	}
-	defer db.Close()
+	defer closeAdminStore(db, stderr, &code)
 
 	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		fmt.Fprintf(stderr, "create backup dir %q: %v\n", destDir, err)

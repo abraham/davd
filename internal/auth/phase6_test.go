@@ -561,7 +561,10 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 	bearerAuth := auth.NewBearerAuthenticator(oidcSvc, st, idpSrv.URL, "davd", "dav-users", idpSrv.Client(), auth.WithBearerClock(clock))
 	appSvc := auth.NewAppPasswordService(st, mk, "dav-users", auth.WithAppPasswordClock(clock))
 	revalidator := auth.NewRevalidator(oidcSvc, st, mk, appSvc, bearerAuth, "davd", "client-sec", "dav-users", idpSrv.Client(), logger, auth.WithRevalidatorClock(clock))
-	portal := auth.NewPortalHandler(pubURL, oidcSvc, st, mk, appSvc, "davd", "client-sec", "dav-users", 50<<30, idpSrv.Client(), logger, auth.WithPortalClock(clock))
+	portal, err := auth.NewPortalHandler(pubURL, oidcSvc, st, mk, appSvc, "davd", "client-sec", "dav-users", 50<<30, idpSrv.Client(), logger, auth.WithPortalClock(clock))
+	if err != nil {
+		t.Fatalf("NewPortalHandler: %v", err)
+	}
 
 	davH := dav.NewHandler(pubURL, dav.NewLockManager(), authz.NewHomeMountResolver(localStore, st), logger)
 	protectedDAV := auth.Middleware(pubURL, bearerAuth, appSvc, logger)(davH)

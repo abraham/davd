@@ -61,7 +61,10 @@ func TestPortalTokenMutationsRejectDisabledOrDeletedUser(t *testing.T) {
 		logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 		oidcSvc := NewOIDCService(issuer, nil, logger)
 		appSvc := NewAppPasswordService(st, mk, "", WithAppPasswordClock(clock))
-		portal := NewPortalHandler(pubURL, oidcSvc, st, mk, appSvc, "davd", "secret", "", 0, nil, logger, WithPortalClock(clock))
+		portal, err := NewPortalHandler(pubURL, oidcSvc, st, mk, appSvc, "davd", "secret", "", 0, nil, logger, WithPortalClock(clock))
+		if err != nil {
+			t.Fatalf("NewPortalHandler: %v", err)
+		}
 
 		encoded, err := portal.cookies.Encode(sessionCookieName, sessionCookie{
 			UserID:    u.ID,
@@ -323,7 +326,10 @@ func TestPortalCallbackFailsClosedWhenUserInfoFails(t *testing.T) {
 	}
 	pubURL, _ := url.Parse("https://dav.example.com")
 	appSvc := NewAppPasswordService(st, mk, "")
-	portal := NewPortalHandler(pubURL, oidcSvc, st, mk, appSvc, "davd", "secret", "", 0, idpSrv.Client(), logger)
+	portal, err := NewPortalHandler(pubURL, oidcSvc, st, mk, appSvc, "davd", "secret", "", 0, idpSrv.Client(), logger)
+	if err != nil {
+		t.Fatalf("NewPortalHandler: %v", err)
+	}
 
 	runLoginAndCallback := func(t *testing.T) *httptest.ResponseRecorder {
 		t.Helper()
@@ -432,7 +438,10 @@ func TestPortalMintBodyLimitAndErrorRedaction(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	oidcSvc := NewOIDCService(issuer, nil, logger)
 	appSvc := NewAppPasswordService(wrappedStore, mk, "", WithAppPasswordClock(clock))
-	portal := NewPortalHandler(pubURL, oidcSvc, wrappedStore, mk, appSvc, "davd", "secret", "", 0, nil, logger, WithPortalClock(clock))
+	portal, err := NewPortalHandler(pubURL, oidcSvc, wrappedStore, mk, appSvc, "davd", "secret", "", 0, nil, logger, WithPortalClock(clock))
+	if err != nil {
+		t.Fatalf("NewPortalHandler: %v", err)
+	}
 
 	encoded, err := portal.cookies.Encode(sessionCookieName, sessionCookie{
 		UserID:    u.ID,
@@ -521,4 +530,102 @@ func TestPortalMintBodyLimitAndErrorRedaction(t *testing.T) {
 			t.Fatalf("flash message = %q, want generic error", fc.ErrorMessage)
 		}
 	})
+}
+
+func TestNewPortalHandlerRejectsInvalidCSRFOrigin(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	mk, _, err := LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatalf("LoadOrCreateMasterKey: %v", err)
+	}
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+
+	if _, err := NewPortalHandler(nil, nil, nil, mk, nil, "davd", "sec", "", 0, nil, logger); err == nil {
+		t.Fatal("expected error for nil publicURL")
+	}
+
+	badOrigin, _ := url.Parse("https://dav.example.com/subpath")
+	if _, err := NewPortalHandler(badOrigin, nil, nil, mk, nil, "davd", "sec", "", 0, nil, logger); err == nil {
+		t.Fatal("expected error for publicURL with path rejected by CrossOriginProtection")
+	}
+}
+
+func TestPortalMintRevokesTokenWhenFlashCookieEncodingFails(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	pubURL, _ := url.Parse("https://dav.example.com")
+	issuer := "https://auth.example.com/application/o/davd/"
+
+	dir := t.TempDir()
+	mk, _, err := LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatalf("LoadOrCreateMasterKey: %v", err)
+	}
+	st, err := store.OpenSQLite(t.Context(), filepath.Join(dir, "davd.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	u, err := st.EnsureUser(t.Context(), store.UserIdentity{
+		Issuer:      issuer,
+		Subject:     "alice",
+		DisplayName: "Alice",
+		Email:       "alice@example.com",
+	})
+	if err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+
+	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	oidcSvc := NewOIDCService(issuer, nil, logger)
+	appSvc := NewAppPasswordService(st, mk, "", WithAppPasswordClock(clock))
+	portal, err := NewPortalHandler(pubURL, oidcSvc, st, mk, appSvc, "davd", "secret", "", 0, nil, logger, WithPortalClock(clock))
+	if err != nil {
+		t.Fatalf("NewPortalHandler: %v", err)
+	}
+
+	encoded, err := portal.cookies.Encode(sessionCookieName, sessionCookie{
+		UserID:    u.ID,
+		AuthTime:  now.Unix(),
+		IssuedAt:  now.Unix(),
+		ExpiresAt: now.Add(SessionLifetime).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("encode session cookie: %v", err)
+	}
+	sessCookie := &http.Cookie{Name: sessionCookieName, Value: encoded}
+
+	// Exceed securecookie's default 4096-byte cookie limit with a very long path_prefix
+	// while staying within maxPortalFormBytes (64 KiB).
+	longPrefix := "/home/" + strings.Repeat("a", 5000)
+	form := url.Values{
+		"name":        {"Finder"},
+		"expiry_days": {"30"},
+		"path_prefix": {longPrefix},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/account/tokens", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	req.Header.Set("Origin", "https://dav.example.com")
+	req.AddCookie(sessCookie)
+
+	rec := httptest.NewRecorder()
+	portal.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("mint with unencodable flash cookie = %d, want 500", rec.Code)
+	}
+
+	tokens, err := st.ListUserAppTokens(t.Context(), u.ID)
+	if err != nil {
+		t.Fatalf("ListUserAppTokens: %v", err)
+	}
+	if len(tokens) != 1 || tokens[0].RevokedAt == nil {
+		t.Fatalf("expected undeliverable token to be revoked immediately, got %+v", tokens)
+	}
 }

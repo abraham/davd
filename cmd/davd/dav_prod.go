@@ -91,7 +91,7 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 		metricsServer = server.NewMetricsServer(cfg.MetricsListen, metrics, logger)
 	}
 
-	portal := auth.NewPortalHandler(
+	portal, err := auth.NewPortalHandler(
 		cfg.PublicURL,
 		oidcSvc,
 		db,
@@ -105,6 +105,9 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 		logger,
 		auth.WithPortalAuthMetrics(metrics),
 	)
+	if err != nil {
+		return serverRuntime{}, fmt.Errorf("init portal handler: %w", err)
+	}
 
 	davHandler := dav.NewHandler(
 		cfg.PublicURL,

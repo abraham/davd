@@ -126,7 +126,10 @@ func NewPortalHandler(
 	httpClient *http.Client,
 	logger *slog.Logger,
 	opts ...PortalOption,
-) *PortalHandler {
+) (*PortalHandler, error) {
+	if publicURL == nil {
+		return nil, errors.New("auth: portal public_url is required")
+	}
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 10 * time.Second}
 	}
@@ -162,7 +165,9 @@ func NewPortalHandler(
 
 	// CSRF protection via Go stdlib http.CrossOriginProtection (Sec-Fetch-Site + Origin).
 	csrf := http.NewCrossOriginProtection()
-	_ = csrf.AddTrustedOrigin(strings.TrimRight(publicURL.String(), "/"))
+	if err := csrf.AddTrustedOrigin(strings.TrimRight(publicURL.String(), "/")); err != nil {
+		return nil, fmt.Errorf("configure portal csrf trusted origin: %w", err)
+	}
 	r.Use(csrf.Handler)
 
 	r.Get("/login", p.handleLogin)
@@ -174,7 +179,7 @@ func NewPortalHandler(
 	r.Handle("/static/*", http.StripPrefix("/_/static/", ui.StaticHandler()))
 
 	p.router = r
-	return p
+	return p, nil
 }
 
 func (p *PortalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -452,7 +457,7 @@ func (p *PortalHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
 func (p *PortalHandler) handleAccount(w http.ResponseWriter, r *http.Request) {
 	sess, ok := p.currentSession(r)
 	if !ok {
-		_ = ui.RenderAccount(w, ui.AccountPageData{Authenticated: false})
+		p.renderAccount(w, r, ui.AccountPageData{Authenticated: false})
 		return
 	}
 
@@ -461,7 +466,7 @@ func (p *PortalHandler) handleAccount(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, store.ErrNotFound) {
 			p.clearCookie(w, sessionCookieName)
 			p.clearCookie(w, flashCookieName)
-			_ = ui.RenderAccount(w, ui.AccountPageData{Authenticated: false})
+			p.renderAccount(w, r, ui.AccountPageData{Authenticated: false})
 			return
 		}
 		p.logger.ErrorContext(r.Context(), "lookup portal session user failed", "user_id", sess.UserID, "error", err)
@@ -471,7 +476,7 @@ func (p *PortalHandler) handleAccount(w http.ResponseWriter, r *http.Request) {
 	if u.Disabled || u.DeletedAt != nil {
 		p.clearCookie(w, sessionCookieName)
 		p.clearCookie(w, flashCookieName)
-		_ = ui.RenderAccount(w, ui.AccountPageData{Authenticated: false})
+		p.renderAccount(w, r, ui.AccountPageData{Authenticated: false})
 		return
 	}
 
@@ -560,6 +565,10 @@ func (p *PortalHandler) handleAccount(w http.ResponseWriter, r *http.Request) {
 		MintedToken:       mintedView,
 		Tokens:            rows,
 	}
+	p.renderAccount(w, r, data)
+}
+
+func (p *PortalHandler) renderAccount(w http.ResponseWriter, r *http.Request, data ui.AccountPageData) {
 	if err := ui.RenderAccount(w, data); err != nil {
 		p.logger.ErrorContext(r.Context(), "render account template failed", "error", err)
 	}
@@ -635,13 +644,28 @@ func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) 
 		davURL = strings.TrimRight(p.publicURL.String(), "/") + "/dav" + tok.PathPrefix + "/"
 	}
 
-	_ = p.setEncryptedCookie(w, flashCookieName, flashCookie{
+	if err := p.setEncryptedCookie(w, flashCookieName, flashCookie{
 		MintedName:      tok.Name,
 		MintedPlaintext: plaintext,
 		MintedDAVURL:    davURL,
 		MintedReadOnly:  tok.ReadOnly,
 		ExpiresAt:       now.Add(flashLifetime).Unix(),
-	}, int(flashLifetime.Seconds()))
+	}, int(flashLifetime.Seconds())); err != nil {
+		p.logger.ErrorContext(r.Context(), "encode minted token flash cookie failed; revoking undeliverable token",
+			"user_id", sess.UserID,
+			"key_id", tok.KeyID,
+			"error", err,
+		)
+		if revErr := p.appPasswords.Revoke(r.Context(), tok.KeyID); revErr != nil {
+			p.logger.ErrorContext(r.Context(), "failed to revoke undeliverable minted token",
+				"user_id", sess.UserID,
+				"key_id", tok.KeyID,
+				"error", revErr,
+			)
+		}
+		http.Error(w, "Failed to display new app password; token was revoked", http.StatusInternalServerError)
+		return
+	}
 
 	http.Redirect(w, r, "/_/account", http.StatusSeeOther)
 }
@@ -709,10 +733,12 @@ func (p *PortalHandler) requireActiveUser(w http.ResponseWriter, r *http.Request
 }
 
 func (p *PortalHandler) redirectWithError(w http.ResponseWriter, r *http.Request, msg string) {
-	_ = p.setEncryptedCookie(w, flashCookieName, flashCookie{
+	if err := p.setEncryptedCookie(w, flashCookieName, flashCookie{
 		ErrorMessage: msg,
 		ExpiresAt:    p.now().UTC().Add(flashLifetime).Unix(),
-	}, int(flashLifetime.Seconds()))
+	}, int(flashLifetime.Seconds())); err != nil {
+		p.logger.WarnContext(r.Context(), "encode error flash cookie failed", "error", err)
+	}
 	http.Redirect(w, r, "/_/account", http.StatusSeeOther)
 }
 

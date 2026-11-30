@@ -337,7 +337,7 @@ func runAdminQuota(ctx context.Context, defaultCfg string, args []string, stdout
 
 	userID, sizeArg := pos[0], pos[1]
 	var quotaVal *int64
-	if !strings.EqualFold(sizeArg, "default") && !strings.EqualFold(sizeArg, "unlimited") {
+	if !strings.EqualFold(sizeArg, "default") {
 		parsed, err := config.ParseByteSize(sizeArg)
 		if err != nil {
 			fmt.Fprintf(stderr, "invalid quota size %q: %v\n", sizeArg, err)

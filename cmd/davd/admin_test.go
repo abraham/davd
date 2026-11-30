@@ -128,6 +128,27 @@ func TestAdminUsersTokensAndRotateKey(t *testing.T) {
 		t.Errorf("QuotaBytes after admin quota set = %v, want 25GiB", gotU.QuotaBytes)
 	}
 
+	// "unlimited" is not an alias for "default"; it is rejected and leaves the override intact.
+	if code := run(ctx, []string{"admin", "--config", cfgPath, "quota", "set", u.ID, "unlimited"}, &out, &errBuf); code != 2 {
+		t.Errorf("admin quota set unlimited exit=%d, want 2", code)
+	}
+	db3, _ = store.OpenSQLite(ctx, filepath.Join(dataDir, "davd.db"))
+	gotU, _ = db3.GetUser(ctx, u.ID)
+	_ = db3.Close()
+	if gotU.QuotaBytes == nil || *gotU.QuotaBytes != 25*(1<<30) {
+		t.Errorf("QuotaBytes after rejected quota set = %v, want 25GiB", gotU.QuotaBytes)
+	}
+
+	if code := run(ctx, []string{"admin", "--config", cfgPath, "quota", "set", u.ID, "default"}, &out, &errBuf); code != 0 {
+		t.Fatalf("admin quota set default exit=%d stderr=%s", code, errBuf.String())
+	}
+	db3, _ = store.OpenSQLite(ctx, filepath.Join(dataDir, "davd.db"))
+	gotU, _ = db3.GetUser(ctx, u.ID)
+	_ = db3.Close()
+	if gotU.QuotaBytes != nil {
+		t.Errorf("QuotaBytes after quota set default = %v, want nil (default_quota)", *gotU.QuotaBytes)
+	}
+
 	// Put a file in u's home and run davd admin reconcile.
 	uHome := filepath.Join(dataDir, "users", u.ID)
 	_ = os.MkdirAll(uHome, 0o700)

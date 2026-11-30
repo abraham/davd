@@ -1,0 +1,205 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/abraham/davd/internal/config"
+	"github.com/abraham/davd/internal/server"
+)
+
+const healthcheckTimeout = 5 * time.Second
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	os.Exit(run(ctx, os.Args[1:], os.Stdout, os.Stderr))
+}
+
+func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		switch args[0] {
+		case "healthcheck":
+			return runHealthcheck(ctx, args[1:], stderr)
+		default:
+			fmt.Fprintf(stderr, "unknown subcommand %q\nusage: davd [--config PATH] | davd healthcheck [--config PATH]\n", args[0])
+			return 2
+		}
+	}
+	return runServe(ctx, args, stdout, stderr)
+}
+
+func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("davd", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", config.DefaultConfigPath, "path to YAML configuration file")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+
+	logger := newLogger(stdout)
+
+	cfg, err := config.Load(*configPath)
+	if err != nil {
+		logger.Error("failed to load configuration", "error", err)
+		return 1
+	}
+
+	srv := server.New(cfg, logger,
+		server.WithReadyCheck("data_dir", server.DirWritableCheck(cfg.DataDir)),
+	)
+
+	if err := srv.Run(ctx); err != nil {
+		logger.Error("server exited with error", "error", err)
+		return 1
+	}
+	logger.Info("davd stopped cleanly")
+	return 0
+}
+
+func runHealthcheck(ctx context.Context, args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("davd healthcheck", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", config.DefaultConfigPath, "path to YAML configuration file")
+
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+
+	explicitConfig := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "config" {
+			explicitConfig = true
+		}
+	})
+
+	listenAddr := config.DefaultListen
+	if explicitConfig {
+		cfg, err := config.Load(*configPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "healthcheck: %v\n", err)
+			return 1
+		}
+		listenAddr = cfg.Listen
+	} else if _, err := os.Stat(*configPath); err == nil {
+		cfg, err := config.Load(*configPath)
+		if err != nil {
+			fmt.Fprintf(stderr, "healthcheck: %v\n", err)
+			return 1
+		}
+		listenAddr = cfg.Listen
+	} else if !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(stderr, "healthcheck: stat %q: %v\n", *configPath, err)
+		return 1
+	}
+
+	if err := probeHealthz(ctx, listenAddr); err != nil {
+		fmt.Fprintf(stderr, "healthcheck failed: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func probeHealthz(ctx context.Context, listen string) error {
+	network, addr, err := config.ParseListen(listen)
+	if err != nil {
+		return err
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, healthcheckTimeout)
+	defer cancel()
+
+	var (
+		client    *http.Client
+		targetURL string
+	)
+
+	switch network {
+	case "unix":
+		client = &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", addr)
+				},
+			},
+		}
+		targetURL = "http://localhost/healthz"
+	case "tcp":
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return err
+		}
+		switch host {
+		case "", "0.0.0.0":
+			host = "127.0.0.1"
+		case "::":
+			host = "::1"
+		}
+		client = &http.Client{}
+		targetURL = "http://" + net.JoinHostPort(host, port) + "/healthz"
+	default:
+		return fmt.Errorf("unsupported listen network %q", network)
+	}
+
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, resp.Body)
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %d from %s", resp.StatusCode, targetURL)
+	}
+	return nil
+}
+
+func newLogger(w io.Writer) *slog.Logger {
+	if isTerminal(w) {
+		return slog.New(slog.NewTextHandler(w, nil))
+	}
+	return slog.New(slog.NewJSONHandler(w, nil))
+}
+
+func isTerminal(w io.Writer) bool {
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return (fi.Mode() & os.ModeCharDevice) != 0
+}

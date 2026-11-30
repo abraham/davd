@@ -133,6 +133,11 @@ func (s *OIDCService) StartAsync(ctx context.Context) {
 	}()
 }
 
+// IsReady reports whether initial OIDC discovery and JWKS warm have succeeded.
+func (s *OIDCService) IsReady() bool {
+	return s.ready.Load()
+}
+
 // ReadyCheck returns nil once initial OIDC discovery and JWKS warm have succeeded.
 func (s *OIDCService) ReadyCheck(context.Context) error {
 	if !s.ready.Load() {

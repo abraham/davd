@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -146,6 +147,59 @@ func (m *QuotaManager) Reserved(key string) int64 {
 // Limit returns the current quota limit in bytes for account key (0 = unlimited).
 func (m *QuotaManager) Limit(key string) int64 {
 	return m.account(key).limit.Load()
+}
+
+// AccountUsage represents a single account's usage for bounded top-N metrics reporting.
+type AccountUsage struct {
+	Kind      string // "user" or "share"
+	UsedBytes int64
+}
+
+// QuotaSnapshot holds aggregate quota metrics plus top-N accounts (avoiding label cardinality explosion, §7).
+type QuotaSnapshot struct {
+	TotalUsed     int64
+	TotalReserved int64
+	AccountCount  int
+	TopAccounts   []AccountUsage
+}
+
+// Snapshot returns aggregate quota usage and up to topN highest-usage accounts.
+func (m *QuotaManager) Snapshot(topN int) QuotaSnapshot {
+	m.mu.RLock()
+	all := make([]AccountUsage, 0, len(m.accounts))
+	var totalUsed, totalReserved int64
+	for key, acct := range m.accounts {
+		used := acct.used.Load()
+		res := acct.reserved.Load()
+		totalUsed += used
+		totalReserved += res
+		kind := "user"
+		if strings.HasPrefix(key, "share:") {
+			kind = "share"
+		}
+		all = append(all, AccountUsage{Kind: kind, UsedBytes: used})
+	}
+	count := len(m.accounts)
+	m.mu.RUnlock()
+
+	slices.SortFunc(all, func(a, b AccountUsage) int {
+		if a.UsedBytes > b.UsedBytes {
+			return -1
+		}
+		if a.UsedBytes < b.UsedBytes {
+			return 1
+		}
+		return strings.Compare(a.Kind, b.Kind)
+	})
+	if topN > 0 && len(all) > topN {
+		all = all[:topN]
+	}
+	return QuotaSnapshot{
+		TotalUsed:     totalUsed,
+		TotalReserved: totalReserved,
+		AccountCount:  count,
+		TopAccounts:   all,
+	}
 }
 
 // checkDiskFloor ensures writing extraBytes will not leave less than 1% free space on dataDir's filesystem.

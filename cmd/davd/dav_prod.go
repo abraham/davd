@@ -45,20 +45,6 @@ func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *sto
 	)
 	revalidator.Start(ctx)
 
-	portal := auth.NewPortalHandler(
-		cfg.PublicURL,
-		oidcSvc,
-		db,
-		masterKey,
-		appPasswords,
-		cfg.OIDC.ClientID,
-		cfg.OIDC.ClientSecret,
-		cfg.RequiredGroup,
-		cfg.DefaultQuota,
-		nil,
-		logger,
-	)
-
 	quotaMgr := storage.NewQuotaManager(cfg.DataDir, db)
 	if users, err := db.ListUsers(ctx); err == nil {
 		for _, u := range users {
@@ -82,6 +68,47 @@ func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *sto
 	storage.StartReconciler(ctx, localStore, quotaMgr, db.FlushCounters, logger)
 
 	locks := dav.NewLockManager()
+
+	var metrics *server.Metrics
+	if cfg.MetricsListen != "" {
+		metrics = server.NewMetrics(server.MetricsProviders{
+			ActiveLocks: locks.ActiveLocks,
+			JWKSReady:   oidcSvc.IsReady,
+			JWKSStats: func() (int64, int64) {
+				if ks := oidcSvc.KeySet(); ks != nil {
+					return ks.FetchErrors(), ks.RateLimitedRefetches()
+				}
+				return 0, 0
+			},
+			Revalidation: func() (int64, int64, int64, int64, int64) {
+				st := revalidator.Stats()
+				return st.Success, st.InvalidGrant, st.GroupRemoved, st.Errors, st.StaleUsers
+			},
+			QuotaSnapshot: quotaMgr.Snapshot,
+		})
+		ms := server.NewMetricsServer(cfg.MetricsListen, metrics, logger)
+		go func() {
+			if err := ms.Run(ctx); err != nil && ctx.Err() == nil {
+				logger.Error("metrics server exited with error", "error", err)
+			}
+		}()
+	}
+
+	portal := auth.NewPortalHandler(
+		cfg.PublicURL,
+		oidcSvc,
+		db,
+		masterKey,
+		appPasswords,
+		cfg.OIDC.ClientID,
+		cfg.OIDC.ClientSecret,
+		cfg.RequiredGroup,
+		cfg.DefaultQuota,
+		nil,
+		logger,
+		auth.WithPortalAuthMetrics(metrics),
+	)
+
 	davHandler := dav.NewHandler(
 		cfg.PublicURL,
 		locks,
@@ -95,9 +122,10 @@ func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *sto
 		appPasswords,
 		logger,
 		auth.WithAuthFailureLimiter(failureLimiter),
+		auth.WithAuthMetrics(metrics),
 	)(rateLimitedDAV)
 
-	return []server.Option{
+	opts := []server.Option{
 		server.WithReadyCheck("data_dir", server.DirWritableCheck(cfg.DataDir)),
 		server.WithReadyCheck("sqlite", db.Ping),
 		server.WithReadyCheck("oidc", oidcSvc.ReadyCheck),
@@ -109,4 +137,8 @@ func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *sto
 			return db.FlushCounters(ctx)
 		}),
 	}
+	if metrics != nil {
+		opts = append(opts, server.WithMetrics(metrics))
+	}
+	return opts
 }

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -23,6 +24,15 @@ const (
 	RevalidationInterval = time.Hour
 	revalidationTimeout  = 15 * time.Second
 )
+
+// RevalidationStats holds Prometheus-scrapable identity revalidation counters and staleness count.
+type RevalidationStats struct {
+	Success      int64
+	InvalidGrant int64
+	GroupRemoved int64
+	Errors       int64
+	StaleUsers   int64
+}
 
 // Revalidator periodically refreshes IdP tokens and userinfo for users with active
 // app passwords, disabling accounts on invalid_grant or required_group removal (§2.4).
@@ -38,6 +48,23 @@ type Revalidator struct {
 	httpClient    *http.Client
 	logger        *slog.Logger
 	now           func() time.Time
+
+	statSuccess      atomic.Int64
+	statInvalidGrant atomic.Int64
+	statGroupRemoved atomic.Int64
+	statErrors       atomic.Int64
+	statStaleUsers   atomic.Int64
+}
+
+// Stats returns a point-in-time snapshot of revalidation counters and stale user count.
+func (r *Revalidator) Stats() RevalidationStats {
+	return RevalidationStats{
+		Success:      r.statSuccess.Load(),
+		InvalidGrant: r.statInvalidGrant.Load(),
+		GroupRemoved: r.statGroupRemoved.Load(),
+		Errors:       r.statErrors.Load(),
+		StaleUsers:   r.statStaleUsers.Load(),
+	}
 }
 
 // RevalidatorOption configures a Revalidator (primarily for tests).
@@ -116,7 +143,10 @@ func (r *Revalidator) RevalidateAll(ctx context.Context) error {
 	}
 
 	now := r.now().UTC()
-	var errs []error
+	var (
+		errs       []error
+		staleCount int64
+	)
 	for _, u := range users {
 		if u.Disabled || u.DeletedAt != nil {
 			continue
@@ -138,8 +168,14 @@ func (r *Revalidator) RevalidateAll(ctx context.Context) error {
 		}
 		if err := r.RevalidateUser(ctx, u); err != nil {
 			errs = append(errs, fmt.Errorf("user %s: %w", u.ID, err))
+			if u.IdentityValidatedAt == nil || now.Sub(*u.IdentityValidatedAt) > IdentityStaleAfter {
+				staleCount++
+			}
+		} else if len(u.RefreshTokenEnc) == 0 && (u.IdentityValidatedAt == nil || now.Sub(*u.IdentityValidatedAt) > IdentityStaleAfter) {
+			staleCount++
 		}
 	}
+	r.statStaleUsers.Store(staleCount)
 	return errors.Join(errs...)
 }
 
@@ -173,6 +209,7 @@ func (r *Revalidator) RevalidateUser(ctx context.Context, u *store.User) error {
 	tok, err := oauthCfg.TokenSource(reqCtx, &oauth2.Token{RefreshToken: refreshToken}).Token()
 	if err != nil {
 		if isInvalidGrant(err) {
+			r.statInvalidGrant.Add(1)
 			r.logger.Info("identity revalidation received invalid_grant; disabling user",
 				"audit", true,
 				"event", "revalidation_invalid_grant",
@@ -180,6 +217,7 @@ func (r *Revalidator) RevalidateUser(ctx context.Context, u *store.User) error {
 			)
 			return r.disableUser(ctx, u.ID)
 		}
+		r.statErrors.Add(1)
 		// Transient IdP outage: do not disable; 24 h staleness check fails closed if outage persists.
 		r.logger.Warn("identity revalidation token refresh failed",
 			"audit", true,
@@ -192,6 +230,7 @@ func (r *Revalidator) RevalidateUser(ctx context.Context, u *store.User) error {
 
 	groups, err := r.fetchGroups(reqCtx, tok.AccessToken, u.Subject)
 	if err != nil {
+		r.statErrors.Add(1)
 		r.logger.Warn("identity revalidation userinfo failed",
 			"audit", true,
 			"event", "revalidation_userinfo_error",
@@ -202,6 +241,7 @@ func (r *Revalidator) RevalidateUser(ctx context.Context, u *store.User) error {
 	}
 
 	if r.requiredGroup != "" && !slices.Contains(groups, r.requiredGroup) {
+		r.statGroupRemoved.Add(1)
 		r.logger.Info("user no longer in required_group after revalidation; disabling user",
 			"audit", true,
 			"event", "revalidation_group_removed",
@@ -214,16 +254,19 @@ func (r *Revalidator) RevalidateUser(ctx context.Context, u *store.User) error {
 	if tok.RefreshToken != "" && tok.RefreshToken != refreshToken {
 		encRT, err = r.masterKey.EncryptRefreshToken(tok.RefreshToken)
 		if err != nil {
+			r.statErrors.Add(1)
 			return fmt.Errorf("encrypt rotated refresh token: %w", err)
 		}
 	}
 
 	if err := r.store.UpdateUserIdentity(ctx, u.ID, groups, r.now().UTC(), encRT); err != nil {
+		r.statErrors.Add(1)
 		return err
 	}
 	if r.appPasswords != nil {
 		r.appPasswords.InvalidateUser(u.ID)
 	}
+	r.statSuccess.Add(1)
 	r.logger.Info("identity revalidated",
 		"audit", true,
 		"event", "revalidation_success",

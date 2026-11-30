@@ -83,6 +83,7 @@ type PortalHandler struct {
 	httpClient    *http.Client
 	logger        *slog.Logger
 	now           func() time.Time
+	metrics       AuthMetricsRecorder
 
 	cookies *securecookie.SecureCookie
 	router  http.Handler
@@ -95,6 +96,19 @@ type PortalOption func(*PortalHandler)
 func WithPortalClock(fn func() time.Time) PortalOption {
 	return func(p *PortalHandler) {
 		p.now = fn
+	}
+}
+
+// WithPortalAuthMetrics attaches an AuthMetricsRecorder for portal session login metrics.
+func WithPortalAuthMetrics(m AuthMetricsRecorder) PortalOption {
+	return func(p *PortalHandler) {
+		p.metrics = m
+	}
+}
+
+func (p *PortalHandler) recordSessionAuth(outcome string) {
+	if p.metrics != nil {
+		p.metrics.RecordAuth("session", outcome)
 	}
 }
 
@@ -279,6 +293,7 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	reqCtx := context.WithValue(r.Context(), oauth2.HTTPClient, p.httpClient)
 	oauthTok, err := oauthCfg.Exchange(reqCtx, code, oauth2.VerifierOption(loginState.CodeVerifier))
 	if err != nil {
+		p.recordSessionAuth("failure")
 		p.logger.WarnContext(r.Context(), "oidc code exchange failed", "audit", true, "event", "login_exchange_failed", "error", err)
 		http.Error(w, "Authentication failed", http.StatusUnauthorized)
 		return
@@ -392,6 +407,7 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	p.recordSessionAuth("success")
 	p.logger.InfoContext(r.Context(), "portal login succeeded",
 		"audit", true,
 		"event", "portal_login",

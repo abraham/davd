@@ -75,10 +75,15 @@ func Recoverer(logger *slog.Logger) func(http.Handler) http.Handler {
 }
 
 // AccessLog logs structured request metrics without logging secrets or query strings,
-// enforces a per-request body inactivity deadline via http.ResponseController, and
-// preserves io.ReaderFrom (sendfile) and http.Flusher.
-func AccessLog(logger *slog.Logger, bodyInactivity time.Duration) func(http.Handler) http.Handler {
+// optionally records Prometheus request/byte metrics, enforces a per-request body
+// inactivity deadline via http.ResponseController, and preserves io.ReaderFrom (sendfile)
+// and http.Flusher.
+func AccessLog(logger *slog.Logger, bodyInactivity time.Duration, metrics ...*Metrics) func(http.Handler) http.Handler {
 	refreshInterval := min(time.Second, bodyInactivity/4)
+	var m *Metrics
+	if len(metrics) > 0 {
+		m = metrics[0]
+	}
 
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -122,6 +127,10 @@ func AccessLog(logger *slog.Logger, bodyInactivity time.Duration) func(http.Hand
 				if bodyReader != nil {
 					bytesIn = bodyReader.bytesRead
 				}
+				dur := time.Since(start)
+				if m != nil {
+					m.RecordRequest(r.Method, status, bytesIn, rw.bytesWritten, dur)
+				}
 				clientIP := ""
 				if ci := ClientInfoFromContext(r.Context()); ci.IP.IsValid() {
 					clientIP = ci.IP.String()
@@ -137,7 +146,7 @@ func AccessLog(logger *slog.Logger, bodyInactivity time.Duration) func(http.Hand
 					"status", status,
 					"bytes_in", bytesIn,
 					"bytes_out", rw.bytesWritten,
-					"duration_ms", time.Since(start).Milliseconds(),
+					"duration_ms", dur.Milliseconds(),
 				)
 			}()
 

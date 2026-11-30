@@ -109,6 +109,14 @@ func WithIPRateLimit(requestsPerWindow int, window time.Duration) Option {
 	}
 }
 
+// WithMetrics attaches a Prometheus Metrics recorder to the server's AccessLog middleware.
+// Metrics are NOT exposed on the main listener; serve them separately with MetricsServer on metrics_listen.
+func WithMetrics(m *Metrics) Option {
+	return func(s *Server) {
+		s.metrics = m
+	}
+}
+
 // Server wraps the chi router and HTTP/1.1 server lifecycle.
 type Server struct {
 	cfg             *config.Config
@@ -121,6 +129,7 @@ type Server struct {
 	shutdownTimeout time.Duration
 	ipRateLimit     int
 	ipRateWindow    time.Duration
+	metrics         *Metrics
 	davHandler      http.Handler
 	accountHandler  http.Handler
 	metadataHandler http.Handler
@@ -147,7 +156,7 @@ func New(cfg *config.Config, logger *slog.Logger, opts ...Option) *Server {
 	r := chi.NewRouter()
 	r.Use(RequestID)
 	r.Use(TrustedProxy(cfg.TrustedProxies))
-	r.Use(AccessLog(logger, s.bodyInactivity))
+	r.Use(AccessLog(logger, s.bodyInactivity, s.metrics))
 	r.Use(Recoverer(logger))
 
 	// Health endpoints are always reachable locally without RequireHTTPS.

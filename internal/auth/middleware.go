@@ -18,17 +18,30 @@ type BasicAuthenticator interface {
 	AuthenticateBasic(ctx context.Context, username, password string) (*authz.Principal, error)
 }
 
+// AuthMetricsRecorder records auth successes and failures by method (oidc_bearer, app_password, session).
+type AuthMetricsRecorder interface {
+	RecordAuth(method, outcome string)
+}
+
 // MiddlewareOption customizes auth Middleware.
 type MiddlewareOption func(*middlewareConfig)
 
 type middlewareConfig struct {
 	limiter *AuthFailureLimiter
+	metrics AuthMetricsRecorder
 }
 
 // WithAuthFailureLimiter attaches an AuthFailureLimiter to the auth middleware.
 func WithAuthFailureLimiter(l *AuthFailureLimiter) MiddlewareOption {
 	return func(c *middlewareConfig) {
 		c.limiter = l
+	}
+}
+
+// WithAuthMetrics attaches a Prometheus AuthMetricsRecorder to the auth middleware.
+func WithAuthMetrics(m AuthMetricsRecorder) MiddlewareOption {
+	return func(c *middlewareConfig) {
+		c.metrics = m
 	}
 }
 
@@ -44,6 +57,11 @@ func Middleware(publicURL *url.URL, bearer *BearerAuthenticator, basic BasicAuth
 		opt(&cfg)
 	}
 	limiter := cfg.limiter
+	recordAuth := func(method, outcome string) {
+		if cfg.metrics != nil {
+			cfg.metrics.RecordAuth(method, outcome)
+		}
+	}
 
 	metadataURL := ProtectedResourceMetadataURL(publicURL)
 	basicChallenge := `Basic realm="davd", charset="UTF-8"`
@@ -101,6 +119,7 @@ func Middleware(publicURL *url.URL, bearer *BearerAuthenticator, basic BasicAuth
 			switch strings.ToLower(scheme) {
 			case "bearer":
 				if limiter != nil && !limiter.Allow(clientIP, "") {
+					recordAuth("oidc_bearer", "rate_limited")
 					writeTooManyRequests(w)
 					return
 				}
@@ -109,22 +128,26 @@ func Middleware(publicURL *url.URL, bearer *BearerAuthenticator, basic BasicAuth
 					if limiter != nil {
 						limiter.RecordFailure(clientIP, "")
 					}
+					recordAuth("oidc_bearer", "failure")
 					writeUnauthorized(w, true)
 					return
 				}
 				principal, err := bearer.Authenticate(r.Context(), token)
 				if err != nil {
 					if errors.Is(err, ErrForbidden) {
+						recordAuth("oidc_bearer", "forbidden")
 						http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 						return
 					}
 					if errors.Is(err, ErrOIDCNotReady) {
+						recordAuth("oidc_bearer", "failure")
 						http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
 						return
 					}
 					if limiter != nil {
 						limiter.RecordFailure(clientIP, "")
 					}
+					recordAuth("oidc_bearer", "failure")
 					logger.WarnContext(r.Context(), "bearer authentication failed",
 						"audit", true,
 						"event", "auth_failure",
@@ -135,6 +158,7 @@ func Middleware(publicURL *url.URL, bearer *BearerAuthenticator, basic BasicAuth
 					writeUnauthorized(w, true)
 					return
 				}
+				recordAuth("oidc_bearer", "success")
 				server.SetLogPrincipal(r.Context(), principal.UserID, principal.AuthMethod)
 				next.ServeHTTP(w, r.WithContext(authz.WithPrincipal(r.Context(), principal)))
 
@@ -147,6 +171,7 @@ func Middleware(publicURL *url.URL, bearer *BearerAuthenticator, basic BasicAuth
 					}
 				}
 				if limiter != nil && !limiter.Allow(clientIP, keyID) {
+					recordAuth("app_password", "rate_limited")
 					writeTooManyRequests(w)
 					return
 				}
@@ -154,16 +179,19 @@ func Middleware(publicURL *url.URL, bearer *BearerAuthenticator, basic BasicAuth
 					if limiter != nil {
 						limiter.RecordFailure(clientIP, "")
 					}
+					recordAuth("app_password", "failure")
 					writeUnauthorized(w, false)
 					return
 				}
 				principal, err := basic.AuthenticateBasic(r.Context(), user, pass)
 				if err != nil {
 					if errors.Is(err, ErrForbidden) {
+						recordAuth("app_password", "forbidden")
 						http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 						return
 					}
 					if errors.Is(err, ErrIdentityStale) {
+						recordAuth("app_password", "stale")
 						logger.WarnContext(r.Context(), "app password rejected due to stale identity",
 							"audit", true,
 							"event", "auth_stale_identity",
@@ -178,6 +206,7 @@ func Middleware(publicURL *url.URL, bearer *BearerAuthenticator, basic BasicAuth
 					if limiter != nil {
 						limiter.RecordFailure(clientIP, keyID)
 					}
+					recordAuth("app_password", "failure")
 					logger.WarnContext(r.Context(), "app password authentication failed",
 						"audit", true,
 						"event", "auth_failure",
@@ -189,6 +218,7 @@ func Middleware(publicURL *url.URL, bearer *BearerAuthenticator, basic BasicAuth
 					writeUnauthorized(w, false)
 					return
 				}
+				recordAuth("app_password", "success")
 				server.SetLogPrincipal(r.Context(), principal.UserID, principal.AuthMethod)
 				next.ServeHTTP(w, r.WithContext(authz.WithPrincipal(r.Context(), principal)))
 

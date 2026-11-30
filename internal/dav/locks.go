@@ -85,6 +85,14 @@ func (m *LockManager) ForRequest(principalID string, mounts []LockMount, pathPre
 	}
 }
 
+// ActiveLocks returns the current number of active non-expired locks across all roots.
+func (m *LockManager) ActiveLocks() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.reapExpiredLocked(time.Now())
+	return len(m.tokens)
+}
+
 func (m *LockManager) getStoreLocked(rootKey string) webdav.LockSystem {
 	ls, ok := m.stores[rootKey]
 	if !ok {

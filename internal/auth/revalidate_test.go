@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -364,5 +365,97 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 	srv.Handler().ServeHTTP(getRec, getReq)
 	if getRec.Code != http.StatusForbidden {
 		t.Fatalf("after invalid_grant offboarding, WebDAV GET = %d, want 403", getRec.Code)
+	}
+}
+
+func TestRevalidationDuringIdPOutageFailsClosedAfter24Hours(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	idp := newMockOIDCProvider(t)
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	logger := slog.New(slog.DiscardHandler)
+	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), logger, auth.WithClock(clock))
+	if err := oidcSvc.Init(ctx); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	st := openTestStore(t)
+	mk, _, err := auth.LoadOrCreateMasterKey(t.TempDir())
+	if err != nil {
+		t.Fatalf("LoadOrCreateMasterKey: %v", err)
+	}
+	u, err := st.EnsureUser(ctx, store.UserIdentity{Issuer: idp.srv.URL, Subject: "carol"})
+	if err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+	encRT, err := mk.EncryptRefreshToken("rt-carol")
+	if err != nil {
+		t.Fatalf("EncryptRefreshToken: %v", err)
+	}
+	if err := st.UpdateUserIdentity(ctx, u.ID, []string{"dav-users"}, clock(), encRT); err != nil {
+		t.Fatalf("UpdateUserIdentity: %v", err)
+	}
+
+	appPasswords := auth.NewAppPasswordService(st, mk, "dav-users", auth.WithAppPasswordClock(clock))
+	plain, _, err := appPasswords.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "Laptop", ExpiryDays: 30})
+	if err != nil {
+		t.Fatalf("Mint: %v", err)
+	}
+	revalidator := auth.NewRevalidator(auth.RevalidatorConfig{
+		OIDC:          oidcSvc,
+		Store:         st,
+		MasterKey:     mk,
+		AppPasswords:  appPasswords,
+		ClientID:      "davd",
+		ClientSecret:  "secret",
+		RequiredGroup: "dav-users",
+		HTTPClient:    idp.srv.Client(),
+		Logger:        logger,
+	}, auth.WithRevalidatorClock(clock))
+
+	idp.srv.Close() // The IdP becomes unreachable after startup discovery.
+
+	assertNotDisabled := func(when string) {
+		t.Helper()
+		got, err := st.GetUser(ctx, u.ID)
+		if err != nil {
+			t.Fatalf("GetUser: %v", err)
+		}
+		if got.Disabled {
+			t.Fatalf("%s: user disabled by a transient IdP outage", when)
+		}
+	}
+
+	advance(23 * time.Hour)
+	if err := revalidator.RevalidateAll(ctx); err == nil {
+		t.Fatal("RevalidateAll with unreachable IdP returned nil, want error")
+	}
+	assertNotDisabled("after 23h")
+	if _, err := appPasswords.AuthenticateBasic(ctx, "carol", plain); err != nil {
+		t.Fatalf("app password 23h into outage = %v, want success", err)
+	}
+
+	advance(time.Hour + time.Second)
+	if err := revalidator.RevalidateAll(ctx); err == nil {
+		t.Fatal("RevalidateAll with unreachable IdP returned nil, want error")
+	}
+	assertNotDisabled("after 24h")
+	if _, err := appPasswords.AuthenticateBasic(ctx, "carol", plain); !errors.Is(err, auth.ErrIdentityStale) {
+		t.Errorf("app password >24h into outage = %v, want ErrIdentityStale", err)
+	}
+	if stats := revalidator.Stats(); stats.StaleUsers != 1 || stats.InvalidGrant != 0 {
+		t.Errorf("revalidation stats = %+v, want StaleUsers=1 and InvalidGrant=0", stats)
 	}
 }

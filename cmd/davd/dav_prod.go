@@ -59,26 +59,49 @@ func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *sto
 		logger,
 	)
 
-	for _, sh := range cfg.Shares {
-		if _, err := db.EnsureShare(ctx, sh.Name); err != nil {
-			logger.Warn("failed to initialize share accounting row", "share", sh.Name, "error", err)
+	quotaMgr := storage.NewQuotaManager(cfg.DataDir, db)
+	if users, err := db.ListUsers(ctx); err == nil {
+		for _, u := range users {
+			limit := cfg.DefaultQuota
+			if u.QuotaBytes != nil {
+				limit = *u.QuotaBytes
+			}
+			used := u.UsedBytes
+			quotaMgr.ConfigureAccount("user:"+u.ID, limit, &used)
 		}
 	}
+	for _, sh := range cfg.Shares {
+		sa, err := db.EnsureShare(ctx, sh.Name)
+		if err != nil {
+			logger.Warn("failed to initialize share accounting row", "share", sh.Name, "error", err)
+			continue
+		}
+		used := sa.UsedBytes
+		quotaMgr.ConfigureAccount("share:"+sh.Name, sh.Quota, &used)
+	}
+	storage.StartReconciler(ctx, localStore, quotaMgr, db.FlushCounters, logger)
 
 	locks := dav.NewLockManager()
-	davHandler := dav.NewHandler(cfg.PublicURL, locks, authz.NewMountResolver(localStore, db, cfg.Shares), logger)
+	davHandler := dav.NewHandler(
+		cfg.PublicURL,
+		locks,
+		authz.NewMountResolverWithQuota(localStore, db, cfg.Shares, quotaMgr, cfg.DefaultQuota),
+		logger,
+	)
+	rateLimitedDAV := auth.PrincipalRateLimit(auth.DefaultPrincipalRateLimit, auth.DefaultPrincipalRateLimitWindow)(davHandler)
 	protectedDAV := auth.Middleware(
 		cfg.PublicURL,
 		bearerAuth,
 		appPasswords,
 		logger,
 		auth.WithAuthFailureLimiter(failureLimiter),
-	)(davHandler)
+	)(rateLimitedDAV)
 
 	return []server.Option{
 		server.WithReadyCheck("data_dir", server.DirWritableCheck(cfg.DataDir)),
 		server.WithReadyCheck("sqlite", db.Ping),
 		server.WithReadyCheck("oidc", oidcSvc.ReadyCheck),
+		server.WithIPRateLimit(server.DefaultIPRateLimit, server.DefaultIPRateLimitWindow),
 		server.WithProtectedResourceMetadata(auth.ProtectedResourceMetadataHandler(cfg.PublicURL, cfg.OIDC.Issuer)),
 		server.WithAccountHandler(portal),
 		server.WithDAVHandler(protectedDAV),

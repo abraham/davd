@@ -1,10 +1,14 @@
 package auth
 
 import (
+	"net/http"
 	"sync"
 	"time"
 
+	"github.com/go-chi/httprate"
 	"github.com/hashicorp/golang-lru/v2/expirable"
+
+	"github.com/abraham/davd/internal/authz"
 )
 
 const (
@@ -14,7 +18,25 @@ const (
 	DefaultMaxFailuresPerKeyID = 10
 	DefaultAuthFailureWindow   = time.Minute
 	failureLimiterMaxEntries   = 16384
+
+	// DefaultPrincipalRateLimit is the fixed per-authenticated-principal request rate limit.
+	DefaultPrincipalRateLimit       = 600
+	DefaultPrincipalRateLimitWindow = time.Minute
 )
+
+// PrincipalRateLimit returns a go-chi/httprate middleware limiting authenticated requests per principal UserID.
+func PrincipalRateLimit(requestsPerWindow int, window time.Duration) func(http.Handler) http.Handler {
+	return httprate.Limit(
+		requestsPerWindow,
+		window,
+		httprate.WithKeyFuncs(func(r *http.Request) (string, error) {
+			if p, ok := authz.PrincipalFromContext(r.Context()); ok && p.UserID != "" {
+				return p.UserID, nil
+			}
+			return "anonymous", nil
+		}),
+	)
+}
 
 type failureBucket struct {
 	mu         sync.Mutex

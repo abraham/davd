@@ -111,7 +111,41 @@ func TestAdminUsersTokensAndRotateKey(t *testing.T) {
 		t.Errorf("expected token to be revoked in DB, got %+v", gotTok)
 	}
 
-	// 5. davd admin rotate-key
+	// 5. davd admin quota set + davd admin reconcile
+	out.Reset()
+	errBuf.Reset()
+	if code := run(ctx, []string{"admin", "--config", cfgPath, "quota", "set", u.ID, "25GiB"}, &out, &errBuf); code != 0 {
+		t.Fatalf("admin quota set exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), `"audit":true`) {
+		t.Errorf("expected audit=true log on quota set: %s", errBuf.String())
+	}
+
+	db3, _ := store.OpenSQLite(ctx, filepath.Join(dataDir, "davd.db"))
+	gotU, _ := db3.GetUser(ctx, u.ID)
+	_ = db3.Close()
+	if gotU.QuotaBytes == nil || *gotU.QuotaBytes != 25*(1<<30) {
+		t.Errorf("QuotaBytes after admin quota set = %v, want 25GiB", gotU.QuotaBytes)
+	}
+
+	// Put a file in u's home and run davd admin reconcile.
+	uHome := filepath.Join(dataDir, "users", u.ID)
+	_ = os.MkdirAll(uHome, 0o700)
+	_ = os.WriteFile(filepath.Join(uHome, "data.bin"), []byte("1234567890"), 0o600)
+
+	out.Reset()
+	errBuf.Reset()
+	if code := run(ctx, []string{"admin", "--config", cfgPath, "reconcile"}, &out, &errBuf); code != 0 {
+		t.Fatalf("admin reconcile exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "10 total bytes") {
+		t.Errorf("reconcile output = %q, want 10 total bytes", out.String())
+	}
+	if !strings.Contains(errBuf.String(), `"audit":true`) {
+		t.Errorf("expected audit=true log on reconcile: %s", errBuf.String())
+	}
+
+	// 6. davd admin rotate-key
 	out.Reset()
 	errBuf.Reset()
 	if code := run(ctx, []string{"admin", "--config", cfgPath, "rotate-key"}, &out, &errBuf); code != 0 {

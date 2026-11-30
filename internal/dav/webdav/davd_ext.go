@@ -70,9 +70,10 @@ type QuotaReservation interface {
 	Release()
 }
 
-// QuotaReserver allows a FileSystem to reserve quota before reading a PUT body.
+// QuotaReserver allows a FileSystem to reserve quota before reading a PUT or COPY body,
+// returning a context carrying the reservation for StageWrite to adopt.
 type QuotaReserver interface {
-	ReserveQuota(ctx context.Context, name string, expectedSize int64) (QuotaReservation, error)
+	ReserveQuota(ctx context.Context, name string, expectedSize int64) (context.Context, QuotaReservation, error)
 }
 
 var copyBufPool = sync.Pool{

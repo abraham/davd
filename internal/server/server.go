@@ -13,8 +13,15 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/httprate"
 
 	"github.com/abraham/davd/internal/config"
+)
+
+const (
+	// DefaultIPRateLimit is the fixed per-client-IP request rate limit (requests per minute).
+	DefaultIPRateLimit       = 600
+	DefaultIPRateLimitWindow = time.Minute
 )
 
 func init() {
@@ -93,6 +100,15 @@ func WithProtectedResourceMetadata(h http.Handler) Option {
 	}
 }
 
+// WithIPRateLimit enables sliding-window per-client-IP rate limiting (keyed by
+// trusted-proxy resolved ClientInfo.IP) on /dav and /_ routes.
+func WithIPRateLimit(requestsPerWindow int, window time.Duration) Option {
+	return func(s *Server) {
+		s.ipRateLimit = requestsPerWindow
+		s.ipRateWindow = window
+	}
+}
+
 // Server wraps the chi router and HTTP/1.1 server lifecycle.
 type Server struct {
 	cfg             *config.Config
@@ -103,6 +119,8 @@ type Server struct {
 	shutdownHooks   []func(ctx context.Context) error
 	bodyInactivity  time.Duration
 	shutdownTimeout time.Duration
+	ipRateLimit     int
+	ipRateWindow    time.Duration
 	davHandler      http.Handler
 	accountHandler  http.Handler
 	metadataHandler http.Handler
@@ -141,15 +159,36 @@ func New(cfg *config.Config, logger *slog.Logger, opts ...Option) *Server {
 		r.Method(http.MethodHead, "/.well-known/oauth-protected-resource", s.metadataHandler)
 	}
 
+	var ipLimiter func(http.Handler) http.Handler
+	if s.ipRateLimit > 0 && s.ipRateWindow > 0 {
+		ipLimiter = httprate.Limit(
+			s.ipRateLimit,
+			s.ipRateWindow,
+			httprate.WithKeyFuncs(func(r *http.Request) (string, error) {
+				ci := ClientInfoFromContext(r.Context())
+				if ci.IP.IsValid() {
+					return ci.IP.String(), nil
+				}
+				return "unix", nil
+			}),
+		)
+	}
+
 	if s.davHandler != nil {
 		r.Group(func(r chi.Router) {
 			r.Use(RequireHTTPS)
+			if ipLimiter != nil {
+				r.Use(ipLimiter)
+			}
 			r.Mount("/dav", s.davHandler)
 		})
 	}
 	if s.accountHandler != nil {
 		r.Group(func(r chi.Router) {
 			r.Use(RequireHTTPS)
+			if ipLimiter != nil {
+				r.Use(ipLimiter)
+			}
 			r.Mount("/_", s.accountHandler)
 		})
 	}

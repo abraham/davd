@@ -31,6 +31,7 @@ type Mount struct {
 type CompositeFS struct {
 	mounts       []Mount
 	pathPrefix   string
+	quotaMgr     *storage.QuotaManager
 	hasShares    bool
 	shareNames   []string
 	virtualMtime time.Time
@@ -41,17 +42,19 @@ var (
 	_ webdav.FileInfoWrapper     = (*CompositeFS)(nil)
 	_ webdav.StagedFileSystem    = (*CompositeFS)(nil)
 	_ webdav.DeadPropsFileSystem = (*CompositeFS)(nil)
+	_ webdav.QuotaReserver       = (*CompositeFS)(nil)
 )
 
 // NewCompositeFS builds a CompositeFS from the request's mounted roots.
 func NewCompositeFS(mounts []Mount) *CompositeFS {
-	return NewScopedCompositeFS(mounts, "")
+	return NewScopedCompositeFS(mounts, "", nil)
 }
 
 // NewScopedCompositeFS builds a CompositeFS optionally constrained to pathPrefix
-// (cleaned, NFC-normalized segment boundary). Ancestor collections expose only the
-// single child leading toward pathPrefix for navigation; all other paths return 403.
-func NewScopedCompositeFS(mounts []Mount, pathPrefix string) *CompositeFS {
+// (cleaned, NFC-normalized segment boundary) and optional QuotaManager. Ancestor
+// collections expose only the single child leading toward pathPrefix for navigation;
+// all other paths return 403.
+func NewScopedCompositeFS(mounts []Mount, pathPrefix string, quotaMgr *storage.QuotaManager) *CompositeFS {
 	cleaned := make([]Mount, len(mounts))
 	var shareNames []string
 	for i, m := range mounts {
@@ -77,11 +80,43 @@ func NewScopedCompositeFS(mounts []Mount, pathPrefix string) *CompositeFS {
 	return &CompositeFS{
 		mounts:       cleaned,
 		pathPrefix:   scope,
+		quotaMgr:     quotaMgr,
 		hasShares:    len(shareNames) > 0,
 		shareNames:   shareNames,
 		virtualMtime: time.Unix(0, 0).UTC(),
 	}
 }
+
+// ReserveQuota reserves expectedSize bytes against the destination mount's quota account
+// before streaming a PUT or COPY body (enabling early 507 rejection on Expect: 100-continue).
+func (c *CompositeFS) ReserveQuota(ctx context.Context, name string, expectedSize int64) (context.Context, webdav.QuotaReservation, error) {
+	if c.quotaMgr == nil {
+		return ctx, noopQuotaReservation{}, nil
+	}
+	if c.checkScope(name) != scopeAllowed {
+		return ctx, nil, webdav.ErrForbidden
+	}
+	if _, ok := c.isVirtualDir(name); ok {
+		return ctx, nil, webdav.ErrMethodNotAllowed
+	}
+	m, rel, ok := c.resolve(name)
+	if !ok || m.ReadOnly {
+		return ctx, nil, webdav.ErrForbidden
+	}
+	if rel == "/" {
+		return ctx, nil, webdav.ErrMethodNotAllowed
+	}
+	res, err := c.quotaMgr.Reserve(m.RootKey, expectedSize)
+	if err != nil {
+		return ctx, nil, mapStorageErr(err)
+	}
+	return storage.WithPreReservation(ctx, res), res, nil
+}
+
+type noopQuotaReservation struct{}
+
+func (noopQuotaReservation) Settle(int64) {}
+func (noopQuotaReservation) Release()     {}
 
 type scopeRelation int
 
@@ -439,7 +474,8 @@ func mapStorageErr(err error) error {
 		return nil
 	}
 	switch {
-	case errors.Is(err, storage.ErrDeadPropsTooLarge):
+	case errors.Is(err, storage.ErrDeadPropsTooLarge),
+		errors.Is(err, storage.ErrQuotaExceeded):
 		return fmtErrWrap(webdav.ErrInsufficientStorage, err)
 	case errors.Is(err, storage.ErrIsDir):
 		return fmtErrWrap(webdav.ErrMethodNotAllowed, err)
@@ -458,6 +494,14 @@ func fmtErrWrap(sentinel, cause error) error {
 
 type stagedWriterAdapter struct {
 	storage.StagedUpload
+}
+
+func (s *stagedWriterAdapter) Write(p []byte) (int, error) {
+	n, err := s.StagedUpload.Write(p)
+	if err != nil {
+		return n, mapStorageErr(err)
+	}
+	return n, nil
 }
 
 func (s *stagedWriterAdapter) Commit() (os.FileInfo, bool, error) {

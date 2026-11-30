@@ -1,0 +1,49 @@
+package audit
+
+import (
+	"context"
+	"log/slog"
+)
+
+// Standard audit event names emitted with audit=true on the structured slog stream (§7).
+const (
+	EventAuthFailure              = "auth_failure"
+	EventAuthStaleIdentity        = "auth_stale_identity"
+	EventPortalLogin              = "portal_login"
+	EventTokenMinted              = "token_minted"
+	EventTokenRevoked             = "token_revoked"
+	EventRevalidationSuccess      = "revalidation_success"
+	EventRevalidationInvalidGrant = "revalidation_invalid_grant"
+	EventRevalidationGroupRemoved = "revalidation_group_removed"
+	EventRevalidationError        = "revalidation_error"
+	EventQuotaExceeded            = "quota_exceeded"
+	EventReconcileCompleted       = "reconcile_completed"
+	EventAdminUserDisable         = "admin_user_disable"
+	EventAdminUserEnable          = "admin_user_enable"
+	EventAdminQuotaSet            = "admin_quota_set"
+	EventAdminTokenRevoke         = "admin_token_revoke"
+	EventAdminReconcile           = "admin_reconcile"
+	EventAdminRotateKey           = "admin_rotate_key"
+)
+
+// Log emits a structured audit event tagged audit=true onto the same slog stream as access logs (§7).
+func Log(ctx context.Context, logger *slog.Logger, event string, attrs ...any) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	args := make([]any, 0, len(attrs)+4)
+	args = append(args, "audit", true, "event", event)
+	args = append(args, attrs...)
+	logger.InfoContext(ctx, "audit event", args...)
+}
+
+// Warn emits a warning-level structured audit event tagged audit=true.
+func Warn(ctx context.Context, logger *slog.Logger, event string, attrs ...any) {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	args := make([]any, 0, len(attrs)+4)
+	args = append(args, "audit", true, "event", event)
+	args = append(args, attrs...)
+	logger.WarnContext(ctx, "audit event", args...)
+}

@@ -16,10 +16,11 @@ const DefaultPrefix = "/dav"
 
 // RequestMounts holds the per-request mounted roots opened for an authenticated principal.
 type RequestMounts struct {
-	PrincipalID string
-	Mounts      []Mount
-	PathPrefix  string
-	Close       func() error
+	PrincipalID  string
+	Mounts       []Mount
+	PathPrefix   string
+	QuotaManager *storage.QuotaManager
+	Close        func() error
 }
 
 // MountResolver resolves the authenticated principal's storage roots for a single request.
@@ -107,7 +108,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	cfs := NewScopedCompositeFS(rm.Mounts, rm.PathPrefix)
+	cfs := NewScopedCompositeFS(rm.Mounts, rm.PathPrefix, rm.QuotaManager)
 	lockMounts := make([]LockMount, len(rm.Mounts))
 	for i, m := range rm.Mounts {
 		lockMounts[i] = LockMount{Prefix: m.Prefix, RootKey: m.RootKey, ReadOnly: m.ReadOnly}

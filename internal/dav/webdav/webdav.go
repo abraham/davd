@@ -401,10 +401,11 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 
 	var quotaRes QuotaReservation
 	if qr, ok := h.FileSystem.(QuotaReserver); ok {
-		res, qErr := qr.ReserveQuota(ctx, reqPath, expectedPutSize(r))
+		rCtx, res, qErr := qr.ReserveQuota(ctx, reqPath, expectedPutSize(r))
 		if qErr != nil {
 			return mapFSError(qErr, StatusInsufficientStorage), qErr
 		}
+		ctx = rCtx
 		quotaRes = res
 		defer func() {
 			if quotaRes != nil {

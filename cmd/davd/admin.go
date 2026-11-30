@@ -11,8 +11,10 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/abraham/davd/internal/audit"
 	"github.com/abraham/davd/internal/auth"
 	"github.com/abraham/davd/internal/config"
+	"github.com/abraham/davd/internal/storage"
 	"github.com/abraham/davd/internal/store"
 )
 
@@ -39,6 +41,10 @@ func runAdmin(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return runAdminUsers(ctx, *configPath, rest[1:], stdout, stderr)
 	case "tokens":
 		return runAdminTokens(ctx, *configPath, rest[1:], stdout, stderr)
+	case "quota":
+		return runAdminQuota(ctx, *configPath, rest[1:], stdout, stderr)
+	case "reconcile":
+		return runAdminReconcile(ctx, *configPath, rest[1:], stdout, stderr)
 	case "rotate-key":
 		return runAdminRotateKey(*configPath, rest[1:], stdout, stderr)
 	default:
@@ -49,9 +55,11 @@ func runAdmin(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 }
 
 func printAdminUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: davd admin [--config PATH] <users|tokens|rotate-key> ...")
+	fmt.Fprintln(w, "usage: davd admin [--config PATH] <users|tokens|quota|reconcile|rotate-key> ...")
 	fmt.Fprintln(w, "  users list|show <user-id>|disable <user-id>|enable <user-id>")
 	fmt.Fprintln(w, "  tokens list [--user <user-id>]|revoke <key-id>")
+	fmt.Fprintln(w, "  quota set <user-id> <size|default>")
+	fmt.Fprintln(w, "  reconcile")
 	fmt.Fprintln(w, "  rotate-key")
 }
 
@@ -147,11 +155,11 @@ func runAdminUsers(ctx context.Context, defaultCfg string, args []string, stdout
 			fmt.Fprintf(stderr, "%s user: %v\n", action, err)
 			return 1
 		}
-		auditLog.Info("admin user status updated",
-			"audit", true,
-			"event", "admin_user_"+action,
-			"user_id", pos[0],
-		)
+		event := audit.EventAdminUserEnable
+		if disable {
+			event = audit.EventAdminUserDisable
+		}
+		audit.Log(ctx, auditLog, event, "user_id", pos[0])
 		fmt.Fprintf(stdout, "user %s %sd\n", pos[0], action)
 		return 0
 
@@ -241,11 +249,7 @@ func runAdminTokens(ctx context.Context, defaultCfg string, args []string, stdou
 			fmt.Fprintf(stderr, "revoke token: %v\n", err)
 			return 1
 		}
-		auditLog.Info("admin revoked app password",
-			"audit", true,
-			"event", "admin_token_revoke",
-			"key_id", pos[0],
-		)
+		audit.Log(ctx, auditLog, audit.EventAdminTokenRevoke, "key_id", pos[0])
 		fmt.Fprintf(stdout, "token %s revoked\n", pos[0])
 		return 0
 
@@ -282,11 +286,102 @@ func runAdminRotateKey(defaultCfg string, args []string, stdout, stderr io.Write
 	}
 
 	auditLog := newLogger(stderr)
-	auditLog.Info("master key rotated; restart davd to invalidate all sessions, app passwords, and refresh tokens",
-		"audit", true,
-		"event", "admin_rotate_key",
-		"data_dir", cfg.DataDir,
-	)
+	audit.Log(context.Background(), auditLog, audit.EventAdminRotateKey, "data_dir", cfg.DataDir)
 	fmt.Fprintln(stdout, "master key rotated")
+	return 0
+}
+
+func runAdminQuota(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 || args[0] != "set" {
+		fmt.Fprintln(stderr, "usage: davd admin quota set [--config PATH] <user-id> <size|default>")
+		return 2
+	}
+	fs := flag.NewFlagSet("davd admin quota set", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", defaultCfg, "path to YAML configuration file")
+	if err := fs.Parse(args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	pos := fs.Args()
+	if len(pos) != 2 {
+		fmt.Fprintln(stderr, "usage: davd admin quota set [--config PATH] <user-id> <size|default>")
+		return 2
+	}
+
+	userID, sizeArg := pos[0], pos[1]
+	var quotaVal *int64
+	if !strings.EqualFold(sizeArg, "default") && !strings.EqualFold(sizeArg, "unlimited") {
+		parsed, err := config.ParseByteSize(sizeArg)
+		if err != nil {
+			fmt.Fprintf(stderr, "invalid quota size %q: %v\n", sizeArg, err)
+			return 2
+		}
+		quotaVal = &parsed
+	}
+
+	_, db, err := openAdminStore(ctx, *configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "admin quota set: %v\n", err)
+		return 1
+	}
+	defer db.Close()
+
+	if err := db.SetUserQuota(ctx, userID, quotaVal); err != nil {
+		fmt.Fprintf(stderr, "set quota: %v\n", err)
+		return 1
+	}
+
+	auditLog := newLogger(stderr)
+	audit.Log(ctx, auditLog, audit.EventAdminQuotaSet, "user_id", userID, "quota", sizeArg)
+	fmt.Fprintf(stdout, "quota for %s set to %s\n", userID, sizeArg)
+	return 0
+}
+
+func runAdminReconcile(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("davd admin reconcile", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	configPath := fs.String("config", defaultCfg, "path to YAML configuration file")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "usage: davd admin reconcile [--config PATH]")
+		return 2
+	}
+
+	cfg, db, err := openAdminStore(ctx, *configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "admin reconcile: %v\n", err)
+		return 1
+	}
+	defer db.Close()
+
+	localStore := storage.NewLocalStore(cfg.DataDir)
+	quotaMgr := storage.NewQuotaManager(cfg.DataDir, db)
+	auditLog := newLogger(stderr)
+
+	report, err := storage.Reconcile(ctx, localStore, quotaMgr, db.FlushCounters, auditLog)
+	if err != nil {
+		fmt.Fprintf(stderr, "reconcile failed: %v\n", err)
+		return 1
+	}
+
+	audit.Log(ctx, auditLog, audit.EventAdminReconcile,
+		"users_scanned", report.UsersScanned,
+		"shares_scanned", report.SharesScanned,
+		"total_bytes", report.TotalBytes,
+		"non_nfc_count", len(report.NonNFCPaths),
+	)
+	fmt.Fprintf(stdout, "reconciled %d users and %d shares (%d total bytes, %d non-NFC paths)\n",
+		report.UsersScanned, report.SharesScanned, report.TotalBytes, len(report.NonNFCPaths))
+	for _, p := range report.NonNFCPaths {
+		fmt.Fprintf(stdout, "non-NFC: %s\n", p)
+	}
 	return 0
 }

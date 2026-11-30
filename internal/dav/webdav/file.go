@@ -875,10 +875,11 @@ func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, ove
 	} else {
 		var quotaRes QuotaReservation
 		if qr, ok := fs.(QuotaReserver); ok {
-			res, qErr := qr.ReserveQuota(ctx, dst, srcStat.Size())
+			rCtx, res, qErr := qr.ReserveQuota(ctx, dst, srcStat.Size())
 			if qErr != nil {
 				return mapFSError(qErr, StatusInsufficientStorage), qErr
 			}
+			ctx = rCtx
 			quotaRes = res
 		}
 		releaseQuota := func() {

@@ -97,7 +97,7 @@ type BearerConfig struct {
 func NewBearerAuthenticator(cfg BearerConfig, opts ...BearerOption) *BearerAuthenticator {
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: userInfoTimeout}
+		httpClient = NewHTTPClient(userInfoTimeout)
 	}
 	b := &BearerAuthenticator{
 		oidc:          cfg.OIDC,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
@@ -675,5 +676,24 @@ func TestPortalMintRevokesTokenWhenFlashCookieEncodingFails(t *testing.T) {
 	}
 	if len(tokens) != 1 || tokens[0].RevokedAt == nil {
 		t.Fatalf("expected undeliverable token to be revoked immediately, got %+v", tokens)
+	}
+}
+
+func TestNewHTTPClientEnforcesTLS12AndTimeout(t *testing.T) {
+	t.Parallel()
+
+	c := NewHTTPClient(5 * time.Second)
+	if c.Timeout != 5*time.Second {
+		t.Fatalf("Timeout = %v, want 5s", c.Timeout)
+	}
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok || tr == nil {
+		t.Fatalf("expected *http.Transport, got %T", c.Transport)
+	}
+	if tr == http.DefaultTransport {
+		t.Fatal("expected cloned transport, not http.DefaultTransport")
+	}
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		t.Fatalf("expected MinVersion >= TLS 1.2, got %+v", tr.TLSClientConfig)
 	}
 }

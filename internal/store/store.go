@@ -80,6 +80,7 @@ type Store interface {
 	EnsureUser(ctx context.Context, id UserIdentity) (*User, error)
 	GetUser(ctx context.Context, userID string) (*User, error)
 	ListUsers(ctx context.Context) ([]*User, error)
+	ListUsersWithActiveAppTokens(ctx context.Context, now time.Time) ([]*User, error)
 	SetUserDisabled(ctx context.Context, userID string, disabled bool) error
 	SetUserQuota(ctx context.Context, userID string, quotaBytes *int64) error
 	UpdateUserIdentity(ctx context.Context, userID string, groups []string, validatedAt time.Time, refreshTokenEnc []byte) error
@@ -89,6 +90,7 @@ type Store interface {
 	// App tokens
 	CreateAppToken(ctx context.Context, tok *AppToken) error
 	GetAppToken(ctx context.Context, keyID string) (*AppToken, error)
+	ListAppTokens(ctx context.Context) ([]*AppToken, error)
 	ListUserAppTokens(ctx context.Context, userID string) ([]*AppToken, error)
 	RevokeAppToken(ctx context.Context, keyID string, revokedAt time.Time) error
 	RevokeAllUserAppTokens(ctx context.Context, userID string, revokedAt time.Time) error

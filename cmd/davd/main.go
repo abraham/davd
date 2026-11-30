@@ -230,12 +230,15 @@ func probeHealthz(ctx context.Context, listen string) error {
 
 	switch network {
 	case "unix":
-		client = &http.Client{
-			Transport: &http.Transport{
-				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-					return (&net.Dialer{}).DialContext(ctx, "unix", addr)
-				},
+		transport := &http.Transport{
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{Timeout: healthcheckTimeout}).DialContext(ctx, "unix", addr)
 			},
+		}
+		defer transport.CloseIdleConnections()
+		client = &http.Client{
+			Timeout:   healthcheckTimeout,
+			Transport: transport,
 		}
 		targetURL = "http://localhost/healthz"
 	case "tcp":
@@ -249,7 +252,7 @@ func probeHealthz(ctx context.Context, listen string) error {
 		case "::":
 			host = "::1"
 		}
-		client = &http.Client{}
+		client = &http.Client{Timeout: healthcheckTimeout}
 		targetURL = "http://" + net.JoinHostPort(host, port) + "/healthz"
 	default:
 		return fmt.Errorf("unsupported listen network %q", network)

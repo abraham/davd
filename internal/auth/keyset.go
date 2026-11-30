@@ -84,7 +84,7 @@ func NewRateLimitedKeySet(jwksURL string, httpClient *http.Client, opts ...KeySe
 		return nil, fmt.Errorf("jwks_uri must be a valid https URL (got %q)", jwksURL)
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: jwksFetchTimeout}
+		httpClient = NewHTTPClient(jwksFetchTimeout)
 	}
 	ks := &RateLimitedKeySet{
 		jwksURL:            jwksURL,

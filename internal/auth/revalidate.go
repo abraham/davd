@@ -96,7 +96,7 @@ type RevalidatorConfig struct {
 func NewRevalidator(cfg RevalidatorConfig, opts ...RevalidatorOption) *Revalidator {
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: revalidationTimeout}
+		httpClient = NewHTTPClient(revalidationTimeout)
 	}
 	logger := cfg.Logger
 	if logger == nil {
@@ -142,12 +142,12 @@ func (r *Revalidator) RevalidateAll(ctx context.Context) error {
 	if r.oidc.Provider() == nil {
 		return ErrOIDCNotReady
 	}
-	users, err := r.store.ListUsers(ctx)
+	now := r.now().UTC()
+	users, err := r.store.ListUsersWithActiveAppTokens(ctx, now)
 	if err != nil {
 		return fmt.Errorf("list users for revalidation: %w", err)
 	}
 
-	now := r.now().UTC()
 	var (
 		errs       []error
 		staleCount int64
@@ -156,24 +156,6 @@ func (r *Revalidator) RevalidateAll(ctx context.Context) error {
 		if ctx.Err() != nil {
 			errs = append(errs, ctx.Err())
 			break
-		}
-		if u.Disabled || u.DeletedAt != nil {
-			continue
-		}
-		tokens, err := r.store.ListUserAppTokens(ctx, u.ID)
-		if err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		hasActive := false
-		for _, tok := range tokens {
-			if tok.RevokedAt == nil && now.Before(tok.ExpiresAt) {
-				hasActive = true
-				break
-			}
-		}
-		if !hasActive {
-			continue
 		}
 		if err := r.RevalidateUser(ctx, u); err != nil {
 			errs = append(errs, fmt.Errorf("user %s: %w", u.ID, err))

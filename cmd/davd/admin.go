@@ -239,24 +239,12 @@ func runAdminTokens(ctx context.Context, defaultCfg string, args []string, stdou
 		var tokens []*store.AppToken
 		if *userFilter != "" {
 			tokens, err = db.ListUserAppTokens(ctx, *userFilter)
-			if err != nil {
-				fmt.Fprintf(stderr, "list tokens: %v\n", err)
-				return 1
-			}
 		} else {
-			users, err := db.ListUsers(ctx)
-			if err != nil {
-				fmt.Fprintf(stderr, "list users: %v\n", err)
-				return 1
-			}
-			for _, u := range users {
-				ut, err := db.ListUserAppTokens(ctx, u.ID)
-				if err != nil {
-					fmt.Fprintf(stderr, "list tokens for %s: %v\n", u.ID, err)
-					return 1
-				}
-				tokens = append(tokens, ut...)
-			}
+			tokens, err = db.ListAppTokens(ctx)
+		}
+		if err != nil {
+			fmt.Fprintf(stderr, "list tokens: %v\n", err)
+			return 1
 		}
 
 		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)

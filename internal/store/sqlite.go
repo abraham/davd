@@ -333,6 +333,43 @@ func (s *SQLiteStore) ListUsers(ctx context.Context) ([]*User, error) {
 	return users, nil
 }
 
+// ListUsersWithActiveAppTokens returns enabled, non-deleted users that have at least
+// one non-revoked, unexpired app password as of now, in a single query.
+func (s *SQLiteStore) ListUsersWithActiveAppTokens(ctx context.Context, now time.Time) ([]*User, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT u.id, u.issuer, u.subject, u.display_name, u.email, u.quota_bytes, u.used_bytes,
+		       u.disabled, u.groups_snapshot, u.identity_validated_at, u.refresh_token_enc,
+		       u.deleted_at, u.created_at, u.last_seen_at
+		FROM users u
+		WHERE u.disabled = 0
+		  AND u.deleted_at IS NULL
+		  AND EXISTS (
+		      SELECT 1 FROM app_tokens t
+		      WHERE t.user_id = u.id
+		        AND t.revoked_at IS NULL
+		        AND t.expires_at > ?
+		  )
+		ORDER BY u.created_at ASC, u.id ASC
+	`, now.UTC().Unix())
+	if err != nil {
+		return nil, fmt.Errorf("list users with active app tokens: %w", err)
+	}
+	defer rows.Close()
+
+	var users []*User
+	for rows.Next() {
+		u, err := scanUser(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan user: %w", err)
+		}
+		users = append(users, u)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate users with active app tokens: %w", err)
+	}
+	return users, nil
+}
+
 // SetUserDisabled enables or disables a user account. Re-enabling clears deleted_at (§4.6).
 func (s *SQLiteStore) SetUserDisabled(ctx context.Context, userID string, disabled bool) error {
 	var (
@@ -470,6 +507,33 @@ func (s *SQLiteStore) GetAppToken(ctx context.Context, keyID string) (*AppToken,
 		return nil, fmt.Errorf("get app token %q: %w", keyID, err)
 	}
 	return tok, nil
+}
+
+// ListAppTokens returns all app tokens across all users ordered newest first.
+func (s *SQLiteStore) ListAppTokens(ctx context.Context) ([]*AppToken, error) {
+	rows, err := s.reader.QueryContext(ctx, `
+		SELECT key_id, user_id, name, secret_hash, read_only, path_prefix,
+		       expires_at, revoked_at, last_used_at, created_at
+		FROM app_tokens
+		ORDER BY created_at DESC, key_id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("list app tokens: %w", err)
+	}
+	defer rows.Close()
+
+	var tokens []*AppToken
+	for rows.Next() {
+		tok, err := scanAppToken(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan app token: %w", err)
+		}
+		tokens = append(tokens, tok)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate app tokens: %w", err)
+	}
+	return tokens, nil
 }
 
 // ListUserAppTokens returns all app tokens belonging to userID ordered newest first.

@@ -137,7 +137,7 @@ func NewPortalHandler(cfg PortalConfig, opts ...PortalOption) (*PortalHandler, e
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 10 * time.Second}
+		httpClient = NewHTTPClient(10 * time.Second)
 	}
 	logger := cfg.Logger
 	if logger == nil {

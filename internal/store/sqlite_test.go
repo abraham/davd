@@ -400,3 +400,79 @@ func TestConcurrentStoreAccessUnderRace(t *testing.T) {
 		t.Fatalf("final FlushCounters: %v", err)
 	}
 }
+
+func TestListUsersWithActiveAppTokensAndListAppTokens(t *testing.T) {
+	t.Parallel()
+	st, _ := openTestDB(t)
+	ctx := t.Context()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	mkUser := func(sub string) *store.User {
+		t.Helper()
+		u, err := st.EnsureUser(ctx, store.UserIdentity{
+			Issuer:  "https://auth.example.com/",
+			Subject: sub,
+		})
+		if err != nil {
+			t.Fatalf("EnsureUser(%s): %v", sub, err)
+		}
+		return u
+	}
+
+	activeUser := mkUser("active")
+	noTokenUser := mkUser("notoken")
+	expiredUser := mkUser("expired")
+	revokedUser := mkUser("revoked")
+	disabledUser := mkUser("disabled")
+	deletedUser := mkUser("deleted")
+	_ = noTokenUser
+
+	mustCreateTok := func(keyID, userID string, exp, created time.Time) {
+		t.Helper()
+		if err := st.CreateAppToken(ctx, &store.AppToken{
+			KeyID:      keyID,
+			UserID:     userID,
+			Name:       keyID,
+			SecretHash: []byte("hash"),
+			ExpiresAt:  exp,
+			CreatedAt:  created,
+		}); err != nil {
+			t.Fatalf("CreateAppToken(%s): %v", keyID, err)
+		}
+	}
+
+	mustCreateTok("tok-active-1", activeUser.ID, now.Add(time.Hour), now.Add(-2*time.Minute))
+	mustCreateTok("tok-active-2", activeUser.ID, now.Add(2*time.Hour), now.Add(-time.Minute))
+	mustCreateTok("tok-expired", expiredUser.ID, now, now.Add(-3*time.Minute))
+	mustCreateTok("tok-revoked", revokedUser.ID, now.Add(time.Hour), now.Add(-4*time.Minute))
+	if err := st.RevokeAppToken(ctx, "tok-revoked", now); err != nil {
+		t.Fatalf("RevokeAppToken: %v", err)
+	}
+	mustCreateTok("tok-disabled", disabledUser.ID, now.Add(time.Hour), now.Add(-5*time.Minute))
+	if err := st.SetUserDisabled(ctx, disabledUser.ID, true); err != nil {
+		t.Fatalf("SetUserDisabled: %v", err)
+	}
+	mustCreateTok("tok-deleted", deletedUser.ID, now.Add(time.Hour), now.Add(-6*time.Minute))
+	if err := st.MarkUserDeleted(ctx, deletedUser.ID, now); err != nil {
+		t.Fatalf("MarkUserDeleted: %v", err)
+	}
+
+	activeUsers, err := st.ListUsersWithActiveAppTokens(ctx, now)
+	if err != nil {
+		t.Fatalf("ListUsersWithActiveAppTokens: %v", err)
+	}
+	if len(activeUsers) != 1 || activeUsers[0].ID != activeUser.ID {
+		t.Fatalf("ListUsersWithActiveAppTokens returned %d users (%+v), want only %s", len(activeUsers), activeUsers, activeUser.ID)
+	}
+
+	allTokens, err := st.ListAppTokens(ctx)
+	if err != nil {
+		t.Fatalf("ListAppTokens: %v", err)
+	}
+	if len(allTokens) != 6 {
+		t.Fatalf("ListAppTokens returned %d tokens, want 6", len(allTokens))
+	}
+	if allTokens[0].KeyID != "tok-active-2" || allTokens[len(allTokens)-1].KeyID != "tok-deleted" {
+		t.Errorf("ListAppTokens ordering unexpected: first=%s last=%s", allTokens[0].KeyID, allTokens[len(allTokens)-1].KeyID)
+	}
+}

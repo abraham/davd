@@ -17,7 +17,8 @@ import (
 )
 
 func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, masterKey *auth.MasterKey, logger *slog.Logger) (serverRuntime, error) {
-	oidcSvc := auth.NewOIDCService(cfg.OIDC.Issuer.String(), nil, logger)
+	oidcHTTPClient := auth.NewHTTPClient(auth.DefaultHTTPTimeout)
+	oidcSvc := auth.NewOIDCService(cfg.OIDC.Issuer.String(), oidcHTTPClient, logger)
 
 	bearerAuth := auth.NewBearerAuthenticator(auth.BearerConfig{
 		OIDC:          oidcSvc,
@@ -25,6 +26,7 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 		Issuer:        cfg.OIDC.Issuer.String(),
 		ClientID:      cfg.OIDC.ClientID,
 		RequiredGroup: cfg.RequiredGroup,
+		HTTPClient:    oidcHTTPClient,
 	})
 
 	appPasswords := auth.NewAppPasswordService(db, masterKey, cfg.RequiredGroup)
@@ -39,6 +41,7 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 		ClientID:      cfg.OIDC.ClientID,
 		ClientSecret:  cfg.OIDC.ClientSecret,
 		RequiredGroup: cfg.RequiredGroup,
+		HTTPClient:    oidcHTTPClient,
 		Logger:        logger,
 	})
 
@@ -100,6 +103,7 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 			ClientSecret:  cfg.OIDC.ClientSecret,
 			RequiredGroup: cfg.RequiredGroup,
 			DefaultQuota:  cfg.DefaultQuota,
+			HTTPClient:    oidcHTTPClient,
 			Logger:        logger,
 		},
 		auth.WithPortalAuthMetrics(metrics),

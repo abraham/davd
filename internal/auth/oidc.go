@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -15,10 +16,34 @@ import (
 )
 
 const (
+	// DefaultHTTPTimeout is the default timeout for outbound OIDC/IdP HTTP requests.
+	DefaultHTTPTimeout    = 15 * time.Second
 	oidcDiscoveryTimeout  = 10 * time.Second
 	oidcRetryInitialDelay = 1 * time.Second
 	oidcRetryMaxDelay     = 30 * time.Second
 )
+
+// NewHTTPClient constructs an outbound HTTP client with a cloned transport enforcing TLS 1.2+.
+func NewHTTPClient(timeout time.Duration) *http.Client {
+	if timeout <= 0 {
+		timeout = DefaultHTTPTimeout
+	}
+	var transport *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = base.Clone()
+	} else {
+		transport = &http.Transport{}
+	}
+	if transport.TLSClientConfig == nil {
+		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+	} else if transport.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		transport.TLSClientConfig.MinVersion = tls.VersionTLS12
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+	}
+}
 
 // ErrOIDCNotReady is returned if a bearer request arrives before initial OIDC discovery completes.
 var ErrOIDCNotReady = errors.New("auth: OIDC discovery has not completed yet")
@@ -43,7 +68,7 @@ type OIDCService struct {
 // NewOIDCService creates an OIDCService for the given HTTPS issuer URL.
 func NewOIDCService(issuer string, httpClient *http.Client, logger *slog.Logger, ksOpts ...KeySetOption) *OIDCService {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: oidcDiscoveryTimeout}
+		httpClient = NewHTTPClient(oidcDiscoveryTimeout)
 	}
 	if logger == nil {
 		logger = slog.Default()

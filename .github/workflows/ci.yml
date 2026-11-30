@@ -60,7 +60,11 @@ jobs:
       - uses: actions/setup-go@v7.1.0
         with:
           go-version-file: go.mod
+      - name: Install strace
+        run: command -v strace || { sudo apt-get update -qq && sudo apt-get install -y -qq strace; }
       - name: Run unit and race tests
+        env:
+          DAVD_REQUIRE_STRACE: '1'
         run: |
           go test -race -count=1 ./...
           go test -tags davdtest -race -count=1 ./cmd/davd/...
@@ -83,9 +87,44 @@ jobs:
         if: always()
         run: docker compose -f deploy/docker-compose.dev.yml --profile litmus down -v
 
+  fuzz:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Run fuzz smoke tests
+        run: |
+          set -euo pipefail
+          count=0
+          for pkg in $(go list ./...); do
+            for target in $(go test -list '^Fuzz' "$pkg" | grep '^Fuzz' || true); do
+              echo "::group::$target ($pkg)"
+              go test -run '^$' -fuzz "^${target}\$" -fuzztime 20s "$pkg"
+              echo "::endgroup::"
+              count=$((count + 1))
+            done
+          done
+          if [ "$count" -eq 0 ]; then
+            echo "No fuzz targets found"
+            exit 1
+          fi
+      - name: Upload failing fuzz inputs
+        if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: fuzz-failures
+          path: '**/testdata/fuzz/**'
+          if-no-files-found: ignore
+
   ci-required:
     if: ${{ !cancelled() }}
-    needs: [lint, test, litmus]
+    needs: [lint, test, litmus, fuzz]
     runs-on: ubuntu-latest
     permissions: {}
     steps:

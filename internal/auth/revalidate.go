@@ -78,33 +78,39 @@ func WithRevalidatorClock(fn func() time.Time) RevalidatorOption {
 	}
 }
 
+// RevalidatorConfig holds dependencies and settings for NewRevalidator.
+type RevalidatorConfig struct {
+	OIDC          *OIDCService
+	Store         store.Store
+	MasterKey     *MasterKey
+	AppPasswords  *AppPasswordService
+	Bearer        *BearerAuthenticator
+	ClientID      string
+	ClientSecret  string
+	RequiredGroup string
+	HTTPClient    *http.Client
+	Logger        *slog.Logger
+}
+
 // NewRevalidator builds an identity revalidation job (§2.4).
-func NewRevalidator(
-	oidcSvc *OIDCService,
-	st store.Store,
-	mk *MasterKey,
-	appPasswords *AppPasswordService,
-	bearer *BearerAuthenticator,
-	clientID, clientSecret, requiredGroup string,
-	httpClient *http.Client,
-	logger *slog.Logger,
-	opts ...RevalidatorOption,
-) *Revalidator {
+func NewRevalidator(cfg RevalidatorConfig, opts ...RevalidatorOption) *Revalidator {
+	httpClient := cfg.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: revalidationTimeout}
 	}
+	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 	r := &Revalidator{
-		oidc:          oidcSvc,
-		store:         st,
-		masterKey:     mk,
-		appPasswords:  appPasswords,
-		bearer:        bearer,
-		clientID:      clientID,
-		clientSecret:  clientSecret,
-		requiredGroup: requiredGroup,
+		oidc:          cfg.OIDC,
+		store:         cfg.Store,
+		masterKey:     cfg.MasterKey,
+		appPasswords:  cfg.AppPasswords,
+		bearer:        cfg.Bearer,
+		clientID:      cfg.ClientID,
+		clientSecret:  cfg.ClientSecret,
+		requiredGroup: cfg.RequiredGroup,
 		httpClient:    httpClient,
 		logger:        logger,
 		now:           time.Now,

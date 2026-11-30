@@ -115,43 +115,49 @@ func (p *PortalHandler) recordSessionAuth(outcome string) {
 	}
 }
 
+// PortalConfig holds dependencies and settings for NewPortalHandler.
+type PortalConfig struct {
+	PublicURL     *url.URL
+	OIDC          *OIDCService
+	Store         store.Store
+	MasterKey     *MasterKey
+	AppPasswords  *AppPasswordService
+	ClientID      string
+	ClientSecret  string
+	RequiredGroup string
+	DefaultQuota  int64
+	HTTPClient    *http.Client
+	Logger        *slog.Logger
+}
+
 // NewPortalHandler builds the hardened /_/ browser portal handler.
-func NewPortalHandler(
-	publicURL *url.URL,
-	oidcSvc *OIDCService,
-	st store.Store,
-	mk *MasterKey,
-	appPasswords *AppPasswordService,
-	clientID, clientSecret, requiredGroup string,
-	defaultQuota int64,
-	httpClient *http.Client,
-	logger *slog.Logger,
-	opts ...PortalOption,
-) (*PortalHandler, error) {
-	if publicURL == nil {
+func NewPortalHandler(cfg PortalConfig, opts ...PortalOption) (*PortalHandler, error) {
+	if cfg.PublicURL == nil {
 		return nil, errors.New("auth: portal public_url is required")
 	}
+	httpClient := cfg.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: 10 * time.Second}
 	}
+	logger := cfg.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
 
-	sc := securecookie.New(mk.CookieHashKey, mk.CookieBlockKey)
+	sc := securecookie.New(cfg.MasterKey.CookieHashKey, cfg.MasterKey.CookieBlockKey)
 	sc.SetSerializer(securecookie.JSONEncoder{})
 	sc.MaxAge(int(SessionLifetime.Seconds()))
 
 	p := &PortalHandler{
-		publicURL:     publicURL,
-		oidc:          oidcSvc,
-		store:         st,
-		masterKey:     mk,
-		appPasswords:  appPasswords,
-		clientID:      clientID,
-		clientSecret:  clientSecret,
-		requiredGroup: requiredGroup,
-		defaultQuota:  defaultQuota,
+		publicURL:     cfg.PublicURL,
+		oidc:          cfg.OIDC,
+		store:         cfg.Store,
+		masterKey:     cfg.MasterKey,
+		appPasswords:  cfg.AppPasswords,
+		clientID:      cfg.ClientID,
+		clientSecret:  cfg.ClientSecret,
+		requiredGroup: cfg.RequiredGroup,
+		defaultQuota:  cfg.DefaultQuota,
 		httpClient:    httpClient,
 		logger:        logger,
 		now:           time.Now,
@@ -166,7 +172,7 @@ func NewPortalHandler(
 
 	// CSRF protection via Go stdlib http.CrossOriginProtection (Sec-Fetch-Site + Origin).
 	csrf := http.NewCrossOriginProtection()
-	if err := csrf.AddTrustedOrigin(strings.TrimRight(publicURL.String(), "/")); err != nil {
+	if err := csrf.AddTrustedOrigin(strings.TrimRight(cfg.PublicURL.String(), "/")); err != nil {
 		return nil, fmt.Errorf("configure portal csrf trusted origin: %w", err)
 	}
 	r.Use(csrf.Handler)

@@ -61,7 +61,16 @@ func TestPortalTokenMutationsRejectDisabledOrDeletedUser(t *testing.T) {
 		logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 		oidcSvc := NewOIDCService(issuer, nil, logger)
 		appSvc := NewAppPasswordService(st, mk, "", WithAppPasswordClock(clock))
-		portal, err := NewPortalHandler(pubURL, oidcSvc, st, mk, appSvc, "davd", "secret", "", 0, nil, logger, WithPortalClock(clock))
+		portal, err := NewPortalHandler(PortalConfig{
+			PublicURL:    pubURL,
+			OIDC:         oidcSvc,
+			Store:        st,
+			MasterKey:    mk,
+			AppPasswords: appSvc,
+			ClientID:     "davd",
+			ClientSecret: "secret",
+			Logger:       logger,
+		}, WithPortalClock(clock))
 		if err != nil {
 			t.Fatalf("NewPortalHandler: %v", err)
 		}
@@ -326,7 +335,17 @@ func TestPortalCallbackFailsClosedWhenUserInfoFails(t *testing.T) {
 	}
 	pubURL, _ := url.Parse("https://dav.example.com")
 	appSvc := NewAppPasswordService(st, mk, "")
-	portal, err := NewPortalHandler(pubURL, oidcSvc, st, mk, appSvc, "davd", "secret", "", 0, idpSrv.Client(), logger)
+	portal, err := NewPortalHandler(PortalConfig{
+		PublicURL:    pubURL,
+		OIDC:         oidcSvc,
+		Store:        st,
+		MasterKey:    mk,
+		AppPasswords: appSvc,
+		ClientID:     "davd",
+		ClientSecret: "secret",
+		HTTPClient:   idpSrv.Client(),
+		Logger:       logger,
+	})
 	if err != nil {
 		t.Fatalf("NewPortalHandler: %v", err)
 	}
@@ -438,7 +457,16 @@ func TestPortalMintBodyLimitAndErrorRedaction(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	oidcSvc := NewOIDCService(issuer, nil, logger)
 	appSvc := NewAppPasswordService(wrappedStore, mk, "", WithAppPasswordClock(clock))
-	portal, err := NewPortalHandler(pubURL, oidcSvc, wrappedStore, mk, appSvc, "davd", "secret", "", 0, nil, logger, WithPortalClock(clock))
+	portal, err := NewPortalHandler(PortalConfig{
+		PublicURL:    pubURL,
+		OIDC:         oidcSvc,
+		Store:        wrappedStore,
+		MasterKey:    mk,
+		AppPasswords: appSvc,
+		ClientID:     "davd",
+		ClientSecret: "secret",
+		Logger:       logger,
+	}, WithPortalClock(clock))
 	if err != nil {
 		t.Fatalf("NewPortalHandler: %v", err)
 	}
@@ -542,12 +570,23 @@ func TestNewPortalHandlerRejectsInvalidCSRFOrigin(t *testing.T) {
 	}
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 
-	if _, err := NewPortalHandler(nil, nil, nil, mk, nil, "davd", "sec", "", 0, nil, logger); err == nil {
+	if _, err := NewPortalHandler(PortalConfig{
+		MasterKey:    mk,
+		ClientID:     "davd",
+		ClientSecret: "sec",
+		Logger:       logger,
+	}); err == nil {
 		t.Fatal("expected error for nil publicURL")
 	}
 
 	badOrigin, _ := url.Parse("https://dav.example.com/subpath")
-	if _, err := NewPortalHandler(badOrigin, nil, nil, mk, nil, "davd", "sec", "", 0, nil, logger); err == nil {
+	if _, err := NewPortalHandler(PortalConfig{
+		PublicURL:    badOrigin,
+		MasterKey:    mk,
+		ClientID:     "davd",
+		ClientSecret: "sec",
+		Logger:       logger,
+	}); err == nil {
 		t.Fatal("expected error for publicURL with path rejected by CrossOriginProtection")
 	}
 }
@@ -584,7 +623,16 @@ func TestPortalMintRevokesTokenWhenFlashCookieEncodingFails(t *testing.T) {
 	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
 	oidcSvc := NewOIDCService(issuer, nil, logger)
 	appSvc := NewAppPasswordService(st, mk, "", WithAppPasswordClock(clock))
-	portal, err := NewPortalHandler(pubURL, oidcSvc, st, mk, appSvc, "davd", "secret", "", 0, nil, logger, WithPortalClock(clock))
+	portal, err := NewPortalHandler(PortalConfig{
+		PublicURL:    pubURL,
+		OIDC:         oidcSvc,
+		Store:        st,
+		MasterKey:    mk,
+		AppPasswords: appSvc,
+		ClientID:     "davd",
+		ClientSecret: "secret",
+		Logger:       logger,
+	}, WithPortalClock(clock))
 	if err != nil {
 		t.Fatalf("NewPortalHandler: %v", err)
 	}

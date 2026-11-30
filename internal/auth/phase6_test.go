@@ -558,10 +558,40 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 	pubURL, _ := url.Parse("https://dav.example.com")
 	issURL, _ := url.Parse(idpSrv.URL)
 
-	bearerAuth := auth.NewBearerAuthenticator(oidcSvc, st, idpSrv.URL, "davd", "dav-users", idpSrv.Client(), auth.WithBearerClock(clock))
+	bearerAuth := auth.NewBearerAuthenticator(auth.BearerConfig{
+		OIDC:          oidcSvc,
+		Store:         st,
+		Issuer:        idpSrv.URL,
+		ClientID:      "davd",
+		RequiredGroup: "dav-users",
+		HTTPClient:    idpSrv.Client(),
+	}, auth.WithBearerClock(clock))
 	appSvc := auth.NewAppPasswordService(st, mk, "dav-users", auth.WithAppPasswordClock(clock))
-	revalidator := auth.NewRevalidator(oidcSvc, st, mk, appSvc, bearerAuth, "davd", "client-sec", "dav-users", idpSrv.Client(), logger, auth.WithRevalidatorClock(clock))
-	portal, err := auth.NewPortalHandler(pubURL, oidcSvc, st, mk, appSvc, "davd", "client-sec", "dav-users", 50<<30, idpSrv.Client(), logger, auth.WithPortalClock(clock))
+	revalidator := auth.NewRevalidator(auth.RevalidatorConfig{
+		OIDC:          oidcSvc,
+		Store:         st,
+		MasterKey:     mk,
+		AppPasswords:  appSvc,
+		Bearer:        bearerAuth,
+		ClientID:      "davd",
+		ClientSecret:  "client-sec",
+		RequiredGroup: "dav-users",
+		HTTPClient:    idpSrv.Client(),
+		Logger:        logger,
+	}, auth.WithRevalidatorClock(clock))
+	portal, err := auth.NewPortalHandler(auth.PortalConfig{
+		PublicURL:     pubURL,
+		OIDC:          oidcSvc,
+		Store:         st,
+		MasterKey:     mk,
+		AppPasswords:  appSvc,
+		ClientID:      "davd",
+		ClientSecret:  "client-sec",
+		RequiredGroup: "dav-users",
+		DefaultQuota:  50 << 30,
+		HTTPClient:    idpSrv.Client(),
+		Logger:        logger,
+	}, auth.WithPortalClock(clock))
 	if err != nil {
 		t.Fatalf("NewPortalHandler: %v", err)
 	}

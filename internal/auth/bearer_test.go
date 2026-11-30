@@ -191,7 +191,14 @@ func TestJWTValidationMatrix(t *testing.T) {
 	}
 
 	st := openTestStore(t)
-	ba := auth.NewBearerAuthenticator(oidcSvc, st, idp.srv.URL, "davd", "dav-users", idp.srv.Client(), auth.WithBearerClock(clock))
+	ba := auth.NewBearerAuthenticator(auth.BearerConfig{
+		OIDC:          oidcSvc,
+		Store:         st,
+		Issuer:        idp.srv.URL,
+		ClientID:      "davd",
+		RequiredGroup: "dav-users",
+		HTTPClient:    idp.srv.Client(),
+	}, auth.WithBearerClock(clock))
 
 	baseClaims := func() map[string]any {
 		return map[string]any{
@@ -345,7 +352,13 @@ func TestJWKSForgedKidRateLimitedAndKeyRotation(t *testing.T) {
 	}
 
 	st := openTestStore(t)
-	ba := auth.NewBearerAuthenticator(oidcSvc, st, idp.srv.URL, "davd", "", idp.srv.Client(), auth.WithBearerClock(clock))
+	ba := auth.NewBearerAuthenticator(auth.BearerConfig{
+		OIDC:       oidcSvc,
+		Store:      st,
+		Issuer:     idp.srv.URL,
+		ClientID:   "davd",
+		HTTPClient: idp.srv.Client(),
+	}, auth.WithBearerClock(clock))
 
 	claims := func() map[string]any {
 		return map[string]any{
@@ -414,7 +427,14 @@ func TestUserInfoFallbackCachedAndDisabledUserRejected(t *testing.T) {
 		t.Fatalf("Init: %v", err)
 	}
 	st := openTestStore(t)
-	ba := auth.NewBearerAuthenticator(oidcSvc, st, idp.srv.URL, "davd", "dav-users", idp.srv.Client(), auth.WithBearerClock(clock))
+	ba := auth.NewBearerAuthenticator(auth.BearerConfig{
+		OIDC:          oidcSvc,
+		Store:         st,
+		Issuer:        idp.srv.URL,
+		ClientID:      "davd",
+		RequiredGroup: "dav-users",
+		HTTPClient:    idp.srv.Client(),
+	}, auth.WithBearerClock(clock))
 
 	// Token WITHOUT "groups" claim triggers one userinfo fetch, then caches for subsequent requests.
 	tok := signJWT(t, jose.RS256, priv, "k1", "at+jwt", map[string]any{
@@ -495,7 +515,14 @@ func TestMiddlewareChallengesRFC9728MetadataAndEndToEndBearerDAV(t *testing.T) {
 	if err := oidcSvc.Init(context.Background()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
-	ba := auth.NewBearerAuthenticator(oidcSvc, db, idp.srv.URL, "davd", "dav-users", idp.srv.Client())
+	ba := auth.NewBearerAuthenticator(auth.BearerConfig{
+		OIDC:          oidcSvc,
+		Store:         db,
+		Issuer:        idp.srv.URL,
+		ClientID:      "davd",
+		RequiredGroup: "dav-users",
+		HTTPClient:    idp.srv.Client(),
+	})
 
 	pubURL, _ := url.Parse("https://dav.example.com")
 	issURL, _ := url.Parse(idp.srv.URL)
@@ -604,7 +631,14 @@ func BenchmarkBearerAuthenticateCached(b *testing.B) {
 		b.Fatalf("Init: %v", err)
 	}
 	st := openTestStore(b)
-	ba := auth.NewBearerAuthenticator(oidcSvc, st, idp.srv.URL, "davd", "dav-users", idp.srv.Client())
+	ba := auth.NewBearerAuthenticator(auth.BearerConfig{
+		OIDC:          oidcSvc,
+		Store:         st,
+		Issuer:        idp.srv.URL,
+		ClientID:      "davd",
+		RequiredGroup: "dav-users",
+		HTTPClient:    idp.srv.Client(),
+	})
 
 	tok := signJWT(b, jose.RS256, priv, "k1", "at+jwt", map[string]any{
 		"iss":    idp.srv.URL,

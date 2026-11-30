@@ -19,30 +19,28 @@ import (
 func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, masterKey *auth.MasterKey, logger *slog.Logger) (serverRuntime, error) {
 	oidcSvc := auth.NewOIDCService(cfg.OIDC.Issuer.String(), nil, logger)
 
-	bearerAuth := auth.NewBearerAuthenticator(
-		oidcSvc,
-		db,
-		cfg.OIDC.Issuer.String(),
-		cfg.OIDC.ClientID,
-		cfg.RequiredGroup,
-		nil,
-	)
+	bearerAuth := auth.NewBearerAuthenticator(auth.BearerConfig{
+		OIDC:          oidcSvc,
+		Store:         db,
+		Issuer:        cfg.OIDC.Issuer.String(),
+		ClientID:      cfg.OIDC.ClientID,
+		RequiredGroup: cfg.RequiredGroup,
+	})
 
 	appPasswords := auth.NewAppPasswordService(db, masterKey, cfg.RequiredGroup)
 	failureLimiter := auth.NewAuthFailureLimiter()
 
-	revalidator := auth.NewRevalidator(
-		oidcSvc,
-		db,
-		masterKey,
-		appPasswords,
-		bearerAuth,
-		cfg.OIDC.ClientID,
-		cfg.OIDC.ClientSecret,
-		cfg.RequiredGroup,
-		nil,
-		logger,
-	)
+	revalidator := auth.NewRevalidator(auth.RevalidatorConfig{
+		OIDC:          oidcSvc,
+		Store:         db,
+		MasterKey:     masterKey,
+		AppPasswords:  appPasswords,
+		Bearer:        bearerAuth,
+		ClientID:      cfg.OIDC.ClientID,
+		ClientSecret:  cfg.OIDC.ClientSecret,
+		RequiredGroup: cfg.RequiredGroup,
+		Logger:        logger,
+	})
 
 	quotaMgr := storage.NewQuotaManager(cfg.DataDir, db)
 	users, err := db.ListUsers(ctx)
@@ -92,17 +90,18 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 	}
 
 	portal, err := auth.NewPortalHandler(
-		cfg.PublicURL,
-		oidcSvc,
-		db,
-		masterKey,
-		appPasswords,
-		cfg.OIDC.ClientID,
-		cfg.OIDC.ClientSecret,
-		cfg.RequiredGroup,
-		cfg.DefaultQuota,
-		nil,
-		logger,
+		auth.PortalConfig{
+			PublicURL:     cfg.PublicURL,
+			OIDC:          oidcSvc,
+			Store:         db,
+			MasterKey:     masterKey,
+			AppPasswords:  appPasswords,
+			ClientID:      cfg.OIDC.ClientID,
+			ClientSecret:  cfg.OIDC.ClientSecret,
+			RequiredGroup: cfg.RequiredGroup,
+			DefaultQuota:  cfg.DefaultQuota,
+			Logger:        logger,
+		},
 		auth.WithPortalAuthMetrics(metrics),
 	)
 	if err != nil {

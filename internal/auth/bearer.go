@@ -83,23 +83,28 @@ func WithUserStatusCacheTTL(ttl time.Duration) BearerOption {
 	}
 }
 
+// BearerConfig holds dependencies and settings for NewBearerAuthenticator.
+type BearerConfig struct {
+	OIDC          *OIDCService
+	Store         store.Store
+	Issuer        string
+	ClientID      string
+	RequiredGroup string
+	HTTPClient    *http.Client
+}
+
 // NewBearerAuthenticator constructs a strict OIDC Bearer JWT validator.
-func NewBearerAuthenticator(
-	oidcSvc *OIDCService,
-	st store.Store,
-	issuer, clientID, requiredGroup string,
-	httpClient *http.Client,
-	opts ...BearerOption,
-) *BearerAuthenticator {
+func NewBearerAuthenticator(cfg BearerConfig, opts ...BearerOption) *BearerAuthenticator {
+	httpClient := cfg.HTTPClient
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: userInfoTimeout}
 	}
 	b := &BearerAuthenticator{
-		oidc:          oidcSvc,
-		store:         st,
-		issuer:        issuer,
-		clientID:      clientID,
-		requiredGroup: requiredGroup,
+		oidc:          cfg.OIDC,
+		store:         cfg.Store,
+		issuer:        cfg.Issuer,
+		clientID:      cfg.ClientID,
+		requiredGroup: cfg.RequiredGroup,
 		httpClient:    httpClient,
 		now:           time.Now,
 		statusCache:   expirable.NewLRU[string, userStatusEntry](userStatusCacheSize, nil, userStatusCacheTTL),

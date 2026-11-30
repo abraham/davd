@@ -28,17 +28,17 @@ func ProbeXattrSupport(dataDir string) error {
 
 	const want = "ok"
 	if err := fsetxattrFile(f, probeXattrName, []byte(want)); err != nil {
-		return fmt.Errorf("%w in %q: %v", ErrXattrUnsupported, dataDir, err)
+		return fmt.Errorf("%w in %q: %w", ErrXattrUnsupported, dataDir, err)
 	}
 	got, err := fgetxattrFile(f, probeXattrName)
 	if err != nil {
-		return fmt.Errorf("%w in %q: readback failed: %v", ErrXattrUnsupported, dataDir, err)
+		return fmt.Errorf("%w in %q: readback failed: %w", ErrXattrUnsupported, dataDir, err)
 	}
 	if string(got) != want {
 		return fmt.Errorf("%w in %q: probe mismatch (got %q, want %q)", ErrXattrUnsupported, dataDir, string(got), want)
 	}
 	if err := fremovexattrFile(f, probeXattrName); err != nil {
-		return fmt.Errorf("%w in %q: remove failed: %v", ErrXattrUnsupported, dataDir, err)
+		return fmt.Errorf("%w in %q: remove failed: %w", ErrXattrUnsupported, dataDir, err)
 	}
 	return nil
 }
@@ -108,7 +108,7 @@ func writeDeadPropsFile(f *os.File, props map[xml.Name]DeadProp) error {
 	}
 	if err := fsetxattrFile(f, DeadPropXattrName, encoded); err != nil {
 		if errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.E2BIG) {
-			return fmt.Errorf("%w: %v", ErrDeadPropsTooLarge, err)
+			return fmt.Errorf("%w: %w", ErrDeadPropsTooLarge, err)
 		}
 		return fmt.Errorf("write dead properties xattr: %w", err)
 	}

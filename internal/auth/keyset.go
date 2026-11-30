@@ -118,7 +118,7 @@ func (k *RateLimitedKeySet) FetchErrors() int64 {
 func (k *RateLimitedKeySet) VerifySignature(ctx context.Context, rawJWT string) ([]byte, error) {
 	jws, err := jose.ParseSigned(rawJWT, AllowedSignatureAlgorithms)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidToken, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}
 	return k.verifyParsed(ctx, jws)
 }
@@ -213,13 +213,13 @@ func (k *RateLimitedKeySet) fetchJWKS(ctx context.Context) (jose.JSONWebKeySet, 
 
 	req, err := http.NewRequestWithContext(fetchCtx, http.MethodGet, k.jwksURL, nil)
 	if err != nil {
-		return jose.JSONWebKeySet{}, fmt.Errorf("%w: build request: %v", ErrJWKSUnavailable, err)
+		return jose.JSONWebKeySet{}, fmt.Errorf("%w: build request: %w", ErrJWKSUnavailable, err)
 	}
 	req.Header.Set("Accept", "application/jwk-set+json, application/json")
 
 	resp, err := k.httpClient.Do(req)
 	if err != nil {
-		return jose.JSONWebKeySet{}, fmt.Errorf("%w: %v", ErrJWKSUnavailable, err)
+		return jose.JSONWebKeySet{}, fmt.Errorf("%w: %w", ErrJWKSUnavailable, err)
 	}
 	defer resp.Body.Close()
 
@@ -230,7 +230,7 @@ func (k *RateLimitedKeySet) fetchJWKS(ctx context.Context) (jose.JSONWebKeySet, 
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJWKSBodyBytes+1))
 	if err != nil {
-		return jose.JSONWebKeySet{}, fmt.Errorf("%w: read body: %v", ErrJWKSUnavailable, err)
+		return jose.JSONWebKeySet{}, fmt.Errorf("%w: read body: %w", ErrJWKSUnavailable, err)
 	}
 	if len(body) > maxJWKSBodyBytes {
 		return jose.JSONWebKeySet{}, fmt.Errorf("%w: response exceeded 1 MiB limit", ErrJWKSUnavailable)
@@ -238,7 +238,7 @@ func (k *RateLimitedKeySet) fetchJWKS(ctx context.Context) (jose.JSONWebKeySet, 
 
 	var jwks jose.JSONWebKeySet
 	if err := json.Unmarshal(body, &jwks); err != nil {
-		return jose.JSONWebKeySet{}, fmt.Errorf("%w: decode jwks: %v", ErrJWKSUnavailable, err)
+		return jose.JSONWebKeySet{}, fmt.Errorf("%w: decode jwks: %w", ErrJWKSUnavailable, err)
 	}
 	return jwks, nil
 }

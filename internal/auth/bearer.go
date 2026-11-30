@@ -130,7 +130,7 @@ func (b *BearerAuthenticator) Authenticate(ctx context.Context, rawToken string)
 	// 1. Parse JWS with strict asymmetric algorithm allowlist and check JOSE typ header.
 	jws, err := jose.ParseSigned(rawToken, AllowedSignatureAlgorithms)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidToken, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}
 	if len(jws.Signatures) != 1 {
 		return nil, fmt.Errorf("%w: multiple signatures not allowed", ErrInvalidToken)
@@ -142,7 +142,7 @@ func (b *BearerAuthenticator) Authenticate(ctx context.Context, rawToken string)
 	// 2. Verify cryptographic signature against rate-limited cached JWKS.
 	payload, err := ks.verifyParsed(ctx, jws)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidToken, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, err)
 	}
 
 	// 3. Parse claims and enforce strict access-token rules.
@@ -157,7 +157,7 @@ func (b *BearerAuthenticator) Authenticate(ctx context.Context, rawToken string)
 
 	var claims jwtClaims
 	if err := json.Unmarshal(payload, &claims); err != nil {
-		return nil, fmt.Errorf("%w: decode claims: %v", ErrInvalidToken, err)
+		return nil, fmt.Errorf("%w: decode claims: %w", ErrInvalidToken, err)
 	}
 
 	if claims.Issuer != b.issuer {
@@ -288,7 +288,7 @@ func (b *BearerAuthenticator) fetchUserInfoCached(ctx context.Context, rawToken,
 
 	resp, err := b.httpClient.Do(req)
 	if err != nil {
-		return userInfoEntry{}, fmt.Errorf("%w: userinfo request failed: %v", ErrInvalidToken, err)
+		return userInfoEntry{}, fmt.Errorf("%w: userinfo request failed: %w", ErrInvalidToken, err)
 	}
 	defer resp.Body.Close()
 

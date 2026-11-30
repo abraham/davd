@@ -15,7 +15,8 @@ import (
 	"time"
 
 	"github.com/pressly/goose/v3"
-	_ "modernc.org/sqlite"
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/abraham/davd/migrations"
 )
@@ -445,8 +446,8 @@ func (s *SQLiteStore) CreateAppToken(ctx context.Context, tok *AppToken) error {
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 	`, tok.KeyID, tok.UserID, tok.Name, tok.SecretHash, boolToInt(tok.ReadOnly), tok.PathPrefix, tok.ExpiresAt.UTC().Unix(), createdAt.UTC().Unix())
 	if err != nil {
-		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
-			return fmt.Errorf("%w: %v", ErrAlreadyExists, err)
+		if isSQLiteUniqueErr(err) {
+			return fmt.Errorf("%w: %w", ErrAlreadyExists, err)
 		}
 		return fmt.Errorf("create app token: %w", err)
 	}
@@ -848,4 +849,12 @@ func requireRowsAffected(res sql.Result) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+func isSQLiteUniqueErr(err error) bool {
+	if sqliteErr, ok := errors.AsType[*sqlite.Error](err); ok {
+		code := sqliteErr.Code()
+		return code == sqlite3.SQLITE_CONSTRAINT_UNIQUE || code == sqlite3.SQLITE_CONSTRAINT_PRIMARYKEY
+	}
+	return false
 }

@@ -36,7 +36,8 @@ func NewHomeMountResolver(localStore *storage.LocalStore, st store.Store) dav.Mo
 				FS:       homeFS,
 				ReadOnly: p.ReadOnly,
 			}},
-			Close: homeFS.Close,
+			PathPrefix: p.PathPrefix,
+			Close:      homeFS.Close,
 		}, nil
 	}
 }

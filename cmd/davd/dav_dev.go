@@ -19,7 +19,7 @@ import (
 
 // Test-only HTTP Basic Auth stub compiled exclusively under -tags davdtest for
 // integration and litmus testing. Never included in release binaries.
-func buildServerOptions(_ context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, logger *slog.Logger) []server.Option {
+func buildServerOptions(_ context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, _ *auth.MasterKey, logger *slog.Logger) []server.Option {
 	logger.Warn("davdtest build tag active: test-only WebDAV auth stub enabled (NOT FOR PRODUCTION)")
 
 	locks := dav.NewLockManager()

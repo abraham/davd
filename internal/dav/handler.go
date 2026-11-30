@@ -18,6 +18,7 @@ const DefaultPrefix = "/dav"
 type RequestMounts struct {
 	PrincipalID string
 	Mounts      []Mount
+	PathPrefix  string
 	Close       func() error
 }
 
@@ -106,7 +107,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	cfs := NewCompositeFS(rm.Mounts)
+	cfs := NewScopedCompositeFS(rm.Mounts, rm.PathPrefix)
 	lockMounts := make([]LockMount, len(rm.Mounts))
 	for i, m := range rm.Mounts {
 		lockMounts[i] = LockMount{Prefix: m.Prefix, RootKey: m.RootKey}

@@ -26,9 +26,11 @@ type Mount struct {
 }
 
 // CompositeFS routes WebDAV filesystem operations across virtual top-level collections
-// ("/" and "/shared") and mounted storage.UserFS roots ("/home", "/shared/<name>").
+// ("/" and "/shared") and mounted storage.UserFS roots ("/home", "/shared/<name>"),
+// optionally restricted to a segment-boundary pathPrefix scope (§4.1).
 type CompositeFS struct {
 	mounts       []Mount
+	pathPrefix   string
 	hasShares    bool
 	shareNames   []string
 	virtualMtime time.Time
@@ -43,6 +45,13 @@ var (
 
 // NewCompositeFS builds a CompositeFS from the request's mounted roots.
 func NewCompositeFS(mounts []Mount) *CompositeFS {
+	return NewScopedCompositeFS(mounts, "")
+}
+
+// NewScopedCompositeFS builds a CompositeFS optionally constrained to pathPrefix
+// (cleaned, NFC-normalized segment boundary). Ancestor collections expose only the
+// single child leading toward pathPrefix for navigation; all other paths return 403.
+func NewScopedCompositeFS(mounts []Mount, pathPrefix string) *CompositeFS {
 	cleaned := make([]Mount, len(mounts))
 	var shareNames []string
 	for i, m := range mounts {
@@ -56,12 +65,57 @@ func NewCompositeFS(mounts []Mount) *CompositeFS {
 		}
 	}
 	slices.Sort(shareNames)
+
+	scope := ""
+	if strings.TrimSpace(pathPrefix) != "" {
+		sc := cleanMountPath(storage.NormalizePath(pathPrefix))
+		if sc != "/" {
+			scope = sc
+		}
+	}
+
 	return &CompositeFS{
 		mounts:       cleaned,
+		pathPrefix:   scope,
 		hasShares:    len(shareNames) > 0,
 		shareNames:   shareNames,
 		virtualMtime: time.Unix(0, 0).UTC(),
 	}
+}
+
+type scopeRelation int
+
+const (
+	scopeAllowed scopeRelation = iota
+	scopeAncestor
+	scopeDenied
+)
+
+func (c *CompositeFS) checkScope(name string) scopeRelation {
+	if c.pathPrefix == "" {
+		return scopeAllowed
+	}
+	clean := cleanMountPath(storage.NormalizePath(name))
+	if clean == c.pathPrefix || strings.HasPrefix(clean, c.pathPrefix+"/") {
+		return scopeAllowed
+	}
+	if clean == "/" || strings.HasPrefix(c.pathPrefix, clean+"/") {
+		return scopeAncestor
+	}
+	return scopeDenied
+}
+
+// nextSegmentTowardScope returns the immediate child segment under ancestor leading toward c.pathPrefix.
+func (c *CompositeFS) nextSegmentTowardScope(ancestor string) string {
+	clean := cleanMountPath(storage.NormalizePath(ancestor))
+	var rest string
+	if clean == "/" {
+		rest = strings.TrimPrefix(c.pathPrefix, "/")
+	} else {
+		rest = strings.TrimPrefix(c.pathPrefix, clean+"/")
+	}
+	seg, _, _ := strings.Cut(rest, "/")
+	return seg
 }
 
 func (c *CompositeFS) resolve(name string) (mount *Mount, rel string, ok bool) {
@@ -105,6 +159,10 @@ func (c *CompositeFS) WrapFileInfo(fi os.FileInfo) os.FileInfo {
 }
 
 func (c *CompositeFS) Stat(ctx context.Context, name string) (os.FileInfo, error) {
+	relScope := c.checkScope(name)
+	if relScope == scopeDenied {
+		return nil, webdav.ErrForbidden
+	}
 	if vpath, ok := c.isVirtualDir(name); ok {
 		base := "/"
 		if vpath != "/" {
@@ -132,6 +190,34 @@ func (c *CompositeFS) OpenFile(ctx context.Context, name string, flag int, _ os.
 		return nil, webdav.ErrForbidden
 	}
 
+	relScope := c.checkScope(name)
+	if relScope == scopeDenied {
+		return nil, webdav.ErrForbidden
+	}
+
+	if relScope == scopeAncestor {
+		// Return a filtered directory view showing only the single child leading toward pathPrefix (§4.1).
+		clean := cleanMountPath(storage.NormalizePath(name))
+		nextSeg := c.nextSegmentTowardScope(clean)
+		dirName := "/"
+		if clean != "/" {
+			dirName = path.Base(clean)
+		}
+		var children []os.FileInfo
+		if nextSeg != "" {
+			childPath := path.Join(clean, nextSeg)
+			if childFI, err := c.Stat(ctx, childPath); err == nil {
+				children = append(children, childFI)
+			} else {
+				children = append(children, &virtualDirInfo{name: nextSeg, modTime: c.virtualMtime})
+			}
+		}
+		return &virtualDirFile{
+			info:     &virtualDirInfo{name: dirName, modTime: c.virtualMtime},
+			children: children,
+		}, nil
+	}
+
 	if vpath, ok := c.isVirtualDir(name); ok {
 		return c.openVirtualDir(vpath), nil
 	}
@@ -156,6 +242,9 @@ func (c *CompositeFS) OpenFile(ctx context.Context, name string, flag int, _ os.
 }
 
 func (c *CompositeFS) StageWrite(ctx context.Context, name string) (webdav.StagedWriter, error) {
+	if c.checkScope(name) != scopeAllowed {
+		return nil, webdav.ErrForbidden
+	}
 	if _, ok := c.isVirtualDir(name); ok {
 		return nil, webdav.ErrMethodNotAllowed
 	}
@@ -177,6 +266,9 @@ func (c *CompositeFS) StageWrite(ctx context.Context, name string) (webdav.Stage
 }
 
 func (c *CompositeFS) Mkdir(ctx context.Context, name string, _ os.FileMode) error {
+	if c.checkScope(name) != scopeAllowed {
+		return webdav.ErrForbidden
+	}
 	if _, ok := c.isVirtualDir(name); ok {
 		return webdav.ErrMethodNotAllowed
 	}
@@ -194,6 +286,12 @@ func (c *CompositeFS) Mkdir(ctx context.Context, name string, _ os.FileMode) err
 }
 
 func (c *CompositeFS) RemoveAll(ctx context.Context, name string) error {
+	if c.checkScope(name) != scopeAllowed {
+		return webdav.ErrForbidden
+	}
+	if c.pathPrefix != "" && cleanMountPath(storage.NormalizePath(name)) == c.pathPrefix {
+		return webdav.ErrForbidden
+	}
 	if _, ok := c.isVirtualDir(name); ok {
 		return webdav.ErrForbidden
 	}
@@ -208,6 +306,12 @@ func (c *CompositeFS) RemoveAll(ctx context.Context, name string) error {
 }
 
 func (c *CompositeFS) Rename(ctx context.Context, oldName, newName string) error {
+	if c.checkScope(oldName) != scopeAllowed || c.checkScope(newName) != scopeAllowed {
+		return webdav.ErrForbidden
+	}
+	if c.pathPrefix != "" && (cleanMountPath(storage.NormalizePath(oldName)) == c.pathPrefix || cleanMountPath(storage.NormalizePath(newName)) == c.pathPrefix) {
+		return webdav.ErrForbidden
+	}
 	if _, ok := c.isVirtualDir(oldName); ok {
 		return webdav.ErrForbidden
 	}
@@ -232,6 +336,12 @@ func (c *CompositeFS) Rename(ctx context.Context, oldName, newName string) error
 }
 
 func (c *CompositeFS) DeadProps(ctx context.Context, name string) (map[xml.Name]webdav.Property, error) {
+	if c.checkScope(name) == scopeDenied {
+		return nil, webdav.ErrForbidden
+	}
+	if c.checkScope(name) == scopeAncestor {
+		return nil, nil
+	}
 	if _, ok := c.isVirtualDir(name); ok {
 		return nil, nil
 	}
@@ -258,7 +368,7 @@ func (c *CompositeFS) DeadProps(ctx context.Context, name string) (map[xml.Name]
 }
 
 func (c *CompositeFS) PatchDeadProps(ctx context.Context, name string, patches []webdav.Proppatch) ([]webdav.Propstat, error) {
-	if _, ok := c.isVirtualDir(name); ok {
+	if c.checkScope(name) != scopeAllowed {
 		return nil, webdav.ErrForbidden
 	}
 	m, rel, ok := c.resolve(name)

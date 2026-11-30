@@ -15,7 +15,7 @@ import (
 	"github.com/abraham/davd/internal/store"
 )
 
-func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, logger *slog.Logger) []server.Option {
+func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, masterKey *auth.MasterKey, logger *slog.Logger) []server.Option {
 	oidcSvc := auth.NewOIDCService(cfg.OIDC.Issuer.String(), nil, logger)
 	oidcSvc.StartAsync(ctx)
 
@@ -28,15 +28,53 @@ func buildServerOptions(ctx context.Context, cfg *config.Config, localStore *sto
 		nil,
 	)
 
+	appPasswords := auth.NewAppPasswordService(db, masterKey, cfg.RequiredGroup)
+	failureLimiter := auth.NewAuthFailureLimiter()
+
+	revalidator := auth.NewRevalidator(
+		oidcSvc,
+		db,
+		masterKey,
+		appPasswords,
+		bearerAuth,
+		cfg.OIDC.ClientID,
+		cfg.OIDC.ClientSecret,
+		cfg.RequiredGroup,
+		nil,
+		logger,
+	)
+	revalidator.Start(ctx)
+
+	portal := auth.NewPortalHandler(
+		cfg.PublicURL,
+		oidcSvc,
+		db,
+		masterKey,
+		appPasswords,
+		cfg.OIDC.ClientID,
+		cfg.OIDC.ClientSecret,
+		cfg.RequiredGroup,
+		cfg.DefaultQuota,
+		nil,
+		logger,
+	)
+
 	locks := dav.NewLockManager()
 	davHandler := dav.NewHandler(cfg.PublicURL, locks, authz.NewHomeMountResolver(localStore, db), logger)
-	protectedDAV := auth.Middleware(cfg.PublicURL, bearerAuth, nil, logger)(davHandler)
+	protectedDAV := auth.Middleware(
+		cfg.PublicURL,
+		bearerAuth,
+		appPasswords,
+		logger,
+		auth.WithAuthFailureLimiter(failureLimiter),
+	)(davHandler)
 
 	return []server.Option{
 		server.WithReadyCheck("data_dir", server.DirWritableCheck(cfg.DataDir)),
 		server.WithReadyCheck("sqlite", db.Ping),
 		server.WithReadyCheck("oidc", oidcSvc.ReadyCheck),
 		server.WithProtectedResourceMetadata(auth.ProtectedResourceMetadataHandler(cfg.PublicURL, cfg.OIDC.Issuer)),
+		server.WithAccountHandler(portal),
 		server.WithDAVHandler(protectedDAV),
 		server.WithShutdownHook(func(ctx context.Context) error {
 			return db.FlushCounters(ctx)

@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>davd Account</title>
+  <link rel="stylesheet" href="/_/static/style.css">
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1>davd</h1>
+      {{if .Authenticated}}
+      <div class="muted">{{.DisplayName}}{{if and .Email (ne .Email .DisplayName)}} ({{.Email}}){{end}}</div>
+      {{end}}
+    </div>
+    {{if .Authenticated}}
+    <form method="post" action="/_/logout">
+      <button type="submit" class="btn">Sign out</button>
+    </form>
+    {{end}}
+  </header>
+
+  {{if .ErrorMessage}}
+  <div class="banner banner-error" role="alert">{{.ErrorMessage}}</div>
+  {{end}}
+
+  {{if not .Authenticated}}
+  <section class="card">
+    <h2>Sign in</h2>
+    <p class="muted">Sign in with your identity provider to manage WebDAV app passwords and view connection settings.</p>
+    <a class="btn btn-primary" href="/_/login">Sign in with SSO</a>
+  </section>
+  {{else}}
+
+  {{if .MintedToken}}
+  <section class="banner banner-success">
+    <h2>New App Password Created ({{.MintedToken.Name}})</h2>
+    <p>Copy this password now. It will not be shown again.</p>
+    <code class="token-value">{{.MintedToken.Plaintext}}</code>
+    <p class="muted">
+      URL: <code>{{.MintedToken.DAVURL}}</code>
+      &middot; Suggested username: <code>{{.SuggestedUsername}}</code>
+      {{if .MintedToken.ReadOnly}}&middot; <span class="badge">Read-only</span>{{end}}
+    </p>
+    <h3>Connection Snippets</h3>
+    <p class="muted"><strong>macOS Finder</strong> (Go &rarr; Connect to Server, &#8984;K):</p>
+    <pre>{{.MintedToken.DAVURL}}</pre>
+    <p class="muted"><strong>Windows File Explorer</strong> (Map Network Drive):</p>
+    <pre>net use Z: "{{.MintedToken.DAVURL}}" /user:{{.SuggestedUsername}} "{{.MintedToken.Plaintext}}"</pre>
+    <p class="muted"><strong>Linux (davfs2 / GNOME Files)</strong>:</p>
+    <pre>{{.MintedToken.DAVURL}}</pre>
+    <p class="muted"><strong>rclone</strong>:</p>
+    <pre>rclone config create davd webdav url="{{.MintedToken.DAVURL}}" vendor=other user="{{.SuggestedUsername}}" pass="$(rclone obscure '{{.MintedToken.Plaintext}}')"</pre>
+  </section>
+  {{end}}
+
+  <section class="card">
+    <h2>Storage Quota</h2>
+    {{if gt .QuotaBytes 0}}
+    <div>{{.UsedHuman}} of {{.QuotaHuman}} used ({{.QuotaPercent}}%)</div>
+    <progress value="{{.UsedBytes}}" max="{{.QuotaBytes}}"></progress>
+    {{else}}
+    <div>{{.UsedHuman}} used <span class="muted">(Unlimited)</span></div>
+    {{end}}
+  </section>
+
+  <section class="card">
+    <h2>Create App Password</h2>
+    <p class="muted">Use per-device app passwords for macOS Finder, Windows Explorer, mobile WebDAV clients, and rclone.
+      {{if .NeedsStepUp}}Creating a new password requires confirming your login.{{end}}
+    </p>
+    <form method="post" action="/_/account/tokens">
+      <div class="form-grid">
+        <label>
+          Device name
+          <input type="text" name="name" required maxlength="100" placeholder="e.g. MacBook Finder">
+        </label>
+        <label>
+          Expires in
+          <select name="expiry_days">
+            <option value="30">30 days</option>
+            <option value="90" selected>90 days</option>
+            <option value="365">365 days</option>
+          </select>
+        </label>
+        <label>
+          Optional folder scope
+          <input type="text" name="path_prefix" maxlength="256" placeholder="e.g. /docs (blank = all)">
+        </label>
+        <label class="checkbox">
+          <input type="checkbox" name="read_only" value="1">
+          Read-only access
+        </label>
+      </div>
+      <button type="submit" class="btn btn-primary">Create App Password</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>App Passwords</h2>
+    {{if not .Tokens}}
+    <p class="muted">No app passwords created yet.</p>
+    {{else}}
+    <table>
+      <thead>
+        <tr>
+          <th>Name</th>
+          <th>Scope</th>
+          <th>Last Used</th>
+          <th>Expires</th>
+          <th>Status</th>
+          <th></th>
+        </tr>
+      </thead>
+      <tbody>
+        {{range .Tokens}}
+        <tr>
+          <td><strong>{{.Name}}</strong><div class="muted"><code>{{.KeyID}}</code></div></td>
+          <td>
+            {{if .ReadOnly}}<span class="badge">Read-only</span>{{else}}<span class="badge">Read/Write</span>{{end}}
+            {{if .PathPrefix}}<div><code>{{.PathPrefix}}</code></div>{{end}}
+          </td>
+          <td>{{.LastUsedText}}</td>
+          <td>{{.ExpiresText}}</td>
+          <td><span class="badge">{{.Status}}</span></td>
+          <td>
+            {{if .Active}}
+            <form method="post" action="/_/account/tokens/{{.KeyID}}/revoke">
+              <button type="submit" class="btn btn-danger">Revoke</button>
+            </form>
+            {{end}}
+          </td>
+        </tr>
+        {{end}}
+      </tbody>
+    </table>
+    {{end}}
+  </section>
+
+  <section class="card">
+    <h2>WebDAV Connection Info</h2>
+    <p class="muted">Home URL: <code>{{.HomeURL}}</code> &middot; Username: <code>{{.SuggestedUsername}}</code></p>
+    <h3>macOS Finder</h3>
+    <pre>{{.HomeURL}}</pre>
+    <h3>Windows</h3>
+    <pre>net use Z: "{{.HomeURL}}" /user:{{.SuggestedUsername}} *</pre>
+    <h3>Linux (GNOME Files / KDE Dolphin)</h3>
+    <pre>{{.HomeURL}}</pre>
+    <h3>rclone</h3>
+    <pre>rclone config create davd webdav url="{{.HomeURL}}" vendor=other user="{{.SuggestedUsername}}"</pre>
+  </section>
+
+  {{end}}
+</main>
+</body>
+</html>

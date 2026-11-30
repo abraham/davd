@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/abraham/davd/internal/auth"
 	"github.com/abraham/davd/internal/config"
 	"github.com/abraham/davd/internal/server"
 	"github.com/abraham/davd/internal/storage"
@@ -36,8 +37,10 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		switch args[0] {
 		case "healthcheck":
 			return runHealthcheck(ctx, args[1:], stderr)
+		case "admin":
+			return runAdmin(ctx, args[1:], stdout, stderr)
 		default:
-			fmt.Fprintf(stderr, "unknown subcommand %q\nusage: davd [--config PATH] | davd healthcheck [--config PATH]\n", args[0])
+			fmt.Fprintf(stderr, "unknown subcommand %q\nusage: davd [--config PATH] | davd healthcheck [--config PATH] | davd admin ...\n", args[0])
 			return 2
 		}
 	}
@@ -78,6 +81,15 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		logger.Info("cleaned up orphaned staging files", "count", orphansRemoved)
 	}
 
+	masterKey, generated, err := auth.LoadOrCreateMasterKey(cfg.DataDir)
+	if err != nil {
+		logger.Error("failed to load or generate master key", "data_dir", cfg.DataDir, "error", err)
+		return 1
+	}
+	if generated {
+		logger.Info("generated new master key", "path", filepath.Join(cfg.DataDir, auth.MasterKeyFilename))
+	}
+
 	dbPath := filepath.Join(cfg.DataDir, "davd.db")
 	db, err := store.OpenSQLite(ctx, dbPath, store.WithLogger(logger))
 	if err != nil {
@@ -90,7 +102,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		}
 	}()
 
-	srv := server.New(cfg, logger, buildServerOptions(ctx, cfg, localStore, db, logger)...)
+	srv := server.New(cfg, logger, buildServerOptions(ctx, cfg, localStore, db, masterKey, logger)...)
 
 	if err := srv.Run(ctx); err != nil {
 		logger.Error("server exited with error", "error", err)

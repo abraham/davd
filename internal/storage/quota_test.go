@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -167,7 +166,7 @@ func TestReconcileHealsDriftAndReportsNonNFC(t *testing.T) {
 	wrong := int64(999999)
 	qm.ConfigureAccount("user:alice", 0, &wrong)
 
-	report, err := storage.Reconcile(context.Background(), localStore, qm, nil, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	report, err := storage.Reconcile(context.Background(), localStore, qm, nil, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatalf("Reconcile: %v", err)
 	}
@@ -221,7 +220,7 @@ func TestPurgeExpiredDeletedUsers30DayRetention(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(recentHome, "keep.txt"), []byte("stay"), 0o600)
 
 	qm := storage.NewQuotaManager(dataDir, db)
-	purged, err := storage.PurgeExpiredDeletedUsers(ctx, localStore, db, qm, now, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	purged, err := storage.PurgeExpiredDeletedUsers(ctx, localStore, db, qm, now, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatalf("PurgeExpiredDeletedUsers: %v", err)
 	}

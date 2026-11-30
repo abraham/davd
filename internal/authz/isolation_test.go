@@ -38,7 +38,7 @@ func setupMultiUserDAV(t *testing.T) (*dav.Handler, *store.SQLiteStore, *storage
 		pubURL,
 		locks,
 		authz.NewHomeMountResolver(localStore, db),
-		slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		slog.New(slog.DiscardHandler),
 	)
 	return h, db, localStore
 }

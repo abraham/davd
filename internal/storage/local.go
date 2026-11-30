@@ -678,7 +678,7 @@ func (d *filteredDir) statEntries(raw []os.DirEntry) ([]os.DirEntry, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
-	rc, err := d.File.SyscallConn()
+	rc, err := d.SyscallConn()
 	if err != nil {
 		return nil, err
 	}

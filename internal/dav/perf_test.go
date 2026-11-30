@@ -1,7 +1,6 @@
 package dav_test
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"log/slog"
@@ -58,7 +57,7 @@ func TestConcurrentLargeTransfersMemoryFlatness(t *testing.T) {
 	qm := storage.NewQuotaManager(dataDir, nil)
 	locks := dav.NewLockManager()
 	pubURL, _ := url.Parse("https://dav.example.com")
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 
 	davH := dav.NewHandler(pubURL, locks, func(r *http.Request) (*dav.RequestMounts, error) {
 		homeFS, err := localStore.OpenUser("loaduser")
@@ -85,8 +84,7 @@ func TestConcurrentLargeTransfersMemoryFlatness(t *testing.T) {
 		OIDC:           config.OIDCConfig{Issuer: issURL, ClientID: "davd", ClientSecret: "sec"},
 	}, logger, server.WithDAVHandler(davH))
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	go func() { _ = srv.Run(ctx) }()
 
 	deadline := time.Now().Add(3 * time.Second)
@@ -155,7 +153,7 @@ func TestConcurrentLargeTransfersMemoryFlatness(t *testing.T) {
 			n, copyErr := io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
 			if copyErr != nil || resp.StatusCode != http.StatusOK || n != fileSize {
-				errCh <- fmt.Errorf("GET %d = (%d, %d bytes, %v)", idx, resp.StatusCode, n, copyErr)
+				errCh <- fmt.Errorf("GET %d = (%d, %d bytes, %w)", idx, resp.StatusCode, n, copyErr)
 			}
 		}(i)
 	}
@@ -203,7 +201,7 @@ func BenchmarkPutStreaming32MiB(b *testing.B) {
 			Mounts:      []dav.Mount{{Prefix: "/home", RootKey: "user:bench", FS: homeFS}},
 			Close:       homeFS.Close,
 		}, nil
-	}, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	}, slog.New(slog.DiscardHandler))
 
 	const size = 32 << 20
 	b.SetBytes(size)
@@ -253,7 +251,7 @@ func TestPropfind10kP99Latency(t *testing.T) {
 			Mounts:      []dav.Mount{{Prefix: "/home", RootKey: "user:alice", FS: homeFS}},
 			Close:       homeFS.Close,
 		}, nil
-	}, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	}, slog.New(slog.DiscardHandler))
 
 	livePropBody := `<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:"><D:prop>

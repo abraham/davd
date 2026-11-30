@@ -274,7 +274,8 @@ func (ms *MetricsServer) Addr() net.Addr {
 
 // Run binds listenAddr and serves /metrics until ctx is cancelled.
 func (ms *MetricsServer) Run(ctx context.Context) error {
-	ln, err := net.Listen("tcp", ms.addr)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", ms.addr)
 	if err != nil {
 		return fmt.Errorf("listen metrics %q: %w", ms.addr, err)
 	}

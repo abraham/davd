@@ -61,7 +61,7 @@ func TestWebDAVQuotaEarly507FinderHeaderShareChargingAndTransfer(t *testing.T) {
 		pubURL,
 		dav.NewLockManager(),
 		authz.NewMountResolverWithQuota(localStore, db, shares, qm, 100), // 100-byte user default quota
-		slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		slog.New(slog.DiscardHandler),
 	)
 
 	alice := makePrincipal(t, db, "alice", []string{"engineering"}, false, "")
@@ -132,7 +132,7 @@ func TestWebDAVQuotaEarly507FinderHeaderShareChargingAndTransfer(t *testing.T) {
 func TestHTTPRatePerIPAndPerPrincipalRateLimiting(t *testing.T) {
 	pubURL, _ := url.Parse("https://dav.example.com")
 	issURL, _ := url.Parse("https://auth.example.com/")
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 
 	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)

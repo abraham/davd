@@ -676,9 +676,7 @@ func TestConcurrentAtomicWritesReadsAndSymlinkRace(t *testing.T) {
 
 	// Aborting writers that never commit.
 	for range 2 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 25 {
 				u, err := lfs.StageWrite(ctx, "/shared.dat")
 				if err != nil {
@@ -688,14 +686,12 @@ func TestConcurrentAtomicWritesReadsAndSymlinkRace(t *testing.T) {
 				_, _ = u.Write([]byte("CORRUPT-ABORTED-DATA"))
 				_ = u.Close()
 			}
-		}()
+		})
 	}
 
 	// Concurrent readers must ONLY ever see complete, uncorrupted generations.
 	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 50 {
 				rf, err := lfs.OpenRead(ctx, "/shared.dat")
 				if err != nil {
@@ -717,7 +713,7 @@ func TestConcurrentAtomicWritesReadsAndSymlinkRace(t *testing.T) {
 					return
 				}
 			}
-		}()
+		})
 	}
 
 	wg.Wait()

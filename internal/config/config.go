@@ -107,6 +107,7 @@ type rawShareConfig struct {
 
 // Load reads, strictly decodes, and validates a YAML configuration file.
 func Load(path string) (*Config, error) {
+	//nolint:gosec // path is the explicit YAML configuration file path
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read config %q: %w", path, err)
@@ -359,8 +360,8 @@ func parseHTTPSURL(field, raw string, allowPath bool) (*url.URL, error) {
 
 // ParseListen parses a listen specification into ("tcp", host:port) or ("unix", socketPath).
 func ParseListen(listen string) (network, addr string, err error) {
-	if strings.HasPrefix(listen, "unix:") {
-		sockPath := strings.TrimPrefix(listen, "unix:")
+	if after, ok := strings.CutPrefix(listen, "unix:"); ok {
+		sockPath := after
 		if strings.TrimSpace(sockPath) == "" {
 			return "", "", fmt.Errorf("unix socket path must not be empty")
 		}

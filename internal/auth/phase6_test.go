@@ -280,7 +280,7 @@ func TestScopedAppPasswordSegmentBoundaryAndFilteredAncestors(t *testing.T) {
 
 	pubURL, _ := url.Parse("https://dav.example.com")
 	issURL, _ := url.Parse("https://auth.example.com/")
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 	davH := dav.NewHandler(pubURL, dav.NewLockManager(), authz.NewHomeMountResolver(localStore, st), logger)
 	protected := auth.Middleware(pubURL, nil, appSvc, logger)(davH)
 
@@ -351,7 +351,7 @@ func TestAuthFailureRateLimitingDoesNotCountProbesOrLockOtherTokens(t *testing.T
 
 	limiter := auth.NewAuthFailureLimiterWithLimits(5, 3, time.Minute, func() time.Time { return now })
 	pubURL, _ := url.Parse("https://dav.example.com")
-	mw := auth.Middleware(pubURL, nil, appSvc, slog.New(slog.NewJSONHandler(io.Discard, nil)), auth.WithAuthFailureLimiter(limiter))
+	mw := auth.Middleware(pubURL, nil, appSvc, slog.New(slog.DiscardHandler), auth.WithAuthFailureLimiter(limiter))
 	handler := server.TrustedProxy([]netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})(mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})))
@@ -425,7 +425,7 @@ func forgeWrongSecretSameKeyID(t *testing.T, keyID string) string {
 func crc32IEEE(s string) uint32 {
 	// Standard IEEE polynomial 0xedb88320
 	var crc uint32 = 0xffffffff
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		crc ^= uint32(s[i])
 		for range 8 {
 			if crc&1 != 0 {
@@ -540,7 +540,7 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 	_, _ = localStore.Init()
 	st := openTestStore(t)
 	mk, _, _ := auth.LoadOrCreateMasterKey(dataDir)
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 
 	var clockMu sync.Mutex
 	curTime := time.Now().UTC().Truncate(time.Second)

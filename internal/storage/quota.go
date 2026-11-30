@@ -209,6 +209,7 @@ func (m *QuotaManager) checkDiskFloor(extraBytes int64) error {
 	}
 	avail, total, err := m.diskSpace(m.dataDir)
 	if err != nil || total == 0 {
+		//nolint:nilerr // fail open if statfs is unsupported on the underlying filesystem
 		return nil
 	}
 	floor := total / (100 / MinFreeSpacePercent)

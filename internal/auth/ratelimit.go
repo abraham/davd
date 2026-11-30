@@ -26,15 +26,15 @@ const (
 
 // PrincipalRateLimit returns a go-chi/httprate middleware limiting authenticated requests per principal UserID.
 func PrincipalRateLimit(requestsPerWindow int, window time.Duration) func(http.Handler) http.Handler {
-	return httprate.Limit(
+	return httprate.LimitBy(
 		requestsPerWindow,
 		window,
-		httprate.WithKeyFuncs(func(r *http.Request) (string, error) {
+		func(r *http.Request) (string, error) {
 			if p, ok := authz.PrincipalFromContext(r.Context()); ok && p.UserID != "" {
 				return p.UserID, nil
 			}
 			return "anonymous", nil
-		}),
+		},
 	)
 }
 

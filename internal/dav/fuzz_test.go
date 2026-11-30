@@ -36,7 +36,7 @@ func FuzzDestinationValidation(f *testing.F) {
 			t.Fatalf("rewritten Destination %q escaped /dav prefix", rewritten)
 		}
 		if u, err := url.Parse(rewritten); err == nil {
-			for _, seg := range strings.Split(u.Path, "/") {
+			for seg := range strings.SplitSeq(u.Path, "/") {
 				if seg == ".." || seg == ".davd-tmp" {
 					t.Fatalf("rewritten Destination %q contains forbidden segment %q", rewritten, seg)
 				}

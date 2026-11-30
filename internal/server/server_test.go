@@ -67,7 +67,7 @@ func waitForAddr(t *testing.T, srv *server.Server) net.Addr {
 func TestHealthzAndReadyz(t *testing.T) {
 	dataDir := t.TempDir()
 	cfg := testConfig(t, "127.0.0.1:0", dataDir)
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 
 	srv := server.New(cfg, logger,
 		server.WithReadyCheck("data_dir", server.DirWritableCheck(dataDir)),
@@ -108,7 +108,7 @@ func TestHealthzAndReadyz(t *testing.T) {
 
 func TestGracefulShutdownDrainsInFlightRequests(t *testing.T) {
 	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 
 	started := make(chan struct{})
 	release := make(chan struct{})
@@ -186,6 +186,7 @@ func TestGracefulShutdownDrainsInFlightRequests(t *testing.T) {
 
 func TestUnixSocketListenerAndCleanup(t *testing.T) {
 	// Use /tmp directly because macOS t.TempDir paths can approach the 104-byte Unix socket limit.
+	//nolint:usetesting // t.TempDir() path can exceed macOS 104-byte Unix socket sun_path limit
 	tmpDir, err := os.MkdirTemp("", "davd-sock-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)
@@ -206,7 +207,7 @@ func TestUnixSocketListenerAndCleanup(t *testing.T) {
 
 	cfg := testConfig(t, "unix:"+sockPath, t.TempDir())
 	cfg.TrustedProxies = nil // Verify Unix peers are trusted even with no TCP CIDRs.
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 
 	var gotInfo server.ClientInfo
 	srv := server.New(cfg, logger,
@@ -265,7 +266,7 @@ func TestUnixListenRefusesToRemoveRegularFile(t *testing.T) {
 	}
 
 	cfg := testConfig(t, "unix:"+regularFile, t.TempDir())
-	srv := server.New(cfg, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	srv := server.New(cfg, slog.New(slog.DiscardHandler))
 
 	err := srv.Run(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "not a socket") {
@@ -361,7 +362,7 @@ func (r *readerFromRecorder) Flush() {
 
 func TestMiddlewarePreservesReaderFromAndFlusher(t *testing.T) {
 	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 
 	// Create a real file to pass through io.Copy / http.ServeContent.
 	fPath := filepath.Join(t.TempDir(), "sample.bin")
@@ -412,7 +413,7 @@ func TestMiddlewarePreservesReaderFromAndFlusher(t *testing.T) {
 
 func TestBodyInactivityDeadlineTimesOutStalledUpload(t *testing.T) {
 	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 
 	readErrCh := make(chan error, 1)
 	srv := server.New(cfg, logger,
@@ -428,8 +429,7 @@ func TestBodyInactivityDeadlineTimesOutStalledUpload(t *testing.T) {
 		})),
 	)
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	ctx := t.Context()
 	go func() { _ = srv.Run(ctx) }()
 	addr := waitForAddr(t, srv)
 
@@ -490,7 +490,7 @@ func TestRecovererCatchesPanics(t *testing.T) {
 
 func TestRouterPassesAllWebDAVMethodsToMount(t *testing.T) {
 	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 
 	var seen string
 	srv := server.New(cfg, logger,

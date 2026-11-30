@@ -20,8 +20,8 @@ const (
 
 	hkdfLabelCookieHash        = "davd-v1-cookie-hash"
 	hkdfLabelCookieBlock       = "davd-v1-cookie-block"
-	hkdfLabelAppPasswordPepper = "davd-v1-app-password-pepper"
-	hkdfLabelRefreshTokenEnc   = "davd-v1-refresh-token-enc"
+	hkdfLabelAppPasswordPepper = "davd-v1-app-password-pepper" //nolint:gosec // HKDF domain separation label, not a secret
+	hkdfLabelRefreshTokenEnc   = "davd-v1-refresh-token-enc"   //nolint:gosec // HKDF domain separation label, not a secret
 )
 
 // MasterKey holds the derived cryptographic subkeys for davd.
@@ -70,6 +70,7 @@ func DeriveMasterKey(raw []byte) (*MasterKey, error) {
 // 256-bit key (mode 0600) on first start (§7).
 func LoadOrCreateMasterKey(dataDir string) (*MasterKey, bool, error) {
 	keyPath := filepath.Join(dataDir, MasterKeyFilename)
+	//nolint:gosec // keyPath is joined from configured dataDir and fixed MasterKeyFilename
 	raw, err := os.ReadFile(keyPath)
 	if err == nil {
 		mk, err := DeriveMasterKey(raw)
@@ -132,6 +133,7 @@ func writeNewMasterKey(dataDir, keyPath string) (*MasterKey, error) {
 	cleanup = false
 
 	// Best-effort parent directory fsync.
+	//nolint:gosec // dataDir is the configured storage root directory
 	if dir, err := os.Open(dataDir); err == nil {
 		_ = dir.Sync()
 		_ = dir.Close()

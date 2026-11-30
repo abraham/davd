@@ -160,6 +160,7 @@ func OpenSQLite(ctx context.Context, dbPath string, opts ...Option) (*SQLiteStor
 		doneCh:     make(chan struct{}),
 	}
 
+	//nolint:gosec // background flusher outlives startup ctx and is stopped via stopCh/doneCh in Close
 	go s.flushLoop(cfg.flushInterval)
 
 	return s, nil
@@ -717,76 +718,53 @@ func (s *SQLiteStore) FlushCounters(ctx context.Context) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if len(userSeen) > 0 {
-		stmt, err := tx.PrepareContext(ctx, `UPDATE users SET last_seen_at = MAX(last_seen_at, ?) WHERE id = ?`)
-		if err != nil {
-			s.requeueCounters(userSeen, tokenUsed, userBytes, shareBytes)
-			return err
-		}
-		for id, ts := range userSeen {
-			if _, err := stmt.ExecContext(ctx, ts, id); err != nil {
-				_ = stmt.Close()
-				s.requeueCounters(userSeen, tokenUsed, userBytes, shareBytes)
-				return err
-			}
-		}
-		_ = stmt.Close()
+	if err := execCounterBatch(ctx, tx, `UPDATE users SET last_seen_at = MAX(last_seen_at, ?) WHERE id = ?`, userSeen, true); err != nil {
+		s.requeueCounters(userSeen, tokenUsed, userBytes, shareBytes)
+		return err
 	}
-
-	if len(tokenUsed) > 0 {
-		stmt, err := tx.PrepareContext(ctx, `UPDATE app_tokens SET last_used_at = MAX(COALESCE(last_used_at, 0), ?) WHERE key_id = ?`)
-		if err != nil {
-			s.requeueCounters(userSeen, tokenUsed, userBytes, shareBytes)
-			return err
-		}
-		for keyID, ts := range tokenUsed {
-			if _, err := stmt.ExecContext(ctx, ts, keyID); err != nil {
-				_ = stmt.Close()
-				s.requeueCounters(userSeen, tokenUsed, userBytes, shareBytes)
-				return err
-			}
-		}
-		_ = stmt.Close()
+	if err := execCounterBatch(ctx, tx, `UPDATE app_tokens SET last_used_at = MAX(COALESCE(last_used_at, 0), ?) WHERE key_id = ?`, tokenUsed, true); err != nil {
+		s.requeueCounters(userSeen, tokenUsed, userBytes, shareBytes)
+		return err
 	}
-
-	if len(userBytes) > 0 {
-		stmt, err := tx.PrepareContext(ctx, `UPDATE users SET used_bytes = ? WHERE id = ?`)
-		if err != nil {
-			s.requeueCounters(userSeen, tokenUsed, userBytes, shareBytes)
-			return err
-		}
-		for id, used := range userBytes {
-			if _, err := stmt.ExecContext(ctx, used, id); err != nil {
-				_ = stmt.Close()
-				s.requeueCounters(userSeen, tokenUsed, userBytes, shareBytes)
-				return err
-			}
-		}
-		_ = stmt.Close()
+	if err := execCounterBatch(ctx, tx, `UPDATE users SET used_bytes = ? WHERE id = ?`, userBytes, true); err != nil {
+		s.requeueCounters(userSeen, tokenUsed, userBytes, shareBytes)
+		return err
 	}
-
-	if len(shareBytes) > 0 {
-		stmt, err := tx.PrepareContext(ctx, `
-			INSERT INTO shares (name, used_bytes) VALUES (?, ?)
-			ON CONFLICT(name) DO UPDATE SET used_bytes = excluded.used_bytes
-		`)
-		if err != nil {
-			s.requeueCounters(userSeen, tokenUsed, userBytes, shareBytes)
-			return err
-		}
-		for name, used := range shareBytes {
-			if _, err := stmt.ExecContext(ctx, name, used); err != nil {
-				_ = stmt.Close()
-				s.requeueCounters(userSeen, tokenUsed, userBytes, shareBytes)
-				return err
-			}
-		}
-		_ = stmt.Close()
+	if err := execCounterBatch(ctx, tx, `
+		INSERT INTO shares (name, used_bytes) VALUES (?, ?)
+		ON CONFLICT(name) DO UPDATE SET used_bytes = excluded.used_bytes
+	`, shareBytes, false); err != nil {
+		s.requeueCounters(userSeen, tokenUsed, userBytes, shareBytes)
+		return err
 	}
 
 	if err := tx.Commit(); err != nil {
 		s.requeueCounters(userSeen, tokenUsed, userBytes, shareBytes)
 		return fmt.Errorf("commit flush counters: %w", err)
+	}
+	return nil
+}
+
+func execCounterBatch(ctx context.Context, tx *sql.Tx, query string, entries map[string]int64, valFirst bool) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, query)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+
+	for k, v := range entries {
+		if valFirst {
+			if _, err := stmt.ExecContext(ctx, v, k); err != nil {
+				return err
+			}
+		} else {
+			if _, err := stmt.ExecContext(ctx, k, v); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

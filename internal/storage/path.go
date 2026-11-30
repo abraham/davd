@@ -56,7 +56,7 @@ func cleanRelPath(name string) (string, error) {
 }
 
 func hasTraversalSegment(p string) bool {
-	for _, seg := range strings.Split(p, "/") {
+	for seg := range strings.SplitSeq(p, "/") {
 		if seg == ".." {
 			return true
 		}

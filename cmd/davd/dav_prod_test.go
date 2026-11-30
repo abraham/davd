@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -155,7 +154,7 @@ func TestBuildServerRuntimeFailsOnQuotaPreloadErrors(t *testing.T) {
 
 	pubURL, _ := url.Parse("https://dav.example.com")
 	issURL, _ := url.Parse("https://auth.example.com/application/o/davd/")
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 
 	sentinelList := errors.New("db users read failed")
 	sentinelShare := errors.New("db share init failed")

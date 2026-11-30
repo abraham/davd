@@ -1,0 +1,94 @@
+version: "2"
+
+run:
+  timeout: 5m
+  tests: true
+
+issues:
+  max-issues-per-linter: 0
+  max-same-issues: 50
+
+linters:
+  enable:
+    # Correctness
+    - govet
+    - staticcheck
+    - unused
+    - errcheck
+    - errorlint
+    - nilerr
+    - copyloopvar
+    - durationcheck
+    - ineffassign
+    - unconvert
+
+    # Security & resource lifecycle
+    - gosec
+    - bidichk
+    - bodyclose
+    - noctx
+    - containedctx
+    - fatcontext
+    - sqlclosecheck
+    - rowserrcheck
+
+    # Code quality & logging
+    - gocritic
+    - revive
+    - misspell
+    - predeclared
+    - sloglint
+    - loggercheck
+    - nolintlint
+
+    # Testing & modernization
+    - thelper
+    - usetesting
+    - modernize
+    - intrange
+    - usestdlibvars
+
+  settings:
+    errcheck:
+      check-type-assertions: false
+      exclude-functions:
+        - (io.Closer).Close
+        - (*os.File).Close
+        - (*os.Root).Close
+        - (*database/sql.Rows).Close
+        - (*database/sql.Stmt).Close
+        - (*database/sql.Tx).Rollback
+        - (net.Listener).Close
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+    gosec:
+      excludes:
+        - G104 # covered by errcheck with explicit exclude-functions
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    revive:
+      rules:
+        - name: exported
+          disabled: true
+
+  exclusions:
+    paths:
+      - ^\.agents/
+      - ^internal/dav/webdav/
+    rules:
+      - path: _test\.go$
+        linters:
+          - errcheck
+          - gosec
+          - noctx
+          - bodyclose
+
+formatters:
+  enable:
+    - gofmt
+  exclusions:
+    paths:
+      - ^\.agents/
+      - ^internal/dav/webdav/

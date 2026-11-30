@@ -452,8 +452,10 @@ func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdou
 	// Copy davd.key if present (mode 0600).
 	srcKey := filepath.Join(cfg.DataDir, auth.MasterKeyFilename)
 	keyBackedUp := false
+	//nolint:gosec // srcKey is joined from validated cfg.DataDir and fixed MasterKeyFilename
 	if keyBytes, err := os.ReadFile(srcKey); err == nil {
 		destKey := filepath.Join(destDir, auth.MasterKeyFilename)
+		//nolint:gosec // destDir is an explicit CLI backup destination argument
 		if err := os.WriteFile(destKey, keyBytes, 0o600); err != nil {
 			fmt.Fprintf(stderr, "copy master key: %v\n", err)
 			return 1

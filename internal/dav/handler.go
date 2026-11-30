@@ -181,7 +181,7 @@ func validateRawPath(p string) error {
 	if strings.ContainsRune(p, 0) {
 		return storage.ErrInvalidPath
 	}
-	for _, seg := range strings.Split(p, "/") {
+	for seg := range strings.SplitSeq(p, "/") {
 		if seg == ".." {
 			return storage.ErrPathTraversal
 		}

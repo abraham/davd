@@ -99,7 +99,7 @@ func NormalizeTokenPathPrefix(raw string) (string, error) {
 		return "", &appPasswordInputError{msg: "path_prefix must not contain NUL bytes"}
 	}
 	nfc := storage.NormalizePath(trimmed)
-	for _, seg := range strings.Split(nfc, "/") {
+	for seg := range strings.SplitSeq(nfc, "/") {
 		if seg == ".." {
 			return "", &appPasswordInputError{msg: "path_prefix must not contain traversal segments"}
 		}
@@ -371,9 +371,12 @@ func encodeBase62Uint64(v uint64, width int) string {
 }
 
 func isBase62(s string) bool {
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+		isDigit := c >= '0' && c <= '9'
+		isUpper := c >= 'A' && c <= 'Z'
+		isLower := c >= 'a' && c <= 'z'
+		if !isDigit && !isUpper && !isLower {
 			return false
 		}
 	}

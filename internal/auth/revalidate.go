@@ -308,8 +308,7 @@ func (r *Revalidator) fetchGroups(ctx context.Context, accessToken, expectedSub 
 }
 
 func isInvalidGrant(err error) bool {
-	var rErr *oauth2.RetrieveError
-	if errors.As(err, &rErr) {
+	if rErr, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
 		if strings.EqualFold(rErr.ErrorCode, "invalid_grant") {
 			return true
 		}

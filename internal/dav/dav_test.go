@@ -74,7 +74,7 @@ func setupDAVEnv(t *testing.T, opts ...dav.HandlerOption) (*dav.Handler, *storag
 		}, nil
 	}
 
-	h := dav.NewHandler(pubURL, locks, resolver, slog.New(slog.NewJSONHandler(io.Discard, nil)), opts...)
+	h := dav.NewHandler(pubURL, locks, resolver, slog.New(slog.DiscardHandler), opts...)
 	return h, store, locks
 }
 
@@ -543,7 +543,7 @@ func TestGetPreservesSendfileThroughFullServerMiddleware(t *testing.T) {
 		},
 	}
 
-	srv := server.New(cfg, slog.New(slog.NewJSONHandler(io.Discard, nil)),
+	srv := server.New(cfg, slog.New(slog.DiscardHandler),
 		server.WithDAVHandler(davHandler),
 	)
 
@@ -610,7 +610,7 @@ func BenchmarkPropfind10kDepth1(b *testing.B) {
 			Close:       homeFS.Close,
 		}, nil
 	}
-	h := dav.NewHandler(pubURL, locks, resolver, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	h := dav.NewHandler(pubURL, locks, resolver, slog.New(slog.DiscardHandler))
 
 	livePropBody := `<?xml version="1.0" encoding="utf-8"?>
 <D:propfind xmlns:D="DAV:"><D:prop>

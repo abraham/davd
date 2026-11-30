@@ -10,7 +10,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -46,8 +45,8 @@ type mockOIDCProvider struct {
 	badJWKSURL    string
 }
 
-func newMockOIDCProvider(t testing.TB) *mockOIDCProvider {
-	t.Helper()
+func newMockOIDCProvider(tb testing.TB) *mockOIDCProvider {
+	tb.Helper()
 	m := &mockOIDCProvider{}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
@@ -83,7 +82,7 @@ func newMockOIDCProvider(t testing.TB) *mockOIDCProvider {
 	})
 
 	m.srv = httptest.NewTLSServer(mux)
-	t.Cleanup(m.srv.Close)
+	tb.Cleanup(m.srv.Close)
 	return m
 }
 
@@ -99,11 +98,11 @@ func (m *mockOIDCProvider) setUserInfo(resp map[string]any) {
 	m.mu.Unlock()
 }
 
-func genRSAKey(t testing.TB, kid string) (*rsa.PrivateKey, jose.JSONWebKey) {
-	t.Helper()
+func genRSAKey(tb testing.TB, kid string) (*rsa.PrivateKey, jose.JSONWebKey) {
+	tb.Helper()
 	priv, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
-		t.Fatalf("rsa.GenerateKey: %v", err)
+		tb.Fatalf("rsa.GenerateKey: %v", err)
 	}
 	pub := jose.JSONWebKey{Key: &priv.PublicKey, KeyID: kid, Algorithm: string(jose.RS256), Use: "sig"}
 	return priv, pub
@@ -129,27 +128,27 @@ func genEd25519Key(t *testing.T, kid string) (ed25519.PrivateKey, jose.JSONWebKe
 	return priv, pub
 }
 
-func signJWT(t testing.TB, alg jose.SignatureAlgorithm, key any, kid, typ string, claims map[string]any) string {
-	t.Helper()
+func signJWT(tb testing.TB, alg jose.SignatureAlgorithm, key any, kid, typ string, claims map[string]any) string {
+	tb.Helper()
 	opts := (&jose.SignerOptions{}).WithHeader(jose.HeaderKey("kid"), kid)
 	if typ != "" {
 		opts = opts.WithType(jose.ContentType(typ))
 	}
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: alg, Key: key}, opts)
 	if err != nil {
-		t.Fatalf("jose.NewSigner(%s): %v", alg, err)
+		tb.Fatalf("jose.NewSigner(%s): %v", alg, err)
 	}
 	payload, err := json.Marshal(claims)
 	if err != nil {
-		t.Fatalf("marshal claims: %v", err)
+		tb.Fatalf("marshal claims: %v", err)
 	}
 	obj, err := signer.Sign(payload)
 	if err != nil {
-		t.Fatalf("sign: %v", err)
+		tb.Fatalf("sign: %v", err)
 	}
 	compact, err := obj.CompactSerialize()
 	if err != nil {
-		t.Fatalf("compact: %v", err)
+		tb.Fatalf("compact: %v", err)
 	}
 	return compact
 }
@@ -162,13 +161,13 @@ func makeUnsignedAlgNoneJWT(t *testing.T, claims map[string]any) string {
 	return hdr + "." + payload + "."
 }
 
-func openTestStore(t testing.TB) *store.SQLiteStore {
-	t.Helper()
-	st, err := store.OpenSQLite(context.Background(), filepath.Join(t.TempDir(), "davd.db"))
+func openTestStore(tb testing.TB) *store.SQLiteStore {
+	tb.Helper()
+	st, err := store.OpenSQLite(tb.Context(), filepath.Join(tb.TempDir(), "davd.db"))
 	if err != nil {
-		t.Fatalf("OpenSQLite: %v", err)
+		tb.Fatalf("OpenSQLite: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	tb.Cleanup(func() { _ = st.Close() })
 	return st
 }
 
@@ -185,7 +184,7 @@ func TestJWTValidationMatrix(t *testing.T) {
 	now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.NewJSONHandler(io.Discard, nil)), auth.WithClock(clock))
+	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.DiscardHandler), auth.WithClock(clock))
 	if err := oidcSvc.Init(context.Background()); err != nil {
 		t.Fatalf("OIDCService.Init: %v", err)
 	}
@@ -343,7 +342,7 @@ func TestJWKSForgedKidRateLimitedAndKeyRotation(t *testing.T) {
 		return curTime
 	}
 
-	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.NewJSONHandler(io.Discard, nil)), auth.WithClock(clock))
+	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.DiscardHandler), auth.WithClock(clock))
 	if err := oidcSvc.Init(context.Background()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -422,7 +421,7 @@ func TestUserInfoFallbackCachedAndDisabledUserRejected(t *testing.T) {
 	now := time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return now }
 
-	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.NewJSONHandler(io.Discard, nil)), auth.WithClock(clock))
+	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.DiscardHandler), auth.WithClock(clock))
 	if err := oidcSvc.Init(context.Background()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -473,7 +472,7 @@ func TestOIDCReadinessAndHTTPSDiscoveryEnforcement(t *testing.T) {
 	// Non-HTTPS jwks_uri must be rejected.
 	badIDP := newMockOIDCProvider(t)
 	badIDP.badJWKSURL = "http://insecure.example.com/jwks"
-	badSvc := auth.NewOIDCService(badIDP.srv.URL, badIDP.srv.Client(), slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	badSvc := auth.NewOIDCService(badIDP.srv.URL, badIDP.srv.Client(), slog.New(slog.DiscardHandler))
 	if err := badSvc.Init(context.Background()); err == nil || !strings.Contains(err.Error(), "https") {
 		t.Fatalf("expected https error for http jwks_uri, got %v", err)
 	}
@@ -485,7 +484,7 @@ func TestOIDCReadinessAndHTTPSDiscoveryEnforcement(t *testing.T) {
 	idp := newMockOIDCProvider(t)
 	_, pub := genRSAKey(t, "k1")
 	idp.setKeys(pub)
-	svc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	svc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.DiscardHandler))
 	if err := svc.Init(context.Background()); err != nil {
 		t.Fatalf("Init: %v", err)
 	}
@@ -509,7 +508,7 @@ func TestMiddlewareChallengesRFC9728MetadataAndEndToEndBearerDAV(t *testing.T) {
 		t.Fatalf("LocalStore.Init: %v", err)
 	}
 	db := openTestStore(t)
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 
 	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), logger)
 	if err := oidcSvc.Init(context.Background()); err != nil {
@@ -626,7 +625,7 @@ func BenchmarkBearerAuthenticateCached(b *testing.B) {
 	priv, pub := genRSAKey(b, "k1")
 	idp.setKeys(pub)
 
-	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.NewJSONHandler(io.Discard, nil)))
+	oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.DiscardHandler))
 	if err := oidcSvc.Init(context.Background()); err != nil {
 		b.Fatalf("Init: %v", err)
 	}

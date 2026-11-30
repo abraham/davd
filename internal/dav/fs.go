@@ -60,8 +60,8 @@ func NewScopedCompositeFS(mounts []Mount, pathPrefix string, quotaMgr *storage.Q
 	for i, m := range mounts {
 		m.Prefix = cleanMountPath(m.Prefix)
 		cleaned[i] = m
-		if strings.HasPrefix(m.Prefix, "/shared/") {
-			name := strings.TrimPrefix(m.Prefix, "/shared/")
+		if after, ok := strings.CutPrefix(m.Prefix, "/shared/"); ok {
+			name := after
 			if name != "" && !strings.Contains(name, "/") {
 				shareNames = append(shareNames, name)
 			}

@@ -84,11 +84,11 @@ func (fi *FileInfo) AppendETag(dst []byte) []byte {
 	if sfi, ok := fi.FileInfo.(*statFileInfo); ok {
 		return sfi.AppendETag(dst)
 	}
-	if st, ok := fi.FileInfo.Sys().(*syscall.Stat_t); ok && st != nil {
-		return appendInodeETag(dst, st.Ino, fi.FileInfo.Size(), fi.FileInfo.ModTime().UnixNano())
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && st != nil {
+		return appendInodeETag(dst, st.Ino, fi.Size(), fi.FileInfo.ModTime().UnixNano())
 	}
 	dst = append(dst, '"')
-	dst = strconv.AppendInt(dst, fi.FileInfo.Size(), 16)
+	dst = strconv.AppendInt(dst, fi.Size(), 16)
 	dst = append(dst, '-')
 	dst = strconv.AppendInt(dst, fi.FileInfo.ModTime().UnixNano(), 16)
 	return append(dst, '"')
@@ -107,7 +107,7 @@ func appendInodeETag(dst []byte, ino uint64, size, mtimeNS int64) []byte {
 // ContentType returns an extension-based MIME type for regular files, falling back to
 // application/octet-stream without sniffing contents. Directories return ErrNotImplemented.
 func (fi *FileInfo) ContentType(context.Context) (string, error) {
-	if fi.FileInfo.IsDir() {
+	if fi.IsDir() {
 		return "", ErrNotImplemented
 	}
 	return contentTypeForName(fi.Name()), nil
@@ -129,7 +129,7 @@ func contentTypeForName(name string) string {
 }
 
 func lowerASCII(s string) string {
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if s[i] >= 'A' && s[i] <= 'Z' {
 			return strings.ToLower(s)
 		}

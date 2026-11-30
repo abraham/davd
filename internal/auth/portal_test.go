@@ -7,7 +7,6 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -59,7 +58,7 @@ func TestPortalTokenMutationsRejectDisabledOrDeletedUser(t *testing.T) {
 			t.Fatalf("EnsureUser: %v", err)
 		}
 
-		logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+		logger := slog.New(slog.DiscardHandler)
 		oidcSvc := NewOIDCService(issuer, nil, logger)
 		appSvc := NewAppPasswordService(st, mk, "", WithAppPasswordClock(clock))
 		portal, err := NewPortalHandler(PortalConfig{
@@ -329,7 +328,7 @@ func TestPortalCallbackFailsClosedWhenUserInfoFails(t *testing.T) {
 		t.Fatalf("UpdateUserIdentity: %v", err)
 	}
 
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 	oidcSvc := NewOIDCService(idpSrv.URL, idpSrv.Client(), logger)
 	if err := oidcSvc.Init(t.Context()); err != nil {
 		t.Fatalf("OIDCService.Init: %v", err)
@@ -455,7 +454,7 @@ func TestPortalMintBodyLimitAndErrorRedaction(t *testing.T) {
 		createErr: errors.New(internalErrText),
 	}
 
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 	oidcSvc := NewOIDCService(issuer, nil, logger)
 	appSvc := NewAppPasswordService(wrappedStore, mk, "", WithAppPasswordClock(clock))
 	portal, err := NewPortalHandler(PortalConfig{
@@ -569,7 +568,7 @@ func TestNewPortalHandlerRejectsInvalidCSRFOrigin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadOrCreateMasterKey: %v", err)
 	}
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 
 	if _, err := NewPortalHandler(PortalConfig{
 		MasterKey:    mk,
@@ -621,7 +620,7 @@ func TestPortalMintRevokesTokenWhenFlashCookieEncodingFails(t *testing.T) {
 		t.Fatalf("EnsureUser: %v", err)
 	}
 
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 	oidcSvc := NewOIDCService(issuer, nil, logger)
 	appSvc := NewAppPasswordService(st, mk, "", WithAppPasswordClock(clock))
 	portal, err := NewPortalHandler(PortalConfig{

@@ -33,7 +33,7 @@ func TestMetricsIsolatedOnSeparateListenerAndBoundedCardinality(t *testing.T) {
 		QuotaSnapshot: qm.Snapshot,
 	})
 
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
+	logger := slog.New(slog.DiscardHandler)
 	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
 	srv := server.New(cfg, logger,
 		server.WithMetrics(metrics),

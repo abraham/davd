@@ -170,16 +170,16 @@ func New(cfg *config.Config, logger *slog.Logger, opts ...Option) *Server {
 
 	var ipLimiter func(http.Handler) http.Handler
 	if s.ipRateLimit > 0 && s.ipRateWindow > 0 {
-		ipLimiter = httprate.Limit(
+		ipLimiter = httprate.LimitBy(
 			s.ipRateLimit,
 			s.ipRateWindow,
-			httprate.WithKeyFuncs(func(r *http.Request) (string, error) {
+			func(r *http.Request) (string, error) {
 				ci := ClientInfoFromContext(r.Context())
 				if ci.IP.IsValid() {
 					return ci.IP.String(), nil
 				}
 				return "unix", nil
-			}),
+			},
 		)
 	}
 
@@ -239,7 +239,7 @@ func (s *Server) Addr() net.Addr {
 // Run opens the configured TCP or Unix listener, serves HTTP/1.1 requests until
 // ctx is cancelled or the server fails, and performs a graceful drain shutdown.
 func (s *Server) Run(ctx context.Context) error {
-	ln, cleanup, err := listen(s.cfg.ListenNetwork, s.cfg.ListenAddress)
+	ln, cleanup, err := listen(ctx, s.cfg.ListenNetwork, s.cfg.ListenAddress)
 	if err != nil {
 		return err
 	}
@@ -339,7 +339,7 @@ func DirWritableCheck(dir string) func(ctx context.Context) error {
 	}
 }
 
-func listen(network, addr string) (net.Listener, func(), error) {
+func listen(ctx context.Context, network, addr string) (net.Listener, func(), error) {
 	if network == "unix" {
 		if fi, err := os.Lstat(addr); err == nil {
 			if fi.Mode()&os.ModeSocket == 0 {
@@ -353,7 +353,8 @@ func listen(network, addr string) (net.Listener, func(), error) {
 		}
 	}
 
-	ln, err := net.Listen(network, addr)
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, network, addr)
 	if err != nil {
 		return nil, nil, fmt.Errorf("listen %s %q: %w", network, addr, err)
 	}

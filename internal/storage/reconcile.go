@@ -134,7 +134,7 @@ func scanRootUsage(ctx context.Context, rootDir, displayPrefix string) (total in
 	if err != nil {
 		return 0, nil, err
 	}
-	defer lfs.Close()
+	defer func() { _ = lfs.Close() }()
 
 	var walk func(rel string) error
 	walk = func(rel string) error {

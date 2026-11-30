@@ -12,7 +12,7 @@ const (
 	EventPortalLogin               = "portal_login"
 	EventLoginProviderError        = "login_provider_error"
 	EventLoginExchangeFailed       = "login_exchange_failed"
-	EventLoginIDTokenInvalid       = "login_id_token_invalid"
+	EventLoginIDTokenInvalid       = "login_id_token_invalid" //nolint:gosec // audit event name constant, not a credential
 	EventLoginNonceMismatch        = "login_nonce_mismatch"
 	EventLoginUserInfoFailed       = "login_userinfo_failed"
 	EventLoginGroupDenied          = "login_group_denied"
@@ -29,7 +29,7 @@ const (
 	EventAdminUserDelete           = "admin_user_delete"
 	EventUserPurged                = "user_purged"
 	EventAdminQuotaSet             = "admin_quota_set"
-	EventAdminTokenRevoke          = "admin_token_revoke"
+	EventAdminTokenRevoke          = "admin_token_revoke" //nolint:gosec // audit event name constant, not a credential
 	EventAdminReconcile            = "admin_reconcile"
 	EventAdminBackup               = "admin_backup"
 	EventAdminRotateKey            = "admin_rotate_key"

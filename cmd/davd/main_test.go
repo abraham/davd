@@ -103,6 +103,7 @@ func TestServeMinimalConfigAndHealthcheckTCP(t *testing.T) {
 }
 
 func TestHealthcheckUnixSocket(t *testing.T) {
+	//nolint:usetesting // t.TempDir() path can exceed macOS 104-byte Unix socket sun_path limit
 	tmpDir, err := os.MkdirTemp("", "davd-hc-*")
 	if err != nil {
 		t.Fatalf("MkdirTemp: %v", err)

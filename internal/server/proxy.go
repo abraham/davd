@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 )
 
@@ -145,8 +146,8 @@ func resolveXFF(headers []string, trusted []netip.Prefix, fallback netip.Addr) n
 	}
 
 	var lastValid netip.Addr
-	for i := len(tokens) - 1; i >= 0; i-- {
-		tok := strings.TrimSpace(tokens[i])
+	for _, token := range slices.Backward(tokens) {
+		tok := strings.TrimSpace(token)
 		addr, err := netip.ParseAddr(tok)
 		if err != nil {
 			break

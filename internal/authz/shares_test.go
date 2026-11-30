@@ -2,7 +2,6 @@ package authz_test
 
 import (
 	"context"
-	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -43,7 +42,7 @@ func setupSharedSpacesDAV(t *testing.T, shares []config.ShareConfig) (*dav.Handl
 		pubURL,
 		locks,
 		authz.NewMountResolver(localStore, db, shares),
-		slog.New(slog.NewJSONHandler(io.Discard, nil)),
+		slog.New(slog.DiscardHandler),
 	)
 	return h, db, localStore
 }

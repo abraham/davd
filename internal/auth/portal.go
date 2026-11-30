@@ -435,8 +435,20 @@ func (p *PortalHandler) handleAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	u, err := p.store.GetUser(r.Context(), sess.UserID)
-	if err != nil || u.Disabled || u.DeletedAt != nil {
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			p.clearCookie(w, sessionCookieName)
+			p.clearCookie(w, flashCookieName)
+			_ = ui.RenderAccount(w, ui.AccountPageData{Authenticated: false})
+			return
+		}
+		p.logger.ErrorContext(r.Context(), "lookup portal session user failed", "user_id", sess.UserID, "error", err)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+	if u.Disabled || u.DeletedAt != nil {
 		p.clearCookie(w, sessionCookieName)
+		p.clearCookie(w, flashCookieName)
 		_ = ui.RenderAccount(w, ui.AccountPageData{Authenticated: false})
 		return
 	}
@@ -537,6 +549,9 @@ func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) 
 		http.Redirect(w, r, "/_/login?return=/_/account", http.StatusSeeOther)
 		return
 	}
+	if _, ok := p.requireActiveUser(w, r, sess); !ok {
+		return
+	}
 
 	now := p.now().UTC()
 	// Step-up authentication: minting requires an interactive login within the last 10 minutes (§2.2).
@@ -602,6 +617,9 @@ func (p *PortalHandler) handleRevokeToken(w http.ResponseWriter, r *http.Request
 		http.Redirect(w, r, "/_/login?return=/_/account", http.StatusSeeOther)
 		return
 	}
+	if _, ok := p.requireActiveUser(w, r, sess); !ok {
+		return
+	}
 
 	keyID := chi.URLParam(r, "keyID")
 	tok, err := p.store.GetAppToken(r.Context(), keyID)
@@ -631,6 +649,28 @@ func (p *PortalHandler) handleRevokeToken(w http.ResponseWriter, r *http.Request
 	)
 
 	http.Redirect(w, r, "/_/account", http.StatusSeeOther)
+}
+
+func (p *PortalHandler) requireActiveUser(w http.ResponseWriter, r *http.Request, sess sessionCookie) (*store.User, bool) {
+	u, err := p.store.GetUser(r.Context(), sess.UserID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			p.clearCookie(w, sessionCookieName)
+			p.clearCookie(w, flashCookieName)
+			http.Error(w, "Account is disabled", http.StatusForbidden)
+			return nil, false
+		}
+		p.logger.ErrorContext(r.Context(), "lookup portal session user failed", "user_id", sess.UserID, "error", err)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return nil, false
+	}
+	if u.Disabled || u.DeletedAt != nil {
+		p.clearCookie(w, sessionCookieName)
+		p.clearCookie(w, flashCookieName)
+		http.Error(w, "Account is disabled", http.StatusForbidden)
+		return nil, false
+	}
+	return u, true
 }
 
 func (p *PortalHandler) redirectWithError(w http.ResponseWriter, r *http.Request, msg string) {

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"golang.org/x/text/unicode/norm"
+
+	"github.com/abraham/davd/internal/audit"
 )
 
 // ReconcileInterval is the fixed daily reconciliation cadence (§4.2).
@@ -96,7 +98,7 @@ func Reconcile(ctx context.Context, localStore *LocalStore, quotaMgr *QuotaManag
 	for _, p := range report.NonNFCPaths {
 		logger.WarnContext(ctx, "non-NFC filename detected in storage during reconciliation", "path", p)
 	}
-	logger.InfoContext(ctx, "storage reconciliation completed",
+	audit.Log(ctx, logger, audit.EventReconcileCompleted,
 		"users_scanned", report.UsersScanned,
 		"shares_scanned", report.SharesScanned,
 		"total_bytes", report.TotalBytes,

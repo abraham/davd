@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 
+	"github.com/abraham/davd/internal/audit"
 	"github.com/abraham/davd/internal/authz"
 	"github.com/abraham/davd/internal/server"
 )
@@ -148,9 +149,7 @@ func Middleware(publicURL *url.URL, bearer *BearerAuthenticator, basic BasicAuth
 						limiter.RecordFailure(clientIP, "")
 					}
 					recordAuth("oidc_bearer", "failure")
-					logger.WarnContext(r.Context(), "bearer authentication failed",
-						"audit", true,
-						"event", "auth_failure",
+					audit.Warn(r.Context(), logger, audit.EventAuthFailure,
 						"auth_method", "oidc_bearer",
 						"client_ip", clientIP,
 						"request_id", server.RequestIDFromContext(r.Context()),
@@ -192,9 +191,7 @@ func Middleware(publicURL *url.URL, bearer *BearerAuthenticator, basic BasicAuth
 					}
 					if errors.Is(err, ErrIdentityStale) {
 						recordAuth("app_password", "stale")
-						logger.WarnContext(r.Context(), "app password rejected due to stale identity",
-							"audit", true,
-							"event", "auth_stale_identity",
+						audit.Warn(r.Context(), logger, audit.EventAuthStaleIdentity,
 							"auth_method", "app_password",
 							"key_id", keyID,
 							"client_ip", clientIP,
@@ -207,9 +204,7 @@ func Middleware(publicURL *url.URL, bearer *BearerAuthenticator, basic BasicAuth
 						limiter.RecordFailure(clientIP, keyID)
 					}
 					recordAuth("app_password", "failure")
-					logger.WarnContext(r.Context(), "app password authentication failed",
-						"audit", true,
-						"event", "auth_failure",
+					audit.Warn(r.Context(), logger, audit.EventAuthFailure,
 						"auth_method", "app_password",
 						"key_id", keyID,
 						"client_ip", clientIP,

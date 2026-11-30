@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/oauth2"
 
+	"github.com/abraham/davd/internal/audit"
 	"github.com/abraham/davd/internal/store"
 )
 
@@ -194,7 +195,7 @@ func (r *Revalidator) RevalidateUser(ctx context.Context, u *store.User) error {
 
 	refreshToken, err := r.masterKey.DecryptRefreshToken(u.RefreshTokenEnc)
 	if err != nil {
-		r.logger.Warn("cannot decrypt refresh token for revalidation", "audit", true, "user_id", u.ID)
+		audit.Warn(ctx, r.logger, audit.EventRevalidationError, "user_id", u.ID, "stage", "decrypt_refresh_token")
 		return err
 	}
 
@@ -212,43 +213,25 @@ func (r *Revalidator) RevalidateUser(ctx context.Context, u *store.User) error {
 	if err != nil {
 		if isInvalidGrant(err) {
 			r.statInvalidGrant.Add(1)
-			r.logger.Info("identity revalidation received invalid_grant; disabling user",
-				"audit", true,
-				"event", "revalidation_invalid_grant",
-				"user_id", u.ID,
-			)
+			audit.Log(ctx, r.logger, audit.EventRevalidationInvalidGrant, "user_id", u.ID)
 			return r.disableUser(ctx, u.ID)
 		}
 		r.statErrors.Add(1)
 		// Transient IdP outage: do not disable; 24 h staleness check fails closed if outage persists.
-		r.logger.Warn("identity revalidation token refresh failed",
-			"audit", true,
-			"event", "revalidation_error",
-			"user_id", u.ID,
-			"error", err,
-		)
+		audit.Warn(ctx, r.logger, audit.EventRevalidationError, "user_id", u.ID, "error", err)
 		return err
 	}
 
 	groups, err := r.fetchGroups(reqCtx, tok.AccessToken, u.Subject)
 	if err != nil {
 		r.statErrors.Add(1)
-		r.logger.Warn("identity revalidation userinfo failed",
-			"audit", true,
-			"event", "revalidation_userinfo_error",
-			"user_id", u.ID,
-			"error", err,
-		)
+		audit.Warn(ctx, r.logger, audit.EventRevalidationUserInfoError, "user_id", u.ID, "error", err)
 		return err
 	}
 
 	if r.requiredGroup != "" && !slices.Contains(groups, r.requiredGroup) {
 		r.statGroupRemoved.Add(1)
-		r.logger.Info("user no longer in required_group after revalidation; disabling user",
-			"audit", true,
-			"event", "revalidation_group_removed",
-			"user_id", u.ID,
-		)
+		audit.Log(ctx, r.logger, audit.EventRevalidationGroupRemoved, "user_id", u.ID)
 		return r.disableUser(ctx, u.ID)
 	}
 
@@ -269,11 +252,7 @@ func (r *Revalidator) RevalidateUser(ctx context.Context, u *store.User) error {
 		r.appPasswords.InvalidateUser(u.ID)
 	}
 	r.statSuccess.Add(1)
-	r.logger.Info("identity revalidated",
-		"audit", true,
-		"event", "revalidation_success",
-		"user_id", u.ID,
-	)
+	audit.Log(ctx, r.logger, audit.EventRevalidationSuccess, "user_id", u.ID)
 	return nil
 }
 

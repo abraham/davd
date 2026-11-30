@@ -22,6 +22,7 @@ import (
 	"github.com/gorilla/securecookie"
 	"golang.org/x/oauth2"
 
+	"github.com/abraham/davd/internal/audit"
 	"github.com/abraham/davd/internal/store"
 	"github.com/abraham/davd/internal/ui"
 )
@@ -270,11 +271,7 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 
 	if errParam := r.URL.Query().Get("error"); errParam != "" {
 		p.recordSessionAuth("failure")
-		p.logger.WarnContext(r.Context(), "oidc provider returned login error",
-			"audit", true,
-			"event", "login_provider_error",
-			"oidc_error", errParam,
-		)
+		audit.Warn(r.Context(), p.logger, audit.EventLoginProviderError, "oidc_error", errParam)
 		http.Error(w, "OIDC login failed", http.StatusUnauthorized)
 		return
 	}
@@ -307,7 +304,7 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	oauthTok, err := oauthCfg.Exchange(reqCtx, code, oauth2.VerifierOption(loginState.CodeVerifier))
 	if err != nil {
 		p.recordSessionAuth("failure")
-		p.logger.WarnContext(r.Context(), "oidc code exchange failed", "audit", true, "event", "login_exchange_failed", "error", err)
+		audit.Warn(r.Context(), p.logger, audit.EventLoginExchangeFailed, "error", err)
 		http.Error(w, "Authentication failed", http.StatusUnauthorized)
 		return
 	}
@@ -325,12 +322,12 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	})
 	idToken, err := verifier.Verify(reqCtx, rawIDToken)
 	if err != nil {
-		p.logger.WarnContext(r.Context(), "oidc id_token verification failed", "audit", true, "event", "login_id_token_invalid", "error", err)
+		audit.Warn(r.Context(), p.logger, audit.EventLoginIDTokenInvalid, "error", err)
 		http.Error(w, "Invalid ID token", http.StatusUnauthorized)
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(idToken.Nonce), []byte(loginState.Nonce)) != 1 {
-		p.logger.WarnContext(r.Context(), "oidc nonce mismatch", "audit", true, "event", "login_nonce_mismatch")
+		audit.Warn(r.Context(), p.logger, audit.EventLoginNonceMismatch)
 		http.Error(w, "Invalid OIDC nonce", http.StatusUnauthorized)
 		return
 	}
@@ -363,9 +360,7 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 		uiGroups, uiName, uiEmail, uiErr := p.fetchCallbackUserInfo(reqCtx, oauthTok.AccessToken, idToken.Subject)
 		if uiErr != nil {
 			p.recordSessionAuth("failure")
-			p.logger.WarnContext(r.Context(), "oidc callback userinfo failed",
-				"audit", true,
-				"event", "login_userinfo_failed",
+			audit.Warn(r.Context(), p.logger, audit.EventLoginUserInfoFailed,
 				"sub", idToken.Subject,
 				"error", uiErr,
 			)
@@ -382,7 +377,7 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if p.requiredGroup != "" && !slices.Contains(groups, p.requiredGroup) {
-		p.logger.InfoContext(r.Context(), "oidc login denied: missing required_group", "audit", true, "event", "login_group_denied", "sub", idToken.Subject)
+		audit.Log(r.Context(), p.logger, audit.EventLoginGroupDenied, "sub", idToken.Subject)
 		http.Error(w, "Access denied", http.StatusForbidden)
 		return
 	}
@@ -435,11 +430,7 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p.recordSessionAuth("success")
-	p.logger.InfoContext(r.Context(), "portal login succeeded",
-		"audit", true,
-		"event", "portal_login",
-		"user_id", u.ID,
-	)
+	audit.Log(r.Context(), p.logger, audit.EventPortalLogin, "user_id", u.ID)
 
 	returnTo := loginState.ReturnTo
 	if !strings.HasPrefix(returnTo, "/_/") {
@@ -630,9 +621,7 @@ func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	p.logger.InfoContext(r.Context(), "app password minted",
-		"audit", true,
-		"event", "token_minted",
+	audit.Log(r.Context(), p.logger, audit.EventTokenMinted,
 		"user_id", sess.UserID,
 		"key_id", tok.KeyID,
 		"read_only", tok.ReadOnly,
@@ -700,9 +689,7 @@ func (p *PortalHandler) handleRevokeToken(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	p.logger.InfoContext(r.Context(), "app password revoked",
-		"audit", true,
-		"event", "token_revoked",
+	audit.Log(r.Context(), p.logger, audit.EventTokenRevoked,
 		"user_id", sess.UserID,
 		"key_id", keyID,
 	)

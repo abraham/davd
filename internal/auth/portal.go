@@ -21,6 +21,7 @@ import (
 
 	"github.com/coreos/go-oidc/v3/oidc"
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/httprate"
 	"github.com/gorilla/securecookie"
 	"golang.org/x/oauth2"
 
@@ -63,6 +64,7 @@ type loginStateCookie struct {
 	Nonce        string `json:"n"`
 	CodeVerifier string `json:"v"`
 	ReturnTo     string `json:"r"`
+	StepUp       bool   `json:"su,omitempty"`
 	ExpiresAt    int64  `json:"e"`
 }
 
@@ -96,6 +98,8 @@ type PortalHandler struct {
 	logger        *slog.Logger
 	now           func() time.Time
 	metrics       AuthMetricsRecorder
+
+	failureLimiter *AuthFailureLimiter
 
 	cookies *securecookie.SecureCookie
 	router  http.Handler
@@ -140,6 +144,8 @@ type PortalConfig struct {
 	DefaultQuota  int64
 	HTTPClient    *http.Client
 	Logger        *slog.Logger
+	// FailureLimiter counts failed OAuth token requests toward the per-IP auth-failure limit (§6).
+	FailureLimiter *AuthFailureLimiter
 }
 
 // NewPortalHandler builds the hardened /_/ browser portal handler.
@@ -183,6 +189,8 @@ func NewPortalHandler(cfg PortalConfig, opts ...PortalOption) (*PortalHandler, e
 		logger:        logger,
 		now:           time.Now,
 		cookies:       sc,
+
+		failureLimiter: cfg.FailureLimiter,
 	}
 	for _, opt := range opts {
 		opt(p)
@@ -208,6 +216,20 @@ func NewPortalHandler(cfg PortalConfig, opts ...PortalOption) (*PortalHandler, e
 	r.Post("/vaults/{name}/delete", p.handleDeleteVault)
 	r.Post("/account/tokens", p.handleMintToken)
 	r.Post("/account/tokens/{keyID}/revoke", p.handleRevokeToken)
+	r.Post("/account/grants/{grantID}/revoke", p.handleRevokeGrant)
+
+	// OAuth broker (§2.4). Native clients send no Origin/Sec-Fetch-Site headers, so the
+	// CSRF middleware lets token, register, and revoke requests through.
+	r.Get("/oauth/authorize", p.handleOAuthAuthorize)
+	r.Post("/oauth/authorize", p.handleOAuthAuthorizeDecision)
+	r.Post("/oauth/token", p.handleOAuthToken)
+	r.Post("/oauth/revoke", p.handleOAuthRevoke)
+	r.With(httprate.LimitBy(OAuthRegistrationsPerHour, time.Hour, func(r *http.Request) (string, error) {
+		if ip := clientIPFromRequest(r); ip != "" {
+			return ip, nil
+		}
+		return "unix", nil
+	})).Post("/oauth/register", p.handleOAuthRegister)
 	r.Handle("/static/*", http.StripPrefix("/_/static/", ui.StaticHandler()))
 
 	p.router = r
@@ -265,11 +287,13 @@ func (p *PortalHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		returnTo = rt
 	}
 
+	stepUp := r.URL.Query().Get("stepup") == "1"
 	loginCookieVal := loginStateCookie{
 		State:        state,
 		Nonce:        nonce,
 		CodeVerifier: verifier,
 		ReturnTo:     returnTo,
+		StepUp:       stepUp,
 		ExpiresAt:    p.now().UTC().Add(loginStateLifetime).Unix(),
 	}
 	if err := p.setEncryptedCookie(w, loginCookieName, loginCookieVal, int(loginStateLifetime.Seconds())); err != nil {
@@ -281,7 +305,7 @@ func (p *PortalHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 		oauth2.S256ChallengeOption(verifier),
 		oidc.Nonce(nonce),
 	}
-	if r.URL.Query().Get("stepup") == "1" {
+	if stepUp {
 		authOpts = append(authOpts, oauth2.SetAuthURLParam("max_age", strconv.Itoa(int(StepUpMaxAge.Seconds()))))
 	}
 
@@ -376,6 +400,23 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A missing auth_time is recorded as 0 (stale) so minting still demands a step-up.
+	// OIDC Core §3.1.2.1 requires auth_time whenever max_age was requested, so a step-up
+	// login without a fresh auth_time means the IdP did not re-authenticate the user.
+	var authTime int64
+	if idClaims.AuthTime != nil && *idClaims.AuthTime > 0 {
+		authTime = *idClaims.AuthTime
+	}
+	if loginState.StepUp && !isFreshAuthTime(authTime, now) {
+		p.recordSessionAuth("failure")
+		audit.Warn(r.Context(), p.logger, audit.EventLoginStepUpNotFresh,
+			"sub", idToken.Subject,
+			"auth_time_present", idClaims.AuthTime != nil,
+		)
+		http.Error(w, "Identity provider did not confirm a fresh sign-in", http.StatusUnauthorized)
+		return
+	}
+
 	var rawMap map[string]json.RawMessage
 	if err := idToken.Claims(&rawMap); err != nil {
 		p.recordSessionAuth("failure")
@@ -442,11 +483,6 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	if p.appPasswords != nil {
 		p.appPasswords.InvalidateUser(u.ID)
-	}
-
-	authTime := now.Unix()
-	if idClaims.AuthTime != nil && *idClaims.AuthTime > 0 {
-		authTime = *idClaims.AuthTime
 	}
 
 	sess := sessionCookie{
@@ -550,7 +586,17 @@ func (p *PortalHandler) handleAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var otherTokens []ui.TokenRow
+	appsPerVault := make(map[string]map[string]bool)
 	for _, tok := range tokens {
+		if tok.Kind != store.TokenKindAppPassword {
+			if vName, ok := vaultNameFromPathPrefix(tok.PathPrefix); ok && isTokenActive(tok, now) {
+				if appsPerVault[vName] == nil {
+					appsPerVault[vName] = make(map[string]bool)
+				}
+				appsPerVault[vName][tok.GrantID] = true
+			}
+			continue
+		}
 		matchedVault := false
 		if vName, ok := vaultNameFromPathPrefix(tok.PathPrefix); ok {
 			if idx, exists := vaultIndex[vName]; exists {
@@ -570,6 +616,10 @@ func (p *PortalHandler) handleAccount(w http.ResponseWriter, r *http.Request) {
 		}
 		row, _ := buildTokenRow(tok, now, "")
 		otherTokens = append(otherTokens, row)
+	}
+
+	for i := range vaults {
+		vaults[i].ActiveAppCount = len(appsPerVault[vaults[i].Name])
 	}
 
 	flash := p.consumeFlash(w, r, now)
@@ -614,6 +664,7 @@ func (p *PortalHandler) handleAccount(w http.ResponseWriter, r *http.Request) {
 		QuotaHuman:        ui.FormatBytes(effectiveQuota),
 		QuotaPercent:      quotaPct,
 		ErrorMessage:      errMsg,
+		StalenessWarning:  stalenessWarning(u, tokens, now),
 		MintedToken:       mintedView,
 		Vaults:            vaults,
 		Shares:            shares,
@@ -771,7 +822,7 @@ func (p *PortalHandler) handleVault(w http.ResponseWriter, r *http.Request) {
 	activeCount := 0
 	for _, tok := range tokens {
 		subPath, ok := tokenVaultSubPath(tok.PathPrefix, name)
-		if !ok {
+		if !ok || tok.Kind != store.TokenKindAppPassword {
 			continue
 		}
 		row, active := buildTokenRow(tok, now, subPath)
@@ -808,10 +859,12 @@ func (p *PortalHandler) handleVault(w http.ResponseWriter, r *http.Request) {
 		SizeBytes:         sizeBytes,
 		SizeHuman:         ui.FormatBytes(sizeBytes),
 		ActiveTokenCount:  activeCount,
-		NeedsStepUp:       now.Sub(time.Unix(sess.AuthTime, 0).UTC()) > StepUpMaxAge,
+		NeedsStepUp:       !sessionIsFresh(sess, now),
 		ErrorMessage:      errMsg,
+		StalenessWarning:  stalenessWarning(u, tokens, now),
 		MintedToken:       mintedView,
 		Tokens:            rows,
+		ConnectedApps:     buildGrantRows(tokens, name, now),
 	}
 	p.renderVault(w, r, data)
 }
@@ -852,7 +905,7 @@ func (p *PortalHandler) handleMintVaultToken(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	p.mintToken(w, r, sess, "/home/"+name, vaultHref(name))
+	p.mintToken(w, r, sess, nil, "/home/"+name, vaultHref(name))
 }
 
 func (p *PortalHandler) handleDeleteVault(w http.ResponseWriter, r *http.Request) {
@@ -916,12 +969,33 @@ func (p *PortalHandler) handleDeleteVault(w http.ResponseWriter, r *http.Request
 		p.redirectToWithError(w, r, vaultHref(name), "Failed to delete vault")
 		return
 	}
+	// Outstanding authorization codes for this vault must not mint grants after deletion.
+	if err := p.store.DeleteOAuthCodesForScope(r.Context(), sess.UserID, "/home/"+name); err != nil {
+		p.logger.ErrorContext(r.Context(), "delete vault oauth codes failed", "user_id", sess.UserID, "vault", name, "error", err)
+		p.redirectToWithError(w, r, vaultHref(name), "Failed to revoke vault access")
+		return
+	}
 	revokedCount := 0
+	revokedGrants := make(map[string]bool)
 	for _, tok := range tokens {
-		if tok.RevokedAt != nil {
+		if _, ok := tokenVaultSubPath(tok.PathPrefix, name); !ok {
 			continue
 		}
-		if _, ok := tokenVaultSubPath(tok.PathPrefix, name); !ok {
+		// Revoke OAuth grants by grant_id, which also catches successors from a concurrent refresh.
+		if tok.GrantID != "" {
+			if revokedGrants[tok.GrantID] {
+				continue
+			}
+			revokedGrants[tok.GrantID] = true
+			if err := p.revokeGrant(r.Context(), sess.UserID, tok.GrantID, "vault_delete"); err != nil {
+				p.logger.ErrorContext(r.Context(), "revoke vault grant failed", "user_id", sess.UserID, "vault", name, "grant_id", tok.GrantID, "error", err)
+				p.redirectToWithError(w, r, vaultHref(name), "Failed to revoke vault access")
+				return
+			}
+			revokedCount++
+			continue
+		}
+		if tok.RevokedAt != nil {
 			continue
 		}
 		if err := p.appPasswords.Revoke(r.Context(), tok.KeyID); err != nil {
@@ -959,18 +1033,22 @@ func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) 
 		p.redirectToWithError(w, r, "/_/account", "Your session expired. Please sign in again.")
 		return
 	}
-	if _, ok := p.requireActiveUser(w, r, sess); !ok {
+	u, ok := p.requireActiveUser(w, r, sess)
+	if !ok {
 		return
 	}
 
-	p.mintToken(w, r, sess, "", "/_/account")
+	p.mintToken(w, r, sess, u, "", "/_/account")
 }
 
-func (p *PortalHandler) mintToken(w http.ResponseWriter, r *http.Request, sess sessionCookie, forcedPathPrefix, redirectTarget string) {
+// mintToken mints an app password. forcedPathPrefix is set by callers that already verified
+// the target vault; otherwise the form's path_prefix must name an existing vault or an
+// authorized share for u.
+func (p *PortalHandler) mintToken(w http.ResponseWriter, r *http.Request, sess sessionCookie, u *store.User, forcedPathPrefix, redirectTarget string) {
 	now := p.now().UTC()
 	// Step-up authentication: minting requires an interactive login within the last 10 minutes (§2.2).
 	// Redirect same-origin to redirectTarget, which renders a GET link to /_/login?stepup=1.
-	if now.Sub(time.Unix(sess.AuthTime, 0).UTC()) > StepUpMaxAge {
+	if !sessionIsFresh(sess, now) {
 		p.redirectToWithError(w, r, redirectTarget, "Please confirm your login before creating an app password.")
 		return
 	}
@@ -994,7 +1072,18 @@ func (p *PortalHandler) mintToken(w http.ResponseWriter, r *http.Request, sess s
 	readOnly := r.FormValue("read_only") == "1" || r.FormValue("read_only") == "on"
 	pathPrefix := forcedPathPrefix
 	if pathPrefix == "" {
-		pathPrefix = r.FormValue("path_prefix")
+		normPrefix, err := NormalizeTokenPathPrefix(r.FormValue("path_prefix"))
+		if err == nil {
+			err = ValidateCredentialScope(normPrefix)
+		}
+		if err == nil {
+			err = p.checkScopeTarget(r.Context(), u, normPrefix)
+		}
+		if err != nil {
+			p.redirectToWithError(w, r, redirectTarget, err.Error())
+			return
+		}
+		pathPrefix = normPrefix
 	}
 
 	plaintext, tok, err := p.appPasswords.Mint(r.Context(), MintAppPasswordRequest{
@@ -1055,6 +1144,49 @@ func (p *PortalHandler) mintToken(w http.ResponseWriter, r *http.Request, sess s
 	redirectPortal(w, r, redirectTarget)
 }
 
+// checkScopeTarget verifies a validated /home/<vault> or /shared/<share> scope refers to an
+// existing vault owned by u or a share u is currently authorized for.
+func (p *PortalHandler) checkScopeTarget(ctx context.Context, u *store.User, prefix string) error {
+	if vault, ok := strings.CutPrefix(prefix, "/home/"); ok {
+		exists, err := p.vaultExists(ctx, u.ID, vault)
+		if err != nil {
+			return errors.New("failed to look up vault")
+		}
+		if !exists {
+			return &appPasswordInputError{msg: "vault does not exist"}
+		}
+		return nil
+	}
+	share, _ := strings.CutPrefix(prefix, "/shared/")
+	principal := &authz.Principal{UserID: u.ID, Groups: u.GroupsSnapshot}
+	for _, authShare := range authz.AuthorizedShares(principal, p.shares) {
+		if authShare.Config.Name == share {
+			return nil
+		}
+	}
+	return &appPasswordInputError{msg: "share does not exist or is not available to you"}
+}
+
+// vaultExists reports whether name is an existing top-level vault directory for userID.
+func (p *PortalHandler) vaultExists(ctx context.Context, userID, name string) (bool, error) {
+	if p.localStore == nil {
+		return false, errors.New("vault storage is not available")
+	}
+	homeFS, err := p.localStore.OpenUser(userID)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = homeFS.Close() }()
+	fi, err := homeFS.Stat(ctx, name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, storage.ErrSymlink) {
+			return false, nil
+		}
+		return false, err
+	}
+	return fi.IsDir(), nil
+}
+
 func (p *PortalHandler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 	sess, ok := p.currentSession(r)
 	if !ok {
@@ -1084,6 +1216,14 @@ func (p *PortalHandler) handleRevokeToken(w http.ResponseWriter, r *http.Request
 	}
 	if tok.UserID != sess.UserID {
 		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+		return
+	}
+	if tok.GrantID != "" {
+		if err := p.revokeGrant(r.Context(), sess.UserID, tok.GrantID, "portal"); err != nil {
+			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+			return
+		}
+		redirectPortal(w, r, redirectTarget)
 		return
 	}
 
@@ -1295,8 +1435,104 @@ func tokenVaultSubPath(prefix, vaultName string) (string, bool) {
 	return "", false
 }
 
+func isFreshAuthTime(authTime int64, now time.Time) bool {
+	if authTime <= 0 {
+		return false
+	}
+	t := time.Unix(authTime, 0).UTC()
+	return !t.After(now.Add(ClockSkew)) && now.Sub(t) <= StepUpMaxAge
+}
+
+// sessionIsFresh reports whether the session's interactive login is recent enough for
+// credential-minting actions (§4.1).
+func sessionIsFresh(sess sessionCookie, now time.Time) bool {
+	return isFreshAuthTime(sess.AuthTime, now)
+}
+
 func isTokenActive(tok *store.AppToken, now time.Time) bool {
 	return tok.RevokedAt == nil && !now.After(tok.ExpiresAt)
+}
+
+// stalenessWarningAfter is how old identity_validated_at may get before the portal warns
+// that connected apps will stop working (§3.4); revalidation normally runs hourly.
+const stalenessWarningAfter = 2 * time.Hour
+
+// stalenessWarning explains when credentials will stop working if background identity
+// revalidation keeps failing, or returns "" when there is nothing to warn about.
+func stalenessWarning(u *store.User, tokens []*store.AppToken, now time.Time) string {
+	if !slices.ContainsFunc(tokens, func(t *store.AppToken) bool { return isTokenActive(t, now) }) {
+		return ""
+	}
+	if u.IdentityValidatedAt == nil {
+		return "davd could not confirm your account with your identity provider. Your app passwords and connected apps will not work until you sign in again."
+	}
+	age := now.Sub(*u.IdentityValidatedAt)
+	if age <= stalenessWarningAfter {
+		return ""
+	}
+	remaining := IdentityStaleAfter - age
+	if remaining <= 0 {
+		return "Your app passwords and connected apps have stopped working because davd could not confirm your account with your identity provider. Sign out and sign in again to restore them."
+	}
+	hours := int(remaining.Hours()) + 1
+	return fmt.Sprintf("Your app passwords and connected apps will stop working within %d hours because davd could not confirm your account with your identity provider. Sign out and sign in again to keep them active.", hours)
+}
+
+// buildGrantRows groups OAuth tokens scoped to vault into one row per grant.
+func buildGrantRows(tokens []*store.AppToken, vault string, now time.Time) []ui.GrantRow {
+	type agg struct {
+		row      ui.GrantRow
+		granted  time.Time
+		lastUsed *time.Time
+		revoked  bool
+	}
+	byGrant := make(map[string]*agg)
+	var order []string
+	for _, tok := range tokens {
+		if tok.GrantID == "" || tok.Kind == store.TokenKindAppPassword {
+			continue
+		}
+		if _, ok := tokenVaultSubPath(tok.PathPrefix, vault); !ok {
+			continue
+		}
+		a, ok := byGrant[tok.GrantID]
+		if !ok {
+			a = &agg{row: ui.GrantRow{GrantID: tok.GrantID, ClientName: tok.Name, ReadOnly: tok.ReadOnly}, granted: tok.CreatedAt}
+			byGrant[tok.GrantID] = a
+			order = append(order, tok.GrantID)
+		}
+		if tok.CreatedAt.Before(a.granted) {
+			a.granted = tok.CreatedAt
+		}
+		if tok.LastUsedAt != nil && (a.lastUsed == nil || tok.LastUsedAt.After(*a.lastUsed)) {
+			a.lastUsed = tok.LastUsedAt
+		}
+		if isTokenActive(tok, now) {
+			a.row.Active = true
+		}
+		if tok.RevokedAt != nil {
+			a.revoked = true
+		}
+	}
+	rows := make([]ui.GrantRow, 0, len(order))
+	for _, id := range order {
+		a := byGrant[id]
+		a.row.GrantedText = a.granted.UTC().Format("2006-01-02")
+		a.row.LastUsedText = "Never"
+		if a.lastUsed != nil {
+			a.row.LastUsedText = a.lastUsed.UTC().Format("2006-01-02 15:04 UTC")
+		}
+		switch {
+		case a.row.Active:
+			a.row.Status = "Active"
+		case a.revoked:
+			a.row.Status = "Revoked"
+		default:
+			a.row.Status = "Expired"
+		}
+		rows = append(rows, a.row)
+	}
+	return rows
 }
 
 func buildTokenRow(tok *store.AppToken, now time.Time, subPath string) (ui.TokenRow, bool) {

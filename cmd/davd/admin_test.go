@@ -45,6 +45,7 @@ func TestAdminUsersTokensAndRotateKey(t *testing.T) {
 		UserID:     u.ID,
 		Name:       "Laptop",
 		ExpiryDays: 30,
+		PathPrefix: "/home/docs",
 	})
 	if err != nil {
 		t.Fatalf("Mint: %v", err)
@@ -215,6 +216,7 @@ func TestBackupRestoreDrillAndUserDeleteRestore(t *testing.T) {
 		UserID:     u.ID,
 		Name:       "BackupDevice",
 		ExpiryDays: 90,
+		PathPrefix: "/home/docs",
 	})
 	if err != nil {
 		t.Fatalf("Mint: %v", err)

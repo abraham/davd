@@ -22,6 +22,10 @@
     <a href="/_/account">&larr; Back to Vaults</a>
   </nav>
 
+  {{if .StalenessWarning}}
+  <div class="banner banner-error" role="alert">{{.StalenessWarning}}</div>
+  {{end}}
+
   {{if .ErrorMessage}}
   <div class="banner banner-error" role="alert">{{.ErrorMessage}}</div>
   {{end}}
@@ -123,6 +127,47 @@
   </section>
 
   <section class="card">
+    <h2>Connected Apps</h2>
+    {{if not .ConnectedApps}}
+    <p class="muted">No apps have been connected to this vault. Give an OAuth-capable app the URL <code>{{.DAVURL}}</code> to connect it.</p>
+    {{else}}
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>App</th>
+            <th>Access</th>
+            <th>Granted</th>
+            <th>Last Used</th>
+            <th>Status</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .ConnectedApps}}
+          <tr>
+            <td><strong>{{.ClientName}}</strong> <span class="badge">unverified</span></td>
+            <td>{{if .ReadOnly}}<span class="badge">Read-only</span>{{else}}<span class="badge">Read/Write</span>{{end}}</td>
+            <td>{{.GrantedText}}</td>
+            <td>{{.LastUsedText}}</td>
+            <td><span class="badge">{{.Status}}</span></td>
+            <td>
+              {{if .Active}}
+              <form method="post" action="/_/account/grants/{{.GrantID}}/revoke">
+                <input type="hidden" name="return" value="{{$.VaultHref}}">
+                <button type="submit" class="btn btn-danger">Revoke</button>
+              </form>
+              {{end}}
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+    {{end}}
+  </section>
+
+  <section class="card">
     <h2>Add App Password</h2>
     <p class="muted">Create a per-device app password scoped to <code>{{.Name}}</code>.</p>
     {{if .NeedsStepUp}}
@@ -156,7 +201,7 @@
   <section class="card card-danger">
     <details>
       <summary class="danger-summary">Delete Vault</summary>
-      <p class="muted">This permanently deletes <strong>{{.Name}}</strong> and all files inside it, and revokes every active app password scoped to this vault.</p>
+      <p class="muted">This permanently deletes <strong>{{.Name}}</strong> and all files inside it, and revokes every app password and connected app scoped to this vault.</p>
       <form method="post" action="{{.VaultHref}}/delete">
         <label class="checkbox checkbox-inline">
           <input type="checkbox" name="confirm" value="1" required>

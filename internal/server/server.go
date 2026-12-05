@@ -93,10 +93,18 @@ func WithAccountHandler(h http.Handler) Option {
 }
 
 // WithProtectedResourceMetadata mounts the RFC 9728 metadata handler at
-// /.well-known/oauth-protected-resource.
+// /.well-known/oauth-protected-resource and every path below it (per-vault documents).
 func WithProtectedResourceMetadata(h http.Handler) Option {
 	return func(s *Server) {
 		s.metadataHandler = h
+	}
+}
+
+// WithAuthorizationServerMetadata mounts the RFC 8414 metadata handler at
+// /.well-known/oauth-authorization-server.
+func WithAuthorizationServerMetadata(h http.Handler) Option {
+	return func(s *Server) {
+		s.asMetadataHandler = h
 	}
 }
 
@@ -119,20 +127,21 @@ func WithMetrics(m *Metrics) Option {
 
 // Server wraps the chi router and HTTP/1.1 server lifecycle.
 type Server struct {
-	cfg             *config.Config
-	logger          *slog.Logger
-	router          chi.Router
-	httpServer      *http.Server
-	readyChecks     []ReadyCheck
-	shutdownHooks   []func(ctx context.Context) error
-	bodyInactivity  time.Duration
-	shutdownTimeout time.Duration
-	ipRateLimit     int
-	ipRateWindow    time.Duration
-	metrics         *Metrics
-	davHandler      http.Handler
-	accountHandler  http.Handler
-	metadataHandler http.Handler
+	cfg               *config.Config
+	logger            *slog.Logger
+	router            chi.Router
+	httpServer        *http.Server
+	readyChecks       []ReadyCheck
+	shutdownHooks     []func(ctx context.Context) error
+	bodyInactivity    time.Duration
+	shutdownTimeout   time.Duration
+	ipRateLimit       int
+	ipRateWindow      time.Duration
+	metrics           *Metrics
+	davHandler        http.Handler
+	accountHandler    http.Handler
+	metadataHandler   http.Handler
+	asMetadataHandler http.Handler
 
 	mu   sync.Mutex
 	addr net.Addr
@@ -164,8 +173,14 @@ func New(cfg *config.Config, logger *slog.Logger, opts ...Option) *Server {
 	r.Get("/readyz", s.handleReadyz)
 
 	if s.metadataHandler != nil {
-		r.Method(http.MethodGet, "/.well-known/oauth-protected-resource", s.metadataHandler)
-		r.Method(http.MethodHead, "/.well-known/oauth-protected-resource", s.metadataHandler)
+		for _, p := range []string{"/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/*"} {
+			r.Method(http.MethodGet, p, s.metadataHandler)
+			r.Method(http.MethodHead, p, s.metadataHandler)
+		}
+	}
+	if s.asMetadataHandler != nil {
+		r.Method(http.MethodGet, "/.well-known/oauth-authorization-server", s.asMetadataHandler)
+		r.Method(http.MethodHead, "/.well-known/oauth-authorization-server", s.asMetadataHandler)
 	}
 
 	var ipLimiter func(http.Handler) http.Handler

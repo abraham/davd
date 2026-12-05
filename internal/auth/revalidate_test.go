@@ -74,15 +74,16 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 				return
 			}
 			idTok := signJWT(t, jose.RS256, rsaPriv, "portal-k1", "JWT", map[string]any{
-				"iss":    idpSrv.URL,
-				"sub":    "authentik-alice",
-				"aud":    "davd",
-				"exp":    time.Now().Add(10 * time.Minute).Unix(),
-				"iat":    time.Now().Unix(),
-				"nonce":  storedNonce,
-				"name":   "Alice",
-				"email":  "alice@example.com",
-				"groups": currentGroups,
+				"iss":       idpSrv.URL,
+				"sub":       "authentik-alice",
+				"aud":       "davd",
+				"exp":       time.Now().Add(10 * time.Minute).Unix(),
+				"iat":       time.Now().Unix(),
+				"auth_time": time.Now().Unix(),
+				"nonce":     storedNonce,
+				"name":      "Alice",
+				"email":     "alice@example.com",
+				"groups":    currentGroups,
 			})
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
@@ -150,21 +151,12 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 	pubURL, _ := url.Parse("https://dav.example.com")
 	issURL, _ := url.Parse(idpSrv.URL)
 
-	bearerAuth := auth.NewBearerAuthenticator(auth.BearerConfig{
-		OIDC:          oidcSvc,
-		Store:         st,
-		Issuer:        idpSrv.URL,
-		ClientID:      "davd",
-		RequiredGroup: "dav-users",
-		HTTPClient:    idpSrv.Client(),
-	}, auth.WithBearerClock(clock))
 	appSvc := auth.NewAppPasswordService(st, mk, "dav-users", auth.WithAppPasswordClock(clock))
 	revalidator := auth.NewRevalidator(auth.RevalidatorConfig{
 		OIDC:          oidcSvc,
 		Store:         st,
 		MasterKey:     mk,
 		AppPasswords:  appSvc,
-		Bearer:        bearerAuth,
 		ClientID:      "davd",
 		ClientSecret:  "client-sec",
 		RequiredGroup: "dav-users",
@@ -190,7 +182,7 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 	}
 
 	davH := dav.NewHandler(pubURL, dav.NewLockManager(), authz.NewHomeMountResolver(localStore, st), logger)
-	protectedDAV := auth.Middleware(pubURL, bearerAuth, appSvc, logger)(davH)
+	protectedDAV := auth.Middleware(pubURL, appSvc, logger)(davH)
 
 	srv := server.New(&config.Config{
 		PublicURL:      pubURL,
@@ -278,8 +270,16 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 		t.Fatalf("cross-site POST status = %d, want 403", csrfRec.Code)
 	}
 
-	// 4. Same-origin POST mints an app password.
-	mintRec := doPortal(http.MethodPost, "/_/account/tokens", strings.NewReader("name=Finder&expiry_days=90"), map[string]string{
+	// 4. Same-origin POST mints an app password scoped to an existing vault.
+	vaultRec := doPortal(http.MethodPost, "/_/vaults", strings.NewReader("name=Finder"), map[string]string{
+		"Content-Type":   "application/x-www-form-urlencoded",
+		"Sec-Fetch-Site": "same-origin",
+		"Origin":         "https://dav.example.com",
+	})
+	if vaultRec.Code != http.StatusSeeOther {
+		t.Fatalf("create vault POST status = %d, want 303", vaultRec.Code)
+	}
+	mintRec := doPortal(http.MethodPost, "/_/account/tokens", strings.NewReader("name=Finder&expiry_days=90&path_prefix=%2Fhome%2FFinder"), map[string]string{
 		"Content-Type":   "application/x-www-form-urlencoded",
 		"Sec-Fetch-Site": "same-origin",
 		"Origin":         "https://dav.example.com",
@@ -314,7 +314,7 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 	}
 
 	// 6. Use minted App Password to PUT and GET via WebDAV Basic Auth.
-	putReq := httptest.NewRequest(http.MethodPut, "/dav/home/from-finder.txt", strings.NewReader("synced!"))
+	putReq := httptest.NewRequest(http.MethodPut, "/dav/home/Finder/from-finder.txt", strings.NewReader("synced!"))
 	putReq.RemoteAddr = "127.0.0.1:12345"
 	putReq.Header.Set("X-Forwarded-Proto", "https")
 	putReq.SetBasicAuth("alice@example.com", mintedPlaintext)
@@ -385,7 +385,7 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 		t.Fatalf("RevalidateAll invalid_grant should disable cleanly, got err: %v", err)
 	}
 
-	getReq := httptest.NewRequest(http.MethodGet, "/dav/home/from-finder.txt", nil)
+	getReq := httptest.NewRequest(http.MethodGet, "/dav/home/Finder/from-finder.txt", nil)
 	getReq.RemoteAddr = "127.0.0.1:12345"
 	getReq.Header.Set("X-Forwarded-Proto", "https")
 	getReq.SetBasicAuth("alice@example.com", mintedPlaintext)
@@ -437,7 +437,7 @@ func TestRevalidationDuringIdPOutageFailsClosedAfter24Hours(t *testing.T) {
 	}
 
 	appPasswords := auth.NewAppPasswordService(st, mk, "dav-users", auth.WithAppPasswordClock(clock))
-	plain, _, err := appPasswords.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "Laptop", ExpiryDays: 30})
+	plain, _, err := appPasswords.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "Laptop", ExpiryDays: 30, PathPrefix: "/home/docs"})
 	if err != nil {
 		t.Fatalf("Mint: %v", err)
 	}
@@ -471,6 +471,9 @@ func TestRevalidationDuringIdPOutageFailsClosedAfter24Hours(t *testing.T) {
 		t.Fatal("RevalidateAll with unreachable IdP returned nil, want error")
 	}
 	assertNotDisabled("after 23h")
+	if stats := revalidator.Stats(); stats.LaggingUsers != 1 || stats.StaleUsers != 0 {
+		t.Errorf("revalidation stats 23h into outage = %+v, want LaggingUsers=1 and StaleUsers=0", stats)
+	}
 	if _, err := appPasswords.AuthenticateBasic(ctx, "carol", plain); err != nil {
 		t.Fatalf("app password 23h into outage = %v, want success", err)
 	}

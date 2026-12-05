@@ -31,6 +31,7 @@ func TestMetricsIsolatedOnSeparateListenerAndBoundedCardinality(t *testing.T) {
 		Revalidation: func() (int64, int64, int64, int64, int64) {
 			return 12, 1, 2, 3, 4
 		},
+		LaggingUsers:  func() int64 { return 5 },
 		QuotaSnapshot: qm.Snapshot,
 	})
 
@@ -99,6 +100,7 @@ func TestMetricsIsolatedOnSeparateListenerAndBoundedCardinality(t *testing.T) {
 		`davd_revalidation_total{outcome="success"} 12`,
 		`davd_revalidation_total{outcome="invalid_grant"} 1`,
 		`davd_revalidation_stale_users 4`,
+		`davd_revalidation_lagging_users 5`,
 		`davd_quota_accounts_total 25`,
 		`davd_quota_top_account_used_bytes{kind="user",rank="1"} 25600`,
 		`davd_quota_top_account_used_bytes{kind="user",rank="10"} 16384`,

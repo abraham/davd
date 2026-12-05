@@ -799,7 +799,7 @@ func copyFiles(ctx context.Context, fs FileSystem, src, dst string, overwrite bo
 	limiter := &copyLimiter{maxEntries: maxEntries}
 	status, err = copyFilesRecursive(ctx, fs, src, dst, overwrite, depth, 0, limiter)
 	if err != nil && !dstExisted {
-		_ = fs.RemoveAll(ctx, dst)
+		_ = removeCreatedTree(ctx, fs, dst)
 	}
 	return status, err
 }

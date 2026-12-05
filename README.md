@@ -9,7 +9,7 @@ A small, fast, security-first multi-user WebDAV server (RFC 4918 Class 1 & 2) in
 
 ## Features
 
-- **OIDC-native auth**: Bearer JWT access tokens (rate-limited JWKS cache + RFC 9728 metadata) and a built-in `/_/account` portal (Authorization Code + PKCE) to mint scoped per-device App Passwords (`davd_<key_id>_<secret><checksum>`) for native OS clients.
+- **OIDC sign-in, vault-scoped credentials**: Users sign in to the `/_/account` portal with OIDC (Authorization Code + PKCE). Apps get vault-scoped access either through davd's built-in OAuth 2.0 authorization server (RFC 9728/8414 discovery, dynamic client registration, PKCE, rotating refresh tokens) or through per-device App Passwords for native OS clients. IdP tokens are never accepted on `/dav`.
 - **Strict tenant isolation**: Per-request `os.Root` confinement keyed by immutable `(issuer, sub)`, symlink refusal (`O_NOFOLLOW`), NFC path normalization, atomic staged `PUT`s, and xattr dead properties.
 - **Shared spaces & quotas**: Private homes at `/dav/home/`, group-ACL shares at `/dav/shared/<name>/`, per-user/share quotas, and a 1% free-space floor.
 - **Fast & zero-config secrets**: Auto-generates `<data_dir>/davd.key` (HKDF-SHA256 subkeys), preserves zero-copy `sendfile` downloads, and streams batched `PROPFIND` responses with `gzip`.
@@ -44,11 +44,11 @@ shares:                       # optional
     access: { engineering: write, design: read }
 ```
 
-Configure your OIDC client with redirect URI `https://<your-public-url>/_/callback`, scopes `openid profile email offline_access`, asymmetric JWT signing (`RS256`/`ES256`/`ES384`/`EdDSA`), and `aud` containing `client_id`. Ready-to-use Docker Compose, Caddy, Nginx, and systemd manifests are in [deploy/](./deploy/).
+Configure your OIDC client with redirect URI `https://<your-public-url>/_/callback`, scopes `openid profile email offline_access`, asymmetric ID token signing (`RS256`/`ES256`/`ES384`/`EdDSA`), `auth_time` in ID tokens when `max_age` is requested, and a refresh-token lifetime well above 24 hours. Ready-to-use Docker Compose, Caddy, Nginx, and systemd manifests are in [deploy/](./deploy/).
 
 ## Connecting Clients
 
-Sign in at `https://<your-public-url>/_/account` to create vaults, mint scoped App Passwords (30, 90, or 365 days; optional read-only), and copy connection snippets for macOS Finder, Windows Explorer, Linux, and `rclone`. See [docs/AUTH.md](./docs/AUTH.md) for the full authentication specification, including the planned vault-scoped OAuth 2.0 flow for apps.
+Sign in at `https://<your-public-url>/_/account` to create vaults, mint vault-scoped App Passwords (30, 90, or 365 days; optional read-only), and copy connection snippets for macOS Finder, Windows Explorer, Linux, and `rclone`. OAuth-capable apps can instead be given the server or vault URL (for example `https://<your-public-url>/dav/home/Notes/`); they discover davd's authorization server, you approve access to one vault in the browser, and the app appears under **Connected Apps** on that vault's page. See [docs/AUTH.md](./docs/AUTH.md) for the full authentication specification.
 
 ## CLI & Operations
 

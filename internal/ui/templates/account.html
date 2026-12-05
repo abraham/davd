@@ -22,6 +22,10 @@
     {{end}}
   </header>
 
+  {{if .StalenessWarning}}
+  <div class="banner banner-error" role="alert">{{.StalenessWarning}}</div>
+  {{end}}
+
   {{if .ErrorMessage}}
   <div class="banner banner-error" role="alert">{{.ErrorMessage}}</div>
   {{end}}
@@ -89,6 +93,7 @@
         <div class="vault-item-meta">
           <span class="vault-stat">{{.SizeHuman}}</span>
           <span class="badge">{{.ActiveTokenCount}} {{if eq .ActiveTokenCount 1}}app password{{else}}app passwords{{end}}</span>
+          {{if gt .ActiveAppCount 0}}<span class="badge">{{.ActiveAppCount}} {{if eq .ActiveAppCount 1}}connected app{{else}}connected apps{{end}}</span>{{end}}
           <span class="chevron" aria-hidden="true">&rsaquo;</span>
         </div>
       </a>

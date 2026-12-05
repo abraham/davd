@@ -54,7 +54,7 @@ func buildServerRuntime(_ context.Context, cfg *config.Config, localStore *stora
 		options: []server.Option{
 			server.WithReadyCheck("data_dir", server.DirWritableCheck(cfg.DataDir)),
 			server.WithReadyCheck("sqlite", db.Ping),
-			server.WithProtectedResourceMetadata(auth.ProtectedResourceMetadataHandler(cfg.PublicURL, cfg.OIDC.Issuer)),
+			server.WithProtectedResourceMetadata(auth.ProtectedResourceMetadataHandler(cfg.PublicURL)),
 			server.WithShutdownHook(func(ctx context.Context) error {
 				return db.FlushCounters(ctx)
 			}),

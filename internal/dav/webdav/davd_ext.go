@@ -64,6 +64,19 @@ type DeadPropsFileSystem interface {
 	PatchDeadProps(ctx context.Context, name string, patches []Proppatch) ([]Propstat, error)
 }
 
+// CreatedTreeRemover lets a FileSystem distinguish cleanup of a destination created by the
+// same failed COPY (which never existed before the request) from a client-requested delete.
+type CreatedTreeRemover interface {
+	RemoveCreatedTree(ctx context.Context, name string) error
+}
+
+func removeCreatedTree(ctx context.Context, fs FileSystem, name string) error {
+	if r, ok := fs.(CreatedTreeRemover); ok {
+		return r.RemoveCreatedTree(ctx, name)
+	}
+	return fs.RemoveAll(ctx, name)
+}
+
 // QuotaReservation is acquired before streaming an upload and settled or released afterward.
 type QuotaReservation interface {
 	Settle(actualDelta int64)

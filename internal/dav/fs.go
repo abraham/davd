@@ -340,6 +340,28 @@ func (c *CompositeFS) RemoveAll(ctx context.Context, name string) error {
 	if m.ReadOnly || rel == "/" {
 		return webdav.ErrForbidden
 	}
+	if c.isVaultRoot(ctx, name) {
+		return webdav.ErrForbidden
+	}
+	return mapStorageErr(m.FS.RemoveAll(ctx, rel))
+}
+
+// RemoveCreatedTree removes a destination created by the same failed COPY. It skips the
+// vault-root guard because a vault created within this request has no credentials yet.
+func (c *CompositeFS) RemoveCreatedTree(ctx context.Context, name string) error {
+	if c.checkScope(name) != scopeAllowed {
+		return webdav.ErrForbidden
+	}
+	if _, ok := c.isVirtualDir(name); ok {
+		return webdav.ErrForbidden
+	}
+	m, rel, ok := c.resolve(name)
+	if !ok {
+		return os.ErrNotExist
+	}
+	if m.ReadOnly || rel == "/" {
+		return webdav.ErrForbidden
+	}
 	return mapStorageErr(m.FS.RemoveAll(ctx, rel))
 }
 
@@ -367,10 +389,31 @@ func (c *CompositeFS) Rename(ctx context.Context, oldName, newName string) error
 	if srcMount.ReadOnly || dstMount.ReadOnly || srcRel == "/" || dstRel == "/" {
 		return webdav.ErrForbidden
 	}
+	// Checked before the cross-mount fallback so a vault MOVE never leaves a partial copy.
+	if c.isVaultRoot(ctx, oldName) {
+		return webdav.ErrForbidden
+	}
 	if srcMount.RootKey != dstMount.RootKey {
 		return webdav.ErrCrossMount
 	}
 	return mapStorageErr(srcMount.FS.Rename(ctx, srcRel, dstRel))
+}
+
+// isVaultRoot reports whether name is a vault root: a non-hidden directory directly under
+// /home. Vault-scoped credentials bind to the vault name, so a vault may only be deleted
+// or replaced through the portal, which revokes those credentials first (§5.1).
+func (c *CompositeFS) isVaultRoot(ctx context.Context, name string) bool {
+	clean := cleanMountPath(storage.NormalizePath(name))
+	vault, ok := strings.CutPrefix(clean, "/home/")
+	if !ok || vault == "" || strings.Contains(vault, "/") || strings.HasPrefix(vault, ".") {
+		return false
+	}
+	m, rel, ok := c.resolve(clean)
+	if !ok || m.Prefix != "/home" {
+		return false
+	}
+	fi, err := m.FS.Stat(ctx, rel)
+	return err == nil && fi.IsDir()
 }
 
 func (c *CompositeFS) DeadProps(ctx context.Context, name string) (map[xml.Name]webdav.Property, error) {

@@ -47,7 +47,7 @@ services:
       davd:
         condition: service_healthy
     environment:
-      DAVD_URL: https://caddy:8443/dav/home/
+      DAVD_URL: https://caddy:8443/dav/home/litmus-vault/
       DAVD_USER: litmus
       DAVD_PASS: litmus
       TESTS: basic copymove props locks http

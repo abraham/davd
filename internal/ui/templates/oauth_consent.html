@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Connect {{.ClientName}} — davd</title>
+  <link rel="stylesheet" href="/_/static/style.css">
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1><a class="brand" href="/_/account">davd</a></h1>
+      <div class="muted">Signed in as {{.DisplayName}}{{if and .Email (ne .Email .DisplayName)}} ({{.Email}}){{end}}</div>
+    </div>
+    <form method="post" action="/_/logout">
+      <button type="submit" class="btn">Not you? Sign out</button>
+    </form>
+  </header>
+
+  <section class="card">
+    <h2>Connect {{.ClientName}} <span class="badge">unverified app</span></h2>
+    <p class="muted">Anyone can register an app with any name. Only continue if you started this from an app you trust. Access will be sent to {{.RedirectTarget}}.</p>
+
+    <form method="post" action="/_/oauth/authorize">
+      {{range .Hidden}}<input type="hidden" name="{{.Name}}" value="{{.Value}}">
+      {{end}}
+      {{if .PinnedVault}}
+      <p>The app is asking for access to your vault <strong>{{.PinnedVault}}</strong>.</p>
+      {{else}}
+      <p>Choose the vault to share with the app:</p>
+      <div class="radio-list">
+        {{range $i, $v := .Vaults}}
+        <label class="radio"><input type="radio" name="vault" value="{{$v}}" required{{if eq $i 0}} checked{{end}}> {{$v}}</label>
+        {{end}}
+      </div>
+      {{end}}
+
+      {{if .ReadOnlyLocked}}
+      <p><span class="badge">Read-only</span> The app asked for read-only access.</p>
+      {{else}}
+      <label class="checkbox checkbox-inline">
+        <input type="checkbox" name="read_only" value="1">
+        Only allow reading files (read-only)
+      </label>
+      {{end}}
+      {{if .Offline}}
+      <p class="muted">The app can stay connected until you revoke it from the vault page.</p>
+      {{else}}
+      <p class="muted">Access expires after one hour.</p>
+      {{end}}
+
+      <div class="consent-actions">
+        <button type="submit" name="decision" value="approve" class="btn btn-primary">Allow access</button>
+        <button type="submit" name="decision" value="deny" class="btn">Deny</button>
+      </div>
+    </form>
+  </section>
+</main>
+</body>
+</html>

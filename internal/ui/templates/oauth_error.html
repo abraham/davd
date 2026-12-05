@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cannot connect app — davd</title>
+  <link rel="stylesheet" href="/_/static/style.css">
+</head>
+<body>
+<main>
+  <header>
+    <div>
+      <h1><a class="brand" href="/_/account">davd</a></h1>
+    </div>
+  </header>
+  <section class="card">
+    <h2>Cannot connect app</h2>
+    <div class="banner banner-error" role="alert">{{.Message}}</div>
+    {{if .ActionHref}}<a class="btn btn-primary" href="{{.ActionHref}}">{{.ActionText}}</a>{{end}}
+    {{if .ShowAccount}}<a class="btn" href="/_/account">Go to your vaults</a>{{end}}
+  </section>
+</main>
+</body>
+</html>

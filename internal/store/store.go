@@ -15,6 +15,18 @@ var (
 	ErrAlreadyExists = errors.New("store: already exists")
 	// ErrInvalidInput is returned when required fields (such as issuer/subject or expires_at) are missing.
 	ErrInvalidInput = errors.New("store: invalid input")
+	// ErrCodeRedeemed is returned (with the code) when an authorization code is presented again.
+	ErrCodeRedeemed = errors.New("store: authorization code already redeemed")
+	// ErrRefreshTokenReused is returned when a rotated refresh token is replayed outside the
+	// retry grace window; the whole grant family has been revoked.
+	ErrRefreshTokenReused = errors.New("store: refresh token reuse detected")
+)
+
+// Token kinds stored in app_tokens.kind.
+const (
+	TokenKindAppPassword  = "app_password"
+	TokenKindOAuthAccess  = "oauth_access"
+	TokenKindOAuthRefresh = "oauth_refresh" //nolint:gosec // G101: token kind label, not a credential
 )
 
 // CanonicalUserID derives an immutable, path-safe canonical user identifier from
@@ -54,18 +66,49 @@ type User struct {
 	LastSeenAt          time.Time
 }
 
-// AppToken represents a scoped per-device HTTP Basic Auth app password.
+// AppToken represents a scoped credential: an HTTP Basic Auth app password, or an OAuth
+// broker access or refresh token (Kind). OAuth tokens of one grant share GrantID.
 type AppToken struct {
-	KeyID      string
-	UserID     string
-	Name       string
-	SecretHash []byte
-	ReadOnly   bool
-	PathPrefix string
-	ExpiresAt  time.Time
-	RevokedAt  *time.Time
-	LastUsedAt *time.Time
-	CreatedAt  time.Time
+	KeyID       string
+	UserID      string
+	Name        string
+	SecretHash  []byte
+	ReadOnly    bool
+	PathPrefix  string
+	ExpiresAt   time.Time
+	RevokedAt   *time.Time
+	LastUsedAt  *time.Time
+	CreatedAt   time.Time
+	Kind        string // TokenKind*; empty is treated as TokenKindAppPassword on insert
+	GrantID     string
+	ClientID    string
+	ParentKeyID string
+	UsedAt      *time.Time
+}
+
+// OAuthClient is a public client registered via RFC 7591 Dynamic Client Registration.
+type OAuthClient struct {
+	ClientID     string
+	ClientName   string
+	RedirectURIs []string
+	CreatedAt    time.Time
+	LastUsedAt   *time.Time
+}
+
+// OAuthCode is a single-use authorization code bound to an approved vault grant.
+type OAuthCode struct {
+	CodeHash      []byte
+	ClientID      string
+	UserID        string
+	RedirectURI   string
+	CodeChallenge string
+	Resource      string
+	PathPrefix    string
+	ReadOnly      bool
+	Scope         string
+	GrantID       string
+	ExpiresAt     time.Time
+	RedeemedAt    *time.Time
 }
 
 // ShareAccounting stores persisted disk-usage accounting for a configured shared space.
@@ -94,6 +137,32 @@ type Store interface {
 	ListUserAppTokens(ctx context.Context, userID string) ([]*AppToken, error)
 	RevokeAppToken(ctx context.Context, keyID string, revokedAt time.Time) error
 	RevokeAllUserAppTokens(ctx context.Context, userID string, revokedAt time.Time) error
+
+	// OAuth broker
+	CreateOAuthClient(ctx context.Context, c *OAuthClient) error
+	GetOAuthClient(ctx context.Context, clientID string) (*OAuthClient, error)
+	CreateOAuthCode(ctx context.Context, code *OAuthCode) error
+	// GetOAuthCode returns a stored authorization code without redeeming it.
+	GetOAuthCode(ctx context.Context, codeHash []byte) (*OAuthCode, error)
+	// RedeemOAuthCode atomically marks a code redeemed and inserts the grant's tokens (if any)
+	// in the same transaction, so a concurrent replay can never miss them. A code that was
+	// already redeemed is returned together with ErrCodeRedeemed and nothing is inserted.
+	RedeemOAuthCode(ctx context.Context, codeHash []byte, now time.Time, tokens ...*AppToken) (*OAuthCode, error)
+	// DeleteOAuthCodesForScope removes a user's outstanding codes for pathPrefix (vault deletion).
+	DeleteOAuthCodesForScope(ctx context.Context, userID, pathPrefix string) error
+	// CreateOAuthTokens inserts the tokens of a new grant atomically and records client use.
+	CreateOAuthTokens(ctx context.Context, tokens ...*AppToken) error
+	// OAuthGrantStartedAt returns when the grant's first token was issued.
+	OAuthGrantStartedAt(ctx context.Context, grantID string) (time.Time, error)
+	// RotateRefreshToken marks refresh token oldKeyID used and inserts successors atomically.
+	// A token already used within grace (and graced at most once) has its unreceived
+	// successors revoked and is rotated again; any other reuse revokes the entire grant and
+	// returns ErrRefreshTokenReused. Revoked key IDs are returned for cache invalidation.
+	RotateRefreshToken(ctx context.Context, oldKeyID string, now time.Time, grace time.Duration, successors ...*AppToken) (revokedKeyIDs []string, err error)
+	// RevokeOAuthGrant revokes every token sharing grantID and returns the revoked key IDs.
+	RevokeOAuthGrant(ctx context.Context, grantID string, revokedAt time.Time) ([]string, error)
+	// DeleteStaleOAuthState garbage-collects expired codes and unused or long-inactive clients.
+	DeleteStaleOAuthState(ctx context.Context, now time.Time) error
 
 	// Shares
 	EnsureShare(ctx context.Context, name string) (*ShareAccounting, error)

@@ -248,14 +248,14 @@ func runAdminTokens(ctx context.Context, defaultCfg string, args []string, stdou
 		}
 
 		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "KEY_ID\tUSER_ID\tNAME\tREAD_ONLY\tPATH_PREFIX\tEXPIRES\tREVOKED")
+		fmt.Fprintln(tw, "KEY_ID\tKIND\tUSER_ID\tNAME\tREAD_ONLY\tPATH_PREFIX\tEXPIRES\tREVOKED")
 		for _, tok := range tokens {
 			revStr := ""
 			if tok.RevokedAt != nil {
 				revStr = tok.RevokedAt.UTC().Format(time.RFC3339)
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%t\t%s\t%s\t%s\n",
-				tok.KeyID, tok.UserID, tok.Name, tok.ReadOnly, tok.PathPrefix,
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%t\t%s\t%s\t%s\n",
+				tok.KeyID, tok.Kind, tok.UserID, tok.Name, tok.ReadOnly, tok.PathPrefix,
 				tok.ExpiresAt.UTC().Format(time.RFC3339), revStr)
 		}
 		if err := tw.Flush(); err != nil {

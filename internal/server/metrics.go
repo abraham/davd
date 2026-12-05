@@ -22,10 +22,13 @@ const topNQuotaAccounts = 10
 
 // MetricsProviders supplies optional live state callbacks scraped on /metrics.
 type MetricsProviders struct {
-	ActiveLocks   func() int
-	JWKSReady     func() bool
-	JWKSStats     func() (fetchErrors, rateLimitedRefetches int64)
-	Revalidation  func() (success, invalidGrant, groupRemoved, errs, staleUsers int64)
+	ActiveLocks  func() int
+	JWKSReady    func() bool
+	JWKSStats    func() (fetchErrors, rateLimitedRefetches int64)
+	Revalidation func() (success, invalidGrant, groupRemoved, errs, staleUsers int64)
+	// LaggingUsers reports users with active credentials whose identity was last
+	// confirmed more than 2 hours ago (they fail closed at 24 hours).
+	LaggingUsers  func() int64
 	QuotaSnapshot func(topN int) storage.QuotaSnapshot
 }
 
@@ -157,7 +160,12 @@ var (
 	)
 	descRevalStale = prometheus.NewDesc(
 		"davd_revalidation_stale_users",
-		"Number of users with active app passwords whose identity revalidation is stale (>24h).",
+		"Number of users with active app passwords or OAuth grants whose identity revalidation is stale (>24h).",
+		nil, nil,
+	)
+	descRevalLagging = prometheus.NewDesc(
+		"davd_revalidation_lagging_users",
+		"Number of users with active credentials whose identity was last confirmed more than 2h ago; their credentials stop working at 24h.",
 		nil, nil,
 	)
 	descQuotaUsedTotal = prometheus.NewDesc(
@@ -189,6 +197,7 @@ func (c *dynamicStatsCollector) Describe(ch chan<- *prometheus.Desc) {
 	ch <- descJWKSRateLimited
 	ch <- descRevalTotal
 	ch <- descRevalStale
+	ch <- descRevalLagging
 	ch <- descQuotaUsedTotal
 	ch <- descQuotaReservedTotal
 	ch <- descQuotaAccountsTotal
@@ -218,6 +227,9 @@ func (c *dynamicStatsCollector) Collect(ch chan<- prometheus.Metric) {
 		ch <- prometheus.MustNewConstMetric(descRevalTotal, prometheus.CounterValue, float64(grpRem), "group_removed")
 		ch <- prometheus.MustNewConstMetric(descRevalTotal, prometheus.CounterValue, float64(errs), "error")
 		ch <- prometheus.MustNewConstMetric(descRevalStale, prometheus.GaugeValue, float64(stale))
+	}
+	if c.p.LaggingUsers != nil {
+		ch <- prometheus.MustNewConstMetric(descRevalLagging, prometheus.GaugeValue, float64(c.p.LaggingUsers()))
 	}
 	if c.p.QuotaSnapshot != nil {
 		snap := c.p.QuotaSnapshot(topNQuotaAccounts)

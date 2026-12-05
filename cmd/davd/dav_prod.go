@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/abraham/davd/internal/auth"
 	"github.com/abraham/davd/internal/authz"
@@ -20,15 +21,6 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 	oidcHTTPClient := auth.NewHTTPClient(auth.DefaultHTTPTimeout)
 	oidcSvc := auth.NewOIDCService(cfg.OIDC.Issuer.String(), oidcHTTPClient, logger)
 
-	bearerAuth := auth.NewBearerAuthenticator(auth.BearerConfig{
-		OIDC:          oidcSvc,
-		Store:         db,
-		Issuer:        cfg.OIDC.Issuer.String(),
-		ClientID:      cfg.OIDC.ClientID,
-		RequiredGroup: cfg.RequiredGroup,
-		HTTPClient:    oidcHTTPClient,
-	})
-
 	appPasswords := auth.NewAppPasswordService(db, masterKey, cfg.RequiredGroup)
 	failureLimiter := auth.NewAuthFailureLimiter()
 
@@ -37,7 +29,6 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 		Store:         db,
 		MasterKey:     masterKey,
 		AppPasswords:  appPasswords,
-		Bearer:        bearerAuth,
 		ClientID:      cfg.OIDC.ClientID,
 		ClientSecret:  cfg.OIDC.ClientSecret,
 		RequiredGroup: cfg.RequiredGroup,
@@ -87,6 +78,7 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 				st := revalidator.Stats()
 				return st.Success, st.InvalidGrant, st.GroupRemoved, st.Errors, st.StaleUsers
 			},
+			LaggingUsers:  func() int64 { return revalidator.Stats().LaggingUsers },
 			QuotaSnapshot: quotaMgr.Snapshot,
 		})
 		metricsServer = server.NewMetricsServer(cfg.MetricsListen, metrics, logger)
@@ -94,20 +86,21 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 
 	portal, err := auth.NewPortalHandler(
 		auth.PortalConfig{
-			PublicURL:     cfg.PublicURL,
-			OIDC:          oidcSvc,
-			Store:         db,
-			LocalStore:    localStore,
-			QuotaManager:  quotaMgr,
-			Shares:        cfg.Shares,
-			MasterKey:     masterKey,
-			AppPasswords:  appPasswords,
-			ClientID:      cfg.OIDC.ClientID,
-			ClientSecret:  cfg.OIDC.ClientSecret,
-			RequiredGroup: cfg.RequiredGroup,
-			DefaultQuota:  cfg.DefaultQuota,
-			HTTPClient:    oidcHTTPClient,
-			Logger:        logger,
+			PublicURL:      cfg.PublicURL,
+			OIDC:           oidcSvc,
+			Store:          db,
+			LocalStore:     localStore,
+			QuotaManager:   quotaMgr,
+			Shares:         cfg.Shares,
+			MasterKey:      masterKey,
+			AppPasswords:   appPasswords,
+			ClientID:       cfg.OIDC.ClientID,
+			ClientSecret:   cfg.OIDC.ClientSecret,
+			RequiredGroup:  cfg.RequiredGroup,
+			DefaultQuota:   cfg.DefaultQuota,
+			HTTPClient:     oidcHTTPClient,
+			Logger:         logger,
+			FailureLimiter: failureLimiter,
 		},
 		auth.WithPortalAuthMetrics(metrics),
 	)
@@ -124,7 +117,6 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 	rateLimitedDAV := auth.PrincipalRateLimit(auth.DefaultPrincipalRateLimit, auth.DefaultPrincipalRateLimitWindow)(davHandler)
 	protectedDAV := auth.Middleware(
 		cfg.PublicURL,
-		bearerAuth,
 		appPasswords,
 		logger,
 		auth.WithAuthFailureLimiter(failureLimiter),
@@ -136,7 +128,8 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 		server.WithReadyCheck("sqlite", db.Ping),
 		server.WithReadyCheck("oidc", oidcSvc.ReadyCheck),
 		server.WithIPRateLimit(server.DefaultIPRateLimit, server.DefaultIPRateLimitWindow),
-		server.WithProtectedResourceMetadata(auth.ProtectedResourceMetadataHandler(cfg.PublicURL, cfg.OIDC.Issuer)),
+		server.WithProtectedResourceMetadata(auth.ProtectedResourceMetadataHandler(cfg.PublicURL)),
+		server.WithAuthorizationServerMetadata(auth.AuthorizationServerMetadataHandler(cfg.PublicURL)),
 		server.WithAccountHandler(portal),
 		server.WithDAVHandler(protectedDAV),
 		server.WithShutdownHook(func(ctx context.Context) error {
@@ -150,7 +143,10 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 	workers := []func(context.Context){
 		oidcSvc.Run,
 		revalidator.Run,
-		auth.NewAuthEpochWatcher(db, appPasswords, bearerAuth, logger).Run,
+		auth.NewAuthEpochWatcher(db, appPasswords, logger).Run,
+		func(ctx context.Context) {
+			auth.RunOAuthJanitor(ctx, db, time.Now, logger)
+		},
 		func(ctx context.Context) {
 			storage.RunReconciler(ctx, localStore, quotaMgr, db.FlushCounters, logger)
 		},

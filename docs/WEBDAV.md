@@ -238,7 +238,7 @@ Every `COPY` and `MOVE` validates the `Destination` header in `dav.Handler` befo
   - If destination exists and `Overwrite: F`, returns `412 Precondition Failed`.
   - If destination exists and `Overwrite: T`, the operation behaves as if `DELETE` (Depth `infinity`) were applied to the destination first (RFC 4918 §9.8.4, §9.9.3), subject to vault-root and scope guards. This includes confirming that no member of the destination is locked by another principal (§5.4).
   - **Destination locks on overwrite** (RFC 4918 §7.5): A lock rooted at the destination URL itself survives an overwriting `COPY`/`MOVE`, and the new resource falls within its scope. This supports save-by-rename clients that write a temporary file and `MOVE` it over a locked original. Locks rooted strictly below an overwritten destination collection are destroyed along with those members.
-  - **Atomic replacement for non-collections** (gap G11): When neither source nor destination is a collection, the destination MUST be replaced atomically rather than deleted first. Same-root `MOVE` uses `rename(2)` over the destination, and `COPY` (or cross-mount `MOVE`) stages the new content and commits it over the destination exactly like `PUT` (§3.5). A failed request then leaves the existing destination intact, consistent with Invariant 4. Overwriting a collection is inherently non-atomic: the destination tree is removed before the copy or rename, and a failure afterwards can leave the destination absent or partial.
+  - **Atomic replacement for non-collections**: When neither source nor destination is a collection, the destination is replaced atomically rather than deleted first. Same-root `MOVE` uses `rename(2)` over the destination, and `QuotaFS.Rename` releases the replaced file's bytes from the account. `COPY` (or cross-mount `MOVE`) stages the new content and commits it over the destination exactly like `PUT` (§3.5). A failed request therefore leaves the existing destination intact, consistent with Invariant 4. Like `PUT`, an overwriting `COPY` reserves the full source size before the commit settles the net difference, so it can return `507` near the quota limit even when the net change is small. The replaced destination's dead properties are discarded and the source's are copied, exactly as with delete-then-copy. Overwriting a collection, or replacing a file with a collection or vice versa, is inherently non-atomic: the destination tree is removed before the copy or rename, and a failure afterwards can leave the destination absent or partial.
 - **Status codes**: `201 Created` when destination did not previously exist; `204 No Content` when an existing destination was overwritten; `207 Multi-Status` on partial failure as described below.
 
 #### `COPY` Specifics
@@ -484,7 +484,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 14-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 15-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
 - **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, and 14 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
@@ -505,6 +505,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 12. `PUT` with `Content-Range` rejected with `400` before any lock, quota, or staging work (§3.5).
 13. `MKCOL` rejects any request body with `415`, including chunked bodies of unknown length, by probing for a single byte (§3.6).
 14. Untagged `If` lists use the same two-step confirmation as tagged lists: the list is evaluated against the request's resources, then each target is confirmed separately, so locks are required only on targets that are actually locked (§5.4).
+15. Atomic file-onto-file overwrite: `COPY`/`MOVE` with `Overwrite: T` skip the up-front destination delete when neither side is a collection, relying on `rename(2)` or a staged commit to replace the destination atomically (§3.7).
 
 ---
 
@@ -539,7 +540,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G11 | Medium | Overwriting a non-collection via `COPY`/`MOVE` replaces it atomically (§3.7) | `RemoveAll(dst)` runs before the copy or rename. A failure afterwards loses the original destination |
 | G14 | Medium | `423` and `409` lock errors carry RFC 4918 §16 `<D:error>` bodies (§5.3, §5.4) | Plain-text status bodies |
 | G21 | Medium | `If-Unmodified-Since` on `PUT`; `If-Match`/`If-Unmodified-Since`/`If-None-Match` on `DELETE`, `COPY`, `MOVE`, `PROPPATCH`, `LOCK` (§4.3) | Only `If-Match`/`If-None-Match` on `PUT` (and `GET`/`HEAD` via `http.ServeContent`) |
 | G5 | Low | Every `405` carries `Allow` (§3.2) | `Allow` is sent only on `OPTIONS` |

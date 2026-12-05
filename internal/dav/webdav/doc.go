@@ -75,4 +75,9 @@
 //     separately (a submitted token if one covers it, otherwise a temporary lock).
 //     Upstream required a submitted token covering every target, so a MOVE of a
 //     locked source to an unlocked destination failed with 412.
+//  15. Atomic file-onto-file overwrite (file.go): when neither source nor
+//     destination is a collection, MOVE renames over the destination and COPY
+//     commits a staged write over it, instead of deleting it first. A failed
+//     overwrite therefore leaves the original destination intact. Upstream always
+//     ran RemoveAll(dst) before copying or renaming.
 package webdav

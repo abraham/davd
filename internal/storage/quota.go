@@ -436,6 +436,26 @@ func (q *QuotaFS) RemoveAll(ctx context.Context, name string) error {
 	return nil
 }
 
+// Rename settles the bytes of a regular file replaced at newName, which the
+// rename frees without going through RemoveAll.
+func (q *QuotaFS) Rename(ctx context.Context, oldName, newName string) error {
+	acct := q.mgr.account(q.accountKey)
+	acct.commitMu.Lock()
+	defer acct.commitMu.Unlock()
+
+	var replaced int64
+	if fi, err := q.Stat(ctx, newName); err == nil && !fi.IsDir() {
+		replaced = fi.Size()
+	}
+	if err := q.UserFS.Rename(ctx, oldName, newName); err != nil {
+		return err
+	}
+	if replaced > 0 {
+		q.mgr.AddUsed(q.accountKey, -replaced)
+	}
+	return nil
+}
+
 type quotaStagedUpload struct {
 	StagedUpload
 	fs         UserFS

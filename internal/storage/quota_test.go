@@ -245,3 +245,41 @@ func TestPurgeExpiredDeletedUsers30DayRetention(t *testing.T) {
 		t.Errorf("recent deleted user row was prematurely purged: %v", err)
 	}
 }
+
+func TestQuotaRenameOverFileReleasesReplacedBytes(t *testing.T) {
+	t.Parallel()
+	rootDir := t.TempDir()
+	lfs, err := storage.OpenLocalFS(rootDir)
+	if err != nil {
+		t.Fatalf("OpenLocalFS: %v", err)
+	}
+	defer lfs.Close()
+
+	qm := storage.NewQuotaManager(rootDir, nil)
+	qm.ConfigureAccount("user:alice", 1<<20, nil)
+	qfs := storage.NewQuotaFS(lfs, qm, "user:alice")
+	ctx := t.Context()
+
+	put := func(name string, size int) {
+		t.Helper()
+		u, err := qfs.StageWrite(ctx, name)
+		if err != nil {
+			t.Fatalf("StageWrite %s: %v", name, err)
+		}
+		if _, err := u.Write(bytes.Repeat([]byte("X"), size)); err != nil {
+			t.Fatalf("Write %s: %v", name, err)
+		}
+		if _, _, err := u.Commit(ctx); err != nil {
+			t.Fatalf("Commit %s: %v", name, err)
+		}
+	}
+	put("/src.bin", 10)
+	put("/dst.bin", 20)
+
+	if err := qfs.Rename(ctx, "/src.bin", "/dst.bin"); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	if got := qm.Used("user:alice"); got != 10 {
+		t.Fatalf("quota Used after rename over file = %d, want 10", got)
+	}
+}

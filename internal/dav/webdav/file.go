@@ -636,7 +636,8 @@ func moveFilesWithLimit(ctx context.Context, fs FileSystem, src, dst string, ove
 		return http.StatusForbidden, errDestinationChildOfSource
 	}
 
-	if _, err := fs.Stat(ctx, src); err != nil {
+	srcFI, err := fs.Stat(ctx, src)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return http.StatusNotFound, err
 		}
@@ -659,12 +660,14 @@ func moveFilesWithLimit(ctx context.Context, fs FileSystem, src, dst string, ove
 	}
 
 	created := false
-	if _, err := fs.Stat(ctx, dst); err != nil {
+	if dstFI, err := fs.Stat(ctx, dst); err != nil {
 		if !os.IsNotExist(err) {
 			return mapFSError(err, http.StatusForbidden), err
 		}
 		created = true
-	} else if overwrite {
+	} else if !overwrite {
+		return http.StatusPreconditionFailed, os.ErrExist
+	} else if srcFI.IsDir() || dstFI.IsDir() {
 		// Section 9.9.3 says that "If a resource exists at the destination
 		// and the Overwrite header is "T", then prior to performing the move,
 		// the server must perform a DELETE with "Depth: infinity" on the
@@ -672,9 +675,10 @@ func moveFilesWithLimit(ctx context.Context, fs FileSystem, src, dst string, ove
 		if err := fs.RemoveAll(ctx, dst); err != nil {
 			return mapFSError(err, http.StatusForbidden), err
 		}
-	} else {
-		return http.StatusPreconditionFailed, os.ErrExist
 	}
+	// A non-collection destination is left in place: Rename replaces it atomically,
+	// and the cross-mount fallback commits over it like PUT, so a failed MOVE never
+	// loses the original destination.
 	if err := fs.Rename(ctx, src, dst); err != nil {
 		if errors.Is(err, ErrCrossMount) {
 			// Cross-mount MOVE: copy + delete. Not atomic; partial delete failure returns 207 (§4.1).
@@ -832,7 +836,7 @@ func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, ove
 	srcPerm := srcStat.Mode() & os.ModePerm
 
 	created := false
-	if _, err := fs.Stat(ctx, dst); err != nil {
+	if dstFI, err := fs.Stat(ctx, dst); err != nil {
 		if os.IsNotExist(err) {
 			created = true
 		} else {
@@ -842,8 +846,13 @@ func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, ove
 		if !overwrite {
 			return http.StatusPreconditionFailed, os.ErrExist
 		}
-		if err := fs.RemoveAll(ctx, dst); err != nil && !os.IsNotExist(err) {
-			return mapFSError(err, http.StatusForbidden), err
+		// A file replacing a file is committed atomically over the destination by
+		// StagedFileSystem, so a failed copy leaves the original intact.
+		_, staged := fs.(StagedFileSystem)
+		if !staged || srcStat.IsDir() || dstFI.IsDir() {
+			if err := fs.RemoveAll(ctx, dst); err != nil && !os.IsNotExist(err) {
+				return mapFSError(err, http.StatusForbidden), err
+			}
 		}
 	}
 

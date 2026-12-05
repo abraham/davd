@@ -323,7 +323,10 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 		t.Fatalf("WebDAV PUT with minted app password = %d, want 201", putRec.Code)
 	}
 
-	// 7. Step-up enforcement: after 11 minutes, minting redirects to /_/login?stepup=1.
+	// 7. Step-up enforcement: after 11 minutes, minting redirects same-origin to
+	//    /_/account (never through /_/login to the cross-origin IdP, which would
+	//    violate CSP form-action 'self'), and /_/account renders a GET link to
+	//    /_/login?stepup=1 that initiates OIDC re-authentication with max_age=600.
 	clockMu.Lock()
 	curTime = curTime.Add(11 * time.Minute)
 	clockMu.Unlock()
@@ -331,8 +334,23 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 		"Content-Type":   "application/x-www-form-urlencoded",
 		"Sec-Fetch-Site": "same-origin",
 	})
-	if stepUpRec.Code != http.StatusSeeOther || !strings.Contains(stepUpRec.Header().Get("Location"), "stepup=1") {
-		t.Fatalf("expected step-up redirect after 11m, got (%d, %q)", stepUpRec.Code, stepUpRec.Header().Get("Location"))
+	if stepUpRec.Code != http.StatusSeeOther || stepUpRec.Header().Get("Location") != "/_/account" {
+		t.Fatalf("expected same-origin redirect to /_/account after 11m, got (%d, %q)", stepUpRec.Code, stepUpRec.Header().Get("Location"))
+	}
+	stepUpAcctRec := doPortal(http.MethodGet, "/_/account", nil, nil)
+	if stepUpAcctRec.Code != http.StatusOK {
+		t.Fatalf("GET /_/account after step-up redirect = %d, want 200", stepUpAcctRec.Code)
+	}
+	stepUpBody := stepUpAcctRec.Body.String()
+	if !strings.Contains(stepUpBody, `href="/_/login?stepup=1"`) {
+		t.Errorf("expected step-up GET link in /_/account HTML")
+	}
+	if strings.Contains(stepUpBody, `action="/_/account/tokens"`) {
+		t.Errorf("mint form should not be rendered when NeedsStepUp is true")
+	}
+	stepUpLoginRec := doPortal(http.MethodGet, "/_/login?stepup=1", nil, nil)
+	if stepUpLoginRec.Code != http.StatusFound || !strings.Contains(stepUpLoginRec.Header().Get("Location"), "max_age=600") {
+		t.Fatalf("GET /_/login?stepup=1 = (%d, %q), want 302 with max_age=600", stepUpLoginRec.Code, stepUpLoginRec.Header().Get("Location"))
 	}
 
 	// 8. Hourly identity revalidation updates groups snapshot and rotated refresh token.

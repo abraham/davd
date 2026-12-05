@@ -452,9 +452,17 @@ func (p *PortalHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *PortalHandler) handleAccount(w http.ResponseWriter, r *http.Request) {
+	now := p.now().UTC()
 	sess, ok := p.currentSession(r)
 	if !ok {
-		p.renderAccount(w, r, ui.AccountPageData{Authenticated: false})
+		var errMsg string
+		if flash := p.consumeFlash(w, r, now); flash != nil {
+			errMsg = flash.ErrorMessage
+		}
+		p.renderAccount(w, r, ui.AccountPageData{
+			Authenticated: false,
+			ErrorMessage:  errMsg,
+		})
 		return
 	}
 
@@ -483,15 +491,7 @@ func (p *PortalHandler) handleAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := p.now().UTC()
-	var flash *flashCookie
-	var fc flashCookie
-	if err := p.readEncryptedCookie(r, flashCookieName, &fc); err == nil {
-		p.clearCookie(w, flashCookieName)
-		if now.Unix() <= fc.ExpiresAt {
-			flash = &fc
-		}
-	}
+	flash := p.consumeFlash(w, r, now)
 
 	var mintedView *ui.MintedTokenView
 	var errMsg string
@@ -574,7 +574,9 @@ func (p *PortalHandler) renderAccount(w http.ResponseWriter, r *http.Request, da
 func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) {
 	sess, ok := p.currentSession(r)
 	if !ok {
-		http.Redirect(w, r, "/_/login?return=/_/account", http.StatusSeeOther)
+		// Redirect same-origin instead of /_/login: CSP form-action 'self' blocks
+		// form-initiated redirect chains that cross to the OIDC provider's origin.
+		p.redirectWithError(w, r, "Your session expired. Please sign in again.")
 		return
 	}
 	if _, ok := p.requireActiveUser(w, r, sess); !ok {
@@ -583,8 +585,9 @@ func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) 
 
 	now := p.now().UTC()
 	// Step-up authentication: minting requires an interactive login within the last 10 minutes (§2.2).
+	// Redirect same-origin to /_/account, which renders a GET link to /_/login?stepup=1.
 	if now.Sub(time.Unix(sess.AuthTime, 0).UTC()) > StepUpMaxAge {
-		http.Redirect(w, r, "/_/login?stepup=1&return=/_/account", http.StatusSeeOther)
+		p.redirectWithError(w, r, "Please confirm your login before creating an app password.")
 		return
 	}
 
@@ -668,7 +671,7 @@ func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) 
 func (p *PortalHandler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 	sess, ok := p.currentSession(r)
 	if !ok {
-		http.Redirect(w, r, "/_/login?return=/_/account", http.StatusSeeOther)
+		p.redirectWithError(w, r, "Your session expired. Please sign in again.")
 		return
 	}
 	if _, ok := p.requireActiveUser(w, r, sess); !ok {
@@ -723,6 +726,18 @@ func (p *PortalHandler) requireActiveUser(w http.ResponseWriter, r *http.Request
 		return nil, false
 	}
 	return u, true
+}
+
+func (p *PortalHandler) consumeFlash(w http.ResponseWriter, r *http.Request, now time.Time) *flashCookie {
+	var fc flashCookie
+	if err := p.readEncryptedCookie(r, flashCookieName, &fc); err != nil {
+		return nil
+	}
+	p.clearCookie(w, flashCookieName)
+	if now.Unix() > fc.ExpiresAt {
+		return nil
+	}
+	return &fc
 }
 
 func (p *PortalHandler) redirectWithError(w http.ResponseWriter, r *http.Request, msg string) {

@@ -508,6 +508,88 @@ func TestPerRootLocksIsolationCapAndTTLClamp(t *testing.T) {
 	}
 }
 
+func TestTaggedIfListDoesNotBypassLocksOnRequestTargets(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupDAVEnv(t)
+
+	lockBody := `<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+</D:lockinfo>`
+	lock := func(user, target string) string {
+		t.Helper()
+		rec := doReq(h, "LOCK", target, strings.NewReader(lockBody), map[string]string{
+			"X-Test-User":  user,
+			"X-Test-Share": "team",
+		})
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("%s LOCK %s = %d, want 201", user, target, rec.Code)
+		}
+		return rec.Header().Get("Lock-Token")
+	}
+	headers := func(user, ifHdr string, extra ...string) map[string]string {
+		m := map[string]string{"X-Test-User": user, "X-Test-Share": "team", "If": ifHdr}
+		for i := 0; i+1 < len(extra); i += 2 {
+			m[extra[i]] = extra[i+1]
+		}
+		return m
+	}
+
+	lock("alice", "/dav/shared/team/alice.txt")
+	bobToken := lock("bob", "/dav/shared/team/bob.txt")
+	// Lock-Token values are Coded-URLs ("<urn:uuid:...>"), the same form the If header uses.
+	bobTagged := "<https://dav.example.com/dav/shared/team/bob.txt> (" + bobToken + ")"
+
+	// Bob's valid tagged list for his own file must not unlock Alice's file.
+	for _, tc := range []struct {
+		method, target string
+		extra          []string
+	}{
+		{http.MethodPut, "/dav/shared/team/alice.txt", nil},
+		{http.MethodDelete, "/dav/shared/team/alice.txt", nil},
+		{"PROPPATCH", "/dav/shared/team/alice.txt", nil},
+		{"MOVE", "/dav/shared/team/alice.txt", []string{"Destination", "/dav/shared/team/moved.txt"}},
+		{"COPY", "/dav/shared/team/bob.txt", []string{"Destination", "/dav/shared/team/alice.txt"}},
+	} {
+		var body io.Reader
+		switch tc.method {
+		case http.MethodPut:
+			body = strings.NewReader("bob")
+		case "PROPPATCH":
+			body = strings.NewReader(`<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:z"><D:set><D:prop><Z:p>x</Z:p></D:prop></D:set></D:propertyupdate>`)
+		}
+		rec := doReq(h, tc.method, tc.target, body, headers("bob", bobTagged, tc.extra...))
+		if rec.Code != http.StatusLocked {
+			t.Errorf("Bob %s %s with tagged If for his own lock = %d, want 423", tc.method, tc.target, rec.Code)
+		}
+	}
+
+	// A tagged list naming the Request-URI itself still authorizes the write.
+	rec := doReq(h, http.MethodPut, "/dav/shared/team/bob.txt", strings.NewReader("bob v2"), headers("bob", bobTagged))
+	if rec.Code != http.StatusNoContent {
+		t.Errorf("Bob PUT own locked file with self-tagged If = %d, want 204", rec.Code)
+	}
+
+	// Tokens submitted in any list count: MOVE with source and destination tokens in
+	// separate tagged lists succeeds when both are owned by the caller.
+	srcToken := lock("bob", "/dav/shared/team/src.txt")
+	dstToken := lock("bob", "/dav/shared/team/dst.txt")
+	ifHdr := "<https://dav.example.com/dav/shared/team/src.txt> (" + srcToken + ") " +
+		"<https://dav.example.com/dav/shared/team/dst.txt> (" + dstToken + ")"
+	rec = doReq(h, "MOVE", "/dav/shared/team/src.txt", nil, headers("bob", ifHdr, "Destination", "/dav/shared/team/dst.txt"))
+	if rec.Code != http.StatusNoContent {
+		t.Errorf("Bob MOVE with src+dst tokens across lists = %d, want 204: %s", rec.Code, rec.Body.String())
+	}
+
+	// A tagged list that does not evaluate true fails the If header with 412.
+	rec = doReq(h, http.MethodPut, "/dav/shared/team/bob.txt", strings.NewReader("x"),
+		headers("bob", "<https://dav.example.com/dav/shared/team/alice.txt> ("+bobToken+")"))
+	if rec.Code != http.StatusPreconditionFailed {
+		t.Errorf("tagged list with non-matching token = %d, want 412", rec.Code)
+	}
+}
+
 type sendfileSpyRecorder struct {
 	*httptest.ResponseRecorder
 	sawOSFileInReadFrom bool

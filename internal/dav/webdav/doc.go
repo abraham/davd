@@ -37,4 +37,10 @@
 //     evaluates Condition.Not and Condition.ETag conjunctions in If headers
 //     (RFC 4918 §10.4.3), and rejects invalid empty prefixed xmlns declarations
 //     (XML Namespaces 1.0 §3) in internal/xml.
+//  8. Tagged If-list lock confirmation (webdav.go, davd_ext.go): a matching
+//     tagged list only proves the If header true for its tagged resource; the
+//     Request-URI and Destination are then confirmed separately, each either
+//     unlocked or covered by a caller-owned token submitted anywhere in the If
+//     header (423 otherwise). Upstream confirmed only the tagged resource, letting
+//     any lock holder modify resources locked by another principal.
 package webdav

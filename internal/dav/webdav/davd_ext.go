@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -528,3 +529,113 @@ func (e *partialMoveError) Error() string {
 }
 
 func (e *partialMoveError) Unwrap() error { return e.err }
+
+// submittedTokens returns every positive lock token appearing anywhere in the If
+// header. RFC 4918 treats a token as submitted regardless of which list carries it.
+func (ih ifHeader) submittedTokens() []string {
+	var tokens []string
+	seen := make(map[string]struct{})
+	for _, l := range ih.lists {
+		for _, c := range l.conditions {
+			if c.Token == "" || c.Not {
+				continue
+			}
+			if _, dup := seen[c.Token]; dup {
+				continue
+			}
+			seen[c.Token] = struct{}{}
+			tokens = append(tokens, c.Token)
+		}
+	}
+	return tokens
+}
+
+// confirmTaggedList evaluates a tagged If list against its own resource and, when it
+// matches, separately confirms the request's real targets (RFC 4918 §7, §10.4). It
+// returns ErrConfirmationFailed only when the list itself does not match, so the
+// caller can try the next list; any other error is final.
+func (h *Handler) confirmTaggedList(tagged, src, dst string, conds []Condition, submitted []string) (func(), int, error) {
+	now := time.Now()
+	probe, err := h.LockSystem.Confirm(now, tagged, "", conds...)
+	if err != nil {
+		if errors.Is(err, ErrConfirmationFailed) {
+			return nil, 0, err
+		}
+		return nil, http.StatusInternalServerError, err
+	}
+	probe()
+	return h.confirmSubmittedLocks(now, src, dst, submitted)
+}
+
+// confirmSubmittedLocks requires each non-empty target to be either covered by one
+// of the caller's submitted lock tokens or not locked at all; otherwise it fails
+// with 423 Locked. The returned release func must be called when the request ends.
+func (h *Handler) confirmSubmittedLocks(now time.Time, src, dst string, submitted []string) (func(), int, error) {
+	var lockedNames, unlockedNames []string
+	var conds []Condition
+	for _, name := range []string{src, dst} {
+		if name == "" {
+			continue
+		}
+		tok, err := h.coveringToken(now, name, submitted)
+		if err != nil {
+			return nil, http.StatusInternalServerError, err
+		}
+		if tok == "" {
+			unlockedNames = append(unlockedNames, name)
+			continue
+		}
+		lockedNames = append(lockedNames, name)
+		conds = append(conds, Condition{Token: tok})
+	}
+
+	release := func() {}
+	if len(lockedNames) > 0 {
+		name1 := ""
+		if len(lockedNames) > 1 {
+			name1 = lockedNames[1]
+		}
+		r, err := h.LockSystem.Confirm(now, lockedNames[0], name1, conds...)
+		if err != nil {
+			if errors.Is(err, ErrConfirmationFailed) {
+				return nil, StatusLocked, ErrLocked
+			}
+			return nil, http.StatusInternalServerError, err
+		}
+		release = r
+	}
+
+	// Targets not covered by a submitted token must not be locked by anyone.
+	var tempTokens []string
+	releaseAll := func() {
+		for _, t := range tempTokens {
+			_ = h.LockSystem.Unlock(now, t)
+		}
+		release()
+	}
+	for _, name := range unlockedNames {
+		tok, status, err := h.lock(now, name)
+		if err != nil {
+			releaseAll()
+			return nil, status, err
+		}
+		tempTokens = append(tempTokens, tok)
+	}
+	return releaseAll, 0, nil
+}
+
+// coveringToken returns the first submitted token whose lock covers name and is
+// claimable by the caller, or "" if none does.
+func (h *Handler) coveringToken(now time.Time, name string, submitted []string) (string, error) {
+	for _, tok := range submitted {
+		probe, err := h.LockSystem.Confirm(now, name, "", Condition{Token: tok})
+		if err == nil {
+			probe()
+			return tok, nil
+		}
+		if !errors.Is(err, ErrConfirmationFailed) {
+			return "", err
+		}
+	}
+	return "", nil
+}

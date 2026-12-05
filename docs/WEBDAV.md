@@ -19,7 +19,7 @@ This specification is normative. Where the current implementation does not yet m
 | **Credential scoping** | Segment-boundary `path_prefix` enforcement + filtered ancestor listings | Implemented |
 | **Atomic staged `PUT`** | Per-root `.davd-tmp/` staging with explicit `Commit()`, preconditions, and early quota `507` | Implemented |
 | **Streaming `PROPFIND` + gzip** | Batched `ReadDir(256)` walk, zero-reflection live-prop streaming, `gzip.BestSpeed` | Implemented |
-| **Per-root Class 2 locking** | One in-memory `LockSystem` per physical storage root (`LockManager`) with per-principal caps | Partial — see §10 (G1–G4, G8, G14) |
+| **Per-root Class 2 locking** | One in-memory `LockSystem` per physical storage root (`LockManager`) with per-principal caps | Partial — see §10 (G2–G4, G8, G14) |
 | **`Destination` & `Overwrite` hardening** | Origin validation against `public_url`, path-only rewrite, cross-mount copy + delete `MOVE` | Implemented |
 | **Zero-copy `GET`/`HEAD` + XSS defense** | Bare `*os.File` → `http.ServeContent` (`sendfile`) with `CSP: sandbox`, `nosniff`, `attachment` | Implemented |
 | **Upstream fork security tracking** | Pinned upstream commit + weekly diff workflow (`.github/workflows/upstream-webdav-diff.yml`) | Implemented |
@@ -400,7 +400,7 @@ RFC 4918 separates two checks that MUST both pass before a state-changing method
 - **Token conditions**: A token matches when it identifies an unexpired lock, owned by the caller, whose scope covers the list's resource. `Not` inverts the result.
 - **ETag conditions**: Evaluated with strong comparison (honoring `Condition.Not`) against the list's resource.
 - If **every** state list fails, the request fails with **`412 Precondition Failed`** per RFC 4918 §10.4.1.
-- A tagged list that matches only shows the `If` header is true. It MUST NOT be treated as confirming locks on the Request-URI or `Destination`. Treating it that way, as upstream `x/net/webdav` does, lets a client holding any lock modify resources locked by someone else (gap G1).
+- A tagged list that matches only shows the `If` header is true. It MUST NOT be treated as confirming locks on the Request-URI or `Destination`. Treating it that way, as upstream `x/net/webdav` does, lets a client holding any lock modify resources locked by someone else. `davd` therefore runs (B) separately whenever a tagged list matches: the Request-URI and `Destination` must each be unlocked, or covered by a caller-owned token submitted anywhere in the `If` header, or the request fails with `423 Locked`.
 
 #### (B) Lock-token submission (RFC 4918 §6, §7.4, §9.10.6)
 
@@ -416,7 +416,7 @@ The request's **affected set** is:
 For every unexpired lock that covers any resource in the affected set, the caller MUST have submitted that lock's token somewhere in the `If` header, and MUST own it. A lock covers a resource when it is rooted at the resource, or rooted at an ancestor with depth `infinity`. A lock on a collection, of any depth, also covers that collection's **membership**: adding or removing an internal member of a locked collection requires its token (RFC 4918 §7.4). Otherwise the request fails with `423 Locked` and a `<D:lock-token-submitted>` error body listing the root of each unsatisfied lock (gap G14).
 
 - A token is required only for resources that are actually locked. Submitting the source's token is sufficient to `MOVE` a locked file to an unlocked destination (gap G8).
-- **Implementation via temporary locks**: `confirmLocks` enforces (B) by acquiring temporary locks on the affected resources for the duration of the request, exempting locks whose tokens the caller submitted. The temporary locks MUST be taken on the real Request-URI and `Destination`, never on `If`-tag resources (gap G1). For `DELETE`, the `MOVE` source, and overwritten collection destinations they MUST have depth `infinity`, and they MUST also conflict with depth-0 locks on the parent collection (gap G2). Zero-depth temporary locks alone do not detect locked members or locked parents.
+- **Implementation via temporary locks**: `confirmLocks` enforces (B) by acquiring temporary locks on the affected resources for the duration of the request, exempting locks whose tokens the caller submitted. The temporary locks MUST be taken on the real Request-URI and `Destination`, never on `If`-tag resources. For `DELETE`, the `MOVE` source, and overwritten collection destinations they MUST have depth `infinity`, and they MUST also conflict with depth-0 locks on the parent collection (gap G2). Zero-depth temporary locks alone do not detect locked members or locked parents.
 - **Cross-root operations**: Positive token conditions are routed by `rootKey` to each root's `LockSystem`. When a two-resource operation (`MOVE` across mounts) spans two roots, `compositeLockSystem.Confirm` locks the two root stores in **deterministic ascending `rootKey` order** and releases the first if the second fails, preventing deadlocks.
 
 ---
@@ -480,10 +480,10 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 7-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 8-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
-- **Upstream defects**: Gaps G1, G2, G3, G4, and G8 are inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
+- **Upstream defects**: Gaps G2, G3, G4, and G8 are inherited from upstream `x/net/webdav`, as was the tagged-`If`-list lock bypass fixed in divergence 8. Fixes SHOULD also be reported upstream.
 
 ### 8.2 Tracked Divergences from Upstream
 
@@ -494,6 +494,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 5. `1 MiB` `http.MaxBytesReader` cap on `PROPFIND`, `PROPPATCH`, and `LOCK` XML bodies (`413`).
 6. `POST` rejected (`405`) and omitted from `Allow`; `GET`/`HEAD` browser hardening (`CSP: sandbox`, `nosniff`, `Content-Disposition: attachment` for active MIME types); bare `*os.File` preserved for `sendfile`; `Handler.PublicHost` accepted in tagged `If` headers.
 7. `LOCK` creation via `StagedFileSystem` (`409` on missing parent), shared write locks (RFC 4918 §6.1), full `Condition.Not` + `Condition.ETag` evaluation in `If` headers (RFC 4918 §10.4.3), and rejection of invalid empty prefixed `xmlns` declarations in `internal/xml`.
+8. Tagged `If`-list lock confirmation: a matching tagged list only proves the `If` header true; the Request-URI and `Destination` are then confirmed separately against all submitted tokens (`423` otherwise) (§5.4).
 
 ---
 
@@ -503,7 +504,7 @@ Changes to `internal/dav/` or `internal/dav/webdav/` MUST satisfy all four verif
 
 1. **Unit & race suite (`go test -race -count=1 ./internal/dav/... ./internal/authz/...`)**:
    - Method semantics, preconditions (`If-Match`/`If-None-Match`), staged `PUT` abort safety, quota reservation & `507` early rejection, `Destination` validation & host rewriting, `Overwrite` defaults, cross-mount `MOVE` + `207` partial failure, `COPY` entry cap + `RemoveCreatedTree` cleanup, per-root lock isolation/caps/principal ownership, `path_prefix` filtered ancestor traversal, and vault-root `403` guards.
-   - **Lock-integrity regressions** (required when closing G1–G3 and G8). Each scenario uses two principals sharing one space:
+   - **Lock-integrity regressions** (required when closing G2, G3, and G8; the tagged-`If` case is covered by `TestTaggedIfListDoesNotBypassLocksOnRequestTargets`). Each scenario uses two principals sharing one space:
      - A tagged `If` list carrying the caller's own token for resource X MUST NOT permit `PUT`/`DELETE` of resource Y locked by another principal (`423`).
      - `DELETE` or `MOVE` of a collection whose member is locked by another principal MUST fail (`423`).
      - `PUT` of a new member into a collection depth-0-locked by another principal MUST fail (`423`).
@@ -528,7 +529,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G1 | **High** | Tagged `If` lists never confirm locks on the Request-URI or `Destination`; lock-token submission is checked separately (§5.4) | `confirmLocks` replaces the source with the tag path and confirms only that path. A caller holding any lock can modify a resource locked by another principal |
 | G2 | **High** | Temporary locks for `DELETE`, the `MOVE` source, and overwritten destinations are depth `infinity` and conflict with depth-0 parent locks (§5.4) | Temporary locks are zero-depth (`Handler.lock`). Locked members and depth-0-locked parents are not detected, so `DELETE`/`MOVE` of a collection with a locked member succeeds |
 | G3 | **High** | `DELETE`, `MOVE` (source), and overwriting `COPY`/`MOVE` (destination) destroy locks rooted in the removed tree (§3.6, §3.7, §5.2) | Locks remain until expiry (≤ 1 h). A recreated path stays locked |
 | G4 | **High** | `DAV:lockdiscovery` is returned by `PROPFIND` (§4.1; RFC 4918 §18.2) | Not exposed (`404` in propstat) |

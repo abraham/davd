@@ -680,3 +680,151 @@ func TestOAuthCodeForDeletedVaultCannotBeExchanged(t *testing.T) {
 		t.Errorf("exchange for deleted vault = %d, want 400", got)
 	}
 }
+
+// lateCredentialStore inserts credentials for a vault right after the first vault revocation
+// sweep, as a concurrent app-password mint or code exchange that already confirmed the vault
+// existed would.
+type lateCredentialStore struct {
+	store.Store
+	once sync.Once
+	late func()
+}
+
+func (s *lateCredentialStore) RevokeVaultAccess(ctx context.Context, userID, vaultPrefix string, revokedAt time.Time) ([]string, error) {
+	keys, err := s.Store.RevokeVaultAccess(ctx, userID, vaultPrefix, revokedAt)
+	s.once.Do(s.late)
+	return keys, err
+}
+
+func TestDeleteVaultRevokesCredentialsCreatedConcurrently(t *testing.T) {
+	t.Parallel()
+	e := newOAuthTestEnv(t)
+	add := func(keyID, kind, pathPrefix string) {
+		t.Helper()
+		tok := &store.AppToken{
+			KeyID: keyID, UserID: e.user.ID, Name: keyID, Kind: kind, SecretHash: []byte("x"),
+			PathPrefix: pathPrefix, ExpiresAt: e.clock().Add(time.Hour), CreatedAt: e.clock(),
+		}
+		if kind != store.TokenKindAppPassword {
+			tok.GrantID, tok.ClientID = "grant-"+keyID, "client"
+		}
+		if err := e.st.CreateAppToken(t.Context(), tok); err != nil {
+			t.Fatalf("CreateAppToken(%s): %v", keyID, err)
+		}
+	}
+	add("existing0001", store.TokenKindAppPassword, "/home/Notes")
+	add("sibling00001", store.TokenKindAppPassword, "/home/Notes2")
+	e.portal.store = &lateCredentialStore{Store: e.st, late: func() {
+		add("latemint0001", store.TokenKindAppPassword, "/home/Notes")
+		add("latesub00001", store.TokenKindAppPassword, "/home/Notes/sub")
+		add("lateoauth001", store.TokenKindOAuthAccess, "/home/Notes")
+	}}
+
+	if rec := e.postForm("/_/vaults/Notes/delete", url.Values{"confirm": {"1"}}, true); rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/_/account" {
+		t.Fatalf("delete vault = (%d, %q)", rec.Code, rec.Header().Get("Location"))
+	}
+	for _, keyID := range []string{"existing0001", "latemint0001", "latesub00001", "lateoauth001"} {
+		if tok, err := e.st.GetAppToken(t.Context(), keyID); err != nil || tok.RevokedAt == nil {
+			t.Errorf("%s survived vault deletion: %+v, %v", keyID, tok, err)
+		}
+	}
+	if tok, err := e.st.GetAppToken(t.Context(), "sibling00001"); err != nil || tok.RevokedAt != nil {
+		t.Errorf("token for sibling vault Notes2 was revoked: %+v, %v", tok, err)
+	}
+}
+
+func TestVaultNamesMustMatchExactly(t *testing.T) {
+	t.Parallel()
+	e := newOAuthTestEnv(t)
+	clientID := e.register("http://127.0.0.1/cb")
+	_, challenge := pkcePair()
+
+	// On case-insensitive filesystems Stat("notes") finds "Notes", but credentials bind to the
+	// exact name, so differently spelled names must not resolve to the vault.
+	if rec := e.postForm("/_/vaults/notes/delete", url.Values{"confirm": {"1"}}, true); rec.Code != http.StatusNotFound {
+		t.Errorf("delete differently cased vault = %d, want 404", rec.Code)
+	}
+	if ok, err := e.portal.vaultExists(t.Context(), e.user.ID, "Notes"); err != nil || !ok {
+		t.Fatalf("vault Notes after rejected delete: exists=%v err=%v", ok, err)
+	}
+	params := authorizeParamsFor(clientID, "http://127.0.0.1:5000/cb", "dav:write", "https://dav.example.com/dav/home/notes", challenge)
+	if rec := e.do(http.MethodGet, "/_/oauth/authorize?"+params.Encode(), nil, nil, true); rec.Code != http.StatusNotFound {
+		t.Errorf("consent for differently cased vault = %d, want 404", rec.Code)
+	}
+}
+
+func TestOAuthAuthorizeRequestFitsStepUpLoginCookie(t *testing.T) {
+	t.Parallel()
+	e := newOAuthTestEnv(t)
+	const redirectURI = "http://127.0.0.1:5000/cb"
+	clientID := e.register("http://127.0.0.1/cb")
+	_, challenge := pkcePair()
+
+	// Characters that re-encode to %XX can triple a state that is within its 512-byte limit.
+	params := authorizeParamsFor(clientID, redirectURI, "dav:write", "", challenge)
+	params.Set("state", strings.Repeat(":", 500))
+	rec := e.do(http.MethodGet, "/_/oauth/authorize?"+params.Encode(), nil, nil, false)
+	loc, _ := url.Parse(rec.Header().Get("Location"))
+	if rec.Code != http.StatusFound || !strings.HasPrefix(loc.String(), redirectURI) || loc.Query().Get("error") != "invalid_request" {
+		t.Fatalf("oversized authorize request = (%d, %q), want invalid_request redirect to the client", rec.Code, loc)
+	}
+
+	// The largest accepted request still fits in the login state cookie after step-up.
+	params.Set("state", strings.Repeat("s", 512))
+	params.Set("scope", "dav:write offline_access x")
+	params.Set("scope", params.Get("scope")+strings.Repeat("x", maxLoginReturnBytes-len(authorizeReturnPath(params))))
+	if n := len(authorizeReturnPath(params)); n != maxLoginReturnBytes {
+		t.Fatalf("test setup: return path is %d bytes, want %d", n, maxLoginReturnBytes)
+	}
+	rec = e.do(http.MethodGet, "/_/oauth/authorize?"+params.Encode(), nil, nil, false)
+	loc, _ = url.Parse(rec.Header().Get("Location"))
+	if rec.Code != http.StatusFound || loc.Path != "/_/login" {
+		t.Fatalf("max-size authorize request without session = (%d, %q), want step-up redirect", rec.Code, loc)
+	}
+	if _, err := e.portal.cookies.Encode(loginCookieName, loginStateCookie{
+		State: strings.Repeat("s", 43), Nonce: strings.Repeat("n", 43), CodeVerifier: strings.Repeat("v", 43),
+		ReturnTo: loc.Query().Get("return"), StepUp: true, ExpiresAt: e.clock().Unix(),
+	}); err != nil {
+		t.Fatalf("login state cookie for max-size authorize request: %v", err)
+	}
+}
+
+func TestOAuthRefreshCanNarrowWriteGrantToReadOnly(t *testing.T) {
+	t.Parallel()
+	e := newOAuthTestEnv(t)
+	const redirectURI = "http://127.0.0.1:5000/cb"
+	clientID := e.register("http://127.0.0.1/cb")
+	verifier, challenge := pkcePair()
+	code := e.approve(authorizeParamsFor(clientID, redirectURI, "dav:write offline_access", "https://dav.example.com/dav/home/Notes", challenge), nil)
+	_, body := e.token(url.Values{
+		"grant_type": {"authorization_code"}, "client_id": {clientID}, "code": {code},
+		"redirect_uri": {redirectURI}, "code_verifier": {verifier},
+	})
+	refresh := func(tok, scope string) (int, map[string]any) {
+		form := url.Values{"grant_type": {"refresh_token"}, "client_id": {clientID}, "refresh_token": {tok}}
+		if scope != "" {
+			form.Set("scope", scope)
+		}
+		return e.token(form)
+	}
+
+	status, body := refresh(body["refresh_token"].(string), "dav:read")
+	if status != http.StatusOK || body["scope"] != "dav:read offline_access" {
+		t.Fatalf("narrowing refresh = %d %v, want dav:read access token", status, body)
+	}
+	if got := e.davStatus(http.MethodPut, "/dav/home/Notes/n.txt", "Bearer "+body["access_token"].(string)); got != http.StatusForbidden {
+		t.Errorf("PUT with narrowed access token = %d, want 403", got)
+	}
+	if status, body := refresh(body["refresh_token"].(string), "dav:read dav:write"); status != http.StatusBadRequest || body["error"] != "invalid_scope" {
+		t.Errorf("refresh with both dav scopes = %d %v, want invalid_scope", status, body)
+	}
+
+	// The rotated refresh token keeps the original write scope.
+	status, body = refresh(body["refresh_token"].(string), "")
+	if status != http.StatusOK || body["scope"] != "dav:write offline_access" {
+		t.Fatalf("refresh without scope = %d %v, want the original dav:write grant", status, body)
+	}
+	if got := e.davStatus(http.MethodPut, "/dav/home/Notes/n.txt", "Bearer "+body["access_token"].(string)); got != http.StatusCreated {
+		t.Errorf("PUT with full-scope access token = %d, want 201", got)
+	}
+}

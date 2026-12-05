@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/coreos/go-oidc/v3/oidc"
 	"golang.org/x/oauth2"
 
 	"github.com/abraham/davd/internal/audit"
@@ -221,7 +222,7 @@ func (r *Revalidator) RevalidateUser(ctx context.Context, u *store.User) error {
 		return err
 	}
 
-	groups, err := r.fetchGroups(reqCtx, tok.AccessToken, u.Subject)
+	groups, err := r.refreshedGroups(reqCtx, tok, u)
 	if err != nil {
 		r.statErrors.Add(1)
 		audit.Warn(ctx, r.logger, audit.EventRevalidationUserInfoError, "user_id", u.ID, "error", err)
@@ -265,54 +266,125 @@ func (r *Revalidator) disableUser(ctx context.Context, userID string) error {
 	return nil
 }
 
-func (r *Revalidator) fetchGroups(ctx context.Context, accessToken, expectedSub string) ([]string, error) {
-	uiURL := r.oidc.UserInfoURL()
-	if uiURL == "" {
+// errGroupsUnavailable means neither the refreshed ID token nor userinfo carried a groups
+// claim, so group membership cannot be confirmed (it is not evidence of removal).
+var errGroupsUnavailable = errors.New("identity provider returned no groups claim on refresh")
+
+// refreshedGroups returns the user's groups from the same sources as login (§3.4, §7): the
+// verified refreshed ID token's groups claim, otherwise userinfo. When neither carries the
+// claim and there is something to confirm (required_group or existing group-based access),
+// revalidation fails so the 24 h staleness window applies instead of a false offboarding.
+func (r *Revalidator) refreshedGroups(ctx context.Context, tok *oauth2.Token, u *store.User) ([]string, error) {
+	if rawIDToken, _ := tok.Extra("id_token").(string); rawIDToken != "" {
+		groups, ok, err := r.idTokenGroups(ctx, rawIDToken, u.Subject)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			return groups, nil
+		}
+	}
+	groups, ok, err := r.fetchGroups(ctx, tok.AccessToken, u.Subject)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		return groups, nil
+	}
+	if r.requiredGroup == "" && len(u.GroupsSnapshot) == 0 {
 		return []string{}, nil
 	}
+	return nil, errGroupsUnavailable
+}
+
+// idTokenGroups verifies an ID token returned by a refresh (OIDC Core §12.2: same issuer,
+// audience, and subject) and returns its groups claim, reporting whether the claim was present.
+func (r *Revalidator) idTokenGroups(ctx context.Context, rawIDToken, expectedSub string) ([]string, bool, error) {
+	ks := r.oidc.KeySet()
+	if ks == nil {
+		return nil, false, ErrOIDCNotReady
+	}
+	verifier := oidc.NewVerifier(r.oidc.issuer, ks, &oidc.Config{
+		ClientID:             r.clientID,
+		SupportedSigningAlgs: allowedOIDCSigningAlgs(),
+		Now:                  r.now,
+	})
+	idToken, err := verifier.Verify(ctx, rawIDToken)
+	if err != nil {
+		return nil, false, fmt.Errorf("verify refreshed id_token: %w", err)
+	}
+	if idToken.Subject != expectedSub {
+		return nil, false, errors.New("refreshed id_token subject mismatch")
+	}
+	var claims struct {
+		Groups *[]string `json:"groups"`
+	}
+	if err := idToken.Claims(&claims); err != nil {
+		return nil, false, fmt.Errorf("decode refreshed id_token claims: %w", err)
+	}
+	if claims.Groups == nil {
+		return nil, false, nil
+	}
+	return nonNilGroups(*claims.Groups), true, nil
+}
+
+func nonNilGroups(groups []string) []string {
+	if groups == nil {
+		return []string{}
+	}
+	return groups
+}
+
+// fetchGroups returns the userinfo groups claim, reporting whether the claim was present.
+func (r *Revalidator) fetchGroups(ctx context.Context, accessToken, expectedSub string) ([]string, bool, error) {
+	uiURL := r.oidc.UserInfoURL()
+	if uiURL == "" {
+		return nil, false, nil
+	}
 	if _, err := url.Parse(uiURL); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, uiURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+accessToken)
 	req.Header.Set("Accept", "application/json")
 
 	resp, err := r.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("userinfo status %d", resp.StatusCode)
+		return nil, false, fmt.Errorf("userinfo status %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxUserInfoBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(body) > maxUserInfoBytes {
-		return nil, errors.New("userinfo response exceeded limit")
+		return nil, false, errors.New("userinfo response exceeded limit")
 	}
 
 	var ui struct {
-		Subject string   `json:"sub"`
-		Groups  []string `json:"groups"`
+		Subject string    `json:"sub"`
+		Groups  *[]string `json:"groups"`
 	}
 	if err := json.Unmarshal(body, &ui); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	if ui.Subject != "" && ui.Subject != expectedSub {
-		return nil, errors.New("userinfo subject mismatch")
+	// OIDC Core §5.3.2: sub is always returned and MUST match the ID token's subject.
+	if ui.Subject != expectedSub {
+		return nil, false, errors.New("userinfo subject missing or mismatched")
 	}
 	if ui.Groups == nil {
-		return []string{}, nil
+		return nil, false, nil
 	}
-	return ui.Groups, nil
+	return nonNilGroups(*ui.Groups), true, nil
 }
 
 func isInvalidGrant(err error) bool {

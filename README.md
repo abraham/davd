@@ -63,6 +63,8 @@ davd admin backup <dest-dir>                     # online SQLite snapshot + davd
 davd admin rotate-key                            # replace davd.key (invalidates tokens/sessions)
 ```
 
+See [docs/UPGRADES.md](./docs/UPGRADES.md) for the server upgrades, schema migrations, and backup/restore specification.
+
 ## Development
 
 ```sh

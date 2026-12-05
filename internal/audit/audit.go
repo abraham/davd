@@ -18,6 +18,8 @@ const (
 	EventLoginGroupDenied          = "login_group_denied"
 	EventTokenMinted               = "token_minted"
 	EventTokenRevoked              = "token_revoked"
+	EventVaultCreated              = "vault_created"
+	EventVaultDeleted              = "vault_deleted"
 	EventRevalidationSuccess       = "revalidation_success"
 	EventRevalidationInvalidGrant  = "revalidation_invalid_grant"
 	EventRevalidationGroupRemoved  = "revalidation_group_removed"

@@ -59,6 +59,153 @@ h1 { font-size: 1.5rem; margin: 0; }
 h2 { font-size: 1.15rem; margin: 0 0 0.75rem; }
 h3 { font-size: 0.95rem; margin: 0.9rem 0 0.35rem; }
 
+.brand {
+  color: inherit;
+  text-decoration: none;
+}
+
+.breadcrumb {
+  margin-bottom: 1rem;
+  font-size: 0.9rem;
+}
+
+.breadcrumb a {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.breadcrumb a:hover {
+  text-decoration: underline;
+}
+
+.section-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  margin-bottom: 0.75rem;
+}
+
+.section-header h2 {
+  margin: 0;
+}
+
+.quota-bar {
+  margin: 0 0 1rem;
+  height: 8px;
+}
+
+.inline-form {
+  display: flex;
+  gap: 0.6rem;
+  margin-bottom: 1rem;
+}
+
+.inline-form input[type="text"] {
+  flex: 1;
+  min-width: 0;
+}
+
+.vault-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.vault-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: inherit;
+  text-decoration: none;
+  background: var(--bg);
+  transition: border-color 0.12s ease;
+}
+
+a.vault-item:hover,
+a.vault-item:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+}
+
+.vault-item-main {
+  min-width: 0;
+}
+
+.vault-name {
+  font-weight: 600;
+  font-size: 1rem;
+  word-break: break-word;
+}
+
+.vault-item-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.vault-stat {
+  font-size: 0.88rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.chevron {
+  font-size: 1.2rem;
+  color: var(--muted);
+  line-height: 1;
+}
+
+.empty-state {
+  margin: 0.5rem 0 0;
+}
+
+.vault-url-row {
+  margin: 0 0 0.75rem;
+}
+
+.snippets-disclosure summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-size: 0.9rem;
+}
+
+.table-wrap {
+  overflow-x: auto;
+}
+
+.card-danger {
+  border-color: var(--error-border);
+}
+
+.danger-summary {
+  cursor: pointer;
+  color: var(--danger);
+  font-weight: 600;
+  font-size: 0.95rem;
+}
+
+.checkbox-inline {
+  margin-top: 0.75rem;
+}
+
+.danger-actions {
+  margin-top: 0.85rem;
+}
+
+.btn-danger-solid {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
+}
+
 .card {
   background: var(--card);
   border: 1px solid var(--border);

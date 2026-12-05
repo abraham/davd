@@ -20,6 +20,8 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 
+	"github.com/abraham/davd/internal/config"
+	"github.com/abraham/davd/internal/storage"
 	"github.com/abraham/davd/internal/store"
 )
 
@@ -797,6 +799,318 @@ func TestPortalFormPostsStaySameOriginOnExpiredSessionAndStepUp(t *testing.T) {
 			t.Fatalf("expected 0 tokens minted when step-up required, got %d", len(tokens))
 		}
 	})
+}
+
+func TestPortalVaultLifecycleAndValidation(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	pubURL, _ := url.Parse("https://dav.example.com")
+	issuer := "https://auth.example.com/application/o/davd/"
+
+	dir := t.TempDir()
+	mk, _, err := LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatalf("LoadOrCreateMasterKey: %v", err)
+	}
+	st, err := store.OpenSQLite(t.Context(), filepath.Join(dir, "davd.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	localStore := storage.NewLocalStore(dir)
+	if _, err := localStore.Init(); err != nil {
+		t.Fatalf("LocalStore.Init: %v", err)
+	}
+	quotaMgr := storage.NewQuotaManager(dir, st)
+
+	u, err := st.EnsureUser(t.Context(), store.UserIdentity{
+		Issuer:      issuer,
+		Subject:     "alice",
+		DisplayName: "Alice",
+		Email:       "alice@example.com",
+	})
+	if err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+	if err := st.UpdateUserIdentity(t.Context(), u.ID, []string{"engineering"}, now, nil); err != nil {
+		t.Fatalf("UpdateUserIdentity: %v", err)
+	}
+
+	logger := slog.New(slog.DiscardHandler)
+	oidcSvc := NewOIDCService(issuer, nil, logger)
+	appSvc := NewAppPasswordService(st, mk, "", WithAppPasswordClock(clock))
+	portal, err := NewPortalHandler(PortalConfig{
+		PublicURL:    pubURL,
+		OIDC:         oidcSvc,
+		Store:        st,
+		LocalStore:   localStore,
+		QuotaManager: quotaMgr,
+		Shares: []config.ShareConfig{
+			{Name: "team", Access: map[string]config.AccessLevel{"engineering": config.AccessWrite}},
+		},
+		MasterKey:    mk,
+		AppPasswords: appSvc,
+		ClientID:     "davd",
+		ClientSecret: "secret",
+		Logger:       logger,
+	}, WithPortalClock(clock))
+	if err != nil {
+		t.Fatalf("NewPortalHandler: %v", err)
+	}
+
+	encoded, err := portal.cookies.Encode(sessionCookieName, sessionCookie{
+		UserID:    u.ID,
+		AuthTime:  now.Unix(),
+		IssuedAt:  now.Unix(),
+		ExpiresAt: now.Add(SessionLifetime).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("encode session cookie: %v", err)
+	}
+	sessCookie := &http.Cookie{Name: sessionCookieName, Value: encoded}
+
+	doPost := func(target string, body url.Values) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, target, strings.NewReader(body.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "https://dav.example.com")
+		req.AddCookie(sessCookie)
+		rec := httptest.NewRecorder()
+		portal.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Invalid vault names are rejected cleanly without creating directories.
+	for _, bad := range []string{"", "   ", ".", "..", ".hidden", ".davd-tmp", "a/b", `a\b`} {
+		rec := doPost("/vaults", url.Values{"name": {bad}})
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/_/account" {
+			t.Fatalf("POST /vaults name=%q = (%d, %q), want (303, /_/account)", bad, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+
+	// 2. Create vaults with spaces and percent characters.
+	for _, tc := range []struct {
+		name     string
+		wantLoc  string
+		getPath  string
+		wantText string
+	}{
+		{name: "My Vault", wantLoc: "/_/vaults/My%20Vault", getPath: "/vaults/My%20Vault", wantText: "My Vault"},
+		{name: "100% Notes", wantLoc: "/_/vaults/100%25%20Notes", getPath: "/vaults/100%25%20Notes", wantText: "100% Notes"},
+	} {
+		rec := doPost("/vaults", url.Values{"name": {tc.name}})
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != tc.wantLoc {
+			t.Fatalf("POST /vaults %q = (%d, %q), want (303, %q)", tc.name, rec.Code, rec.Header().Get("Location"), tc.wantLoc)
+		}
+		getReq := httptest.NewRequest(http.MethodGet, tc.getPath, nil)
+		getReq.AddCookie(sessCookie)
+		getRec := httptest.NewRecorder()
+		portal.ServeHTTP(getRec, getReq)
+		if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), tc.wantText) {
+			t.Fatalf("GET %s = %d, want 200 containing %q", tc.getPath, getRec.Code, tc.wantText)
+		}
+	}
+
+	// Duplicate vault name is rejected.
+	dupRec := doPost("/vaults", url.Values{"name": {"My Vault"}})
+	if dupRec.Code != http.StatusSeeOther || dupRec.Header().Get("Location") != "/_/account" {
+		t.Fatalf("duplicate vault = (%d, %q), want (303, /_/account)", dupRec.Code, dupRec.Header().Get("Location"))
+	}
+
+	// Encoded traversal or unknown vault returns 404.
+	for _, p := range []string{"/vaults/foo%2Fbar", "/vaults/does-not-exist"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.AddCookie(sessCookie)
+		rec := httptest.NewRecorder()
+		portal.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", p, rec.Code)
+		}
+	}
+
+	// 3. Write a 2048-byte file inside "My Vault" via QuotaFS so size & quota are tracked.
+	homeFS, err := localStore.OpenUser(u.ID)
+	if err != nil {
+		t.Fatalf("OpenUser: %v", err)
+	}
+	qfs := storage.NewQuotaFS(homeFS, quotaMgr, "user:"+u.ID)
+	up, err := qfs.StageWrite(t.Context(), "My Vault/note.md")
+	if err != nil {
+		t.Fatalf("StageWrite: %v", err)
+	}
+	if _, err := up.Write([]byte(strings.Repeat("x", 2048))); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	if _, _, err := up.Commit(t.Context()); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	_ = up.Close()
+	_ = homeFS.Close()
+
+	// 4. Mint a vault-scoped token and also a deeper sub-scoped token + an unscoped token.
+	mintRec := doPost("/vaults/My%20Vault/tokens", url.Values{
+		"name":        {"MacBook Finder"},
+		"expiry_days": {"90"},
+	})
+	if mintRec.Code != http.StatusSeeOther || mintRec.Header().Get("Location") != "/_/vaults/My%20Vault" {
+		t.Fatalf("POST /vaults/My%%20Vault/tokens = (%d, %q), want (303, /_/vaults/My%%20Vault)", mintRec.Code, mintRec.Header().Get("Location"))
+	}
+
+	// Render vault detail with flash cookie: displays minted plaintext, encoded DAV URL, and token row with dates.
+	vaultReq := httptest.NewRequest(http.MethodGet, "/vaults/My%20Vault", nil)
+	vaultReq.AddCookie(sessCookie)
+	for _, c := range mintRec.Result().Cookies() {
+		vaultReq.AddCookie(c)
+	}
+	vaultRec := httptest.NewRecorder()
+	portal.ServeHTTP(vaultRec, vaultReq)
+	if vaultRec.Code != http.StatusOK {
+		t.Fatalf("GET /vaults/My%%20Vault = %d, want 200", vaultRec.Code)
+	}
+	vaultBody := vaultRec.Body.String()
+	for _, want := range []string{
+		"New App Password Created (MacBook Finder)",
+		"https://dav.example.com/dav/home/My%20Vault/",
+		"2.0 KiB",
+		"2026-06-01",
+		"Never",
+	} {
+		if !strings.Contains(vaultBody, want) {
+			t.Errorf("vault detail missing %q", want)
+		}
+	}
+
+	// Add a deeper sub-scoped token under My Vault and an unscoped token.
+	_, subTok, err := appSvc.Mint(t.Context(), MintAppPasswordRequest{
+		UserID:     u.ID,
+		Name:       "Subfolder Client",
+		ExpiryDays: 30,
+		PathPrefix: "/home/My Vault/sub",
+	})
+	if err != nil {
+		t.Fatalf("Mint subTok: %v", err)
+	}
+	_, unscopedTok, err := appSvc.Mint(t.Context(), MintAppPasswordRequest{
+		UserID:     u.ID,
+		Name:       "Global Backup",
+		ExpiryDays: 30,
+	})
+	if err != nil {
+		t.Fatalf("Mint unscopedTok: %v", err)
+	}
+
+	// 5. Main page lists vaults with size + active token count (2 for My Vault), shared spaces, and other tokens.
+	acctReq := httptest.NewRequest(http.MethodGet, "/account", nil)
+	acctReq.AddCookie(sessCookie)
+	acctRec := httptest.NewRecorder()
+	portal.ServeHTTP(acctRec, acctReq)
+	if acctRec.Code != http.StatusOK {
+		t.Fatalf("GET /account = %d, want 200", acctRec.Code)
+	}
+	acctBody := acctRec.Body.String()
+	for _, want := range []string{
+		`href="/_/vaults/My%20Vault"`,
+		"2.0 KiB",
+		"2 app passwords",
+		"Shared Spaces",
+		"team",
+		"Other App Passwords",
+		"Global Backup",
+	} {
+		if !strings.Contains(acctBody, want) {
+			t.Errorf("GET /account missing %q", want)
+		}
+	}
+
+	// 6. Revoking a token from the vault detail page redirects back to that vault.
+	tokens, err := st.ListUserAppTokens(t.Context(), u.ID)
+	if err != nil {
+		t.Fatalf("ListUserAppTokens: %v", err)
+	}
+	var finderKeyID string
+	for _, tok := range tokens {
+		if tok.Name == "MacBook Finder" {
+			finderKeyID = tok.KeyID
+			if tok.PathPrefix != "/home/My Vault" {
+				t.Fatalf("vault token PathPrefix = %q, want /home/My Vault", tok.PathPrefix)
+			}
+		}
+	}
+	if finderKeyID == "" {
+		t.Fatal("MacBook Finder token not found")
+	}
+	revRec := doPost("/account/tokens/"+finderKeyID+"/revoke", url.Values{"return": {"/_/vaults/My%20Vault"}})
+	if revRec.Code != http.StatusSeeOther || revRec.Header().Get("Location") != "/_/vaults/My%20Vault" {
+		t.Fatalf("revoke with return = (%d, %q), want (303, /_/vaults/My%%20Vault)", revRec.Code, revRec.Header().Get("Location"))
+	}
+
+	// 7. Delete vault requires confirm=1.
+	noConfirmRec := doPost("/vaults/My%20Vault/delete", url.Values{})
+	if noConfirmRec.Code != http.StatusSeeOther || noConfirmRec.Header().Get("Location") != "/_/vaults/My%20Vault" {
+		t.Fatalf("delete without confirm = (%d, %q), want (303, /_/vaults/My%%20Vault)", noConfirmRec.Code, noConfirmRec.Header().Get("Location"))
+	}
+
+	// Delete vault with confirm=1 removes directory, frees quota, and revokes vault/sub-scoped tokens (not unscoped tokens).
+	delRec := doPost("/vaults/My%20Vault/delete", url.Values{"confirm": {"1"}})
+	if delRec.Code != http.StatusSeeOther || delRec.Header().Get("Location") != "/_/account" {
+		t.Fatalf("delete with confirm = (%d, %q), want (303, /_/account)", delRec.Code, delRec.Header().Get("Location"))
+	}
+
+	if gotUsed := quotaMgr.Used("user:" + u.ID); gotUsed != 0 {
+		t.Errorf("user quota used after vault delete = %d, want 0", gotUsed)
+	}
+	gotSub, err := st.GetAppToken(t.Context(), subTok.KeyID)
+	if err != nil || gotSub.RevokedAt == nil {
+		t.Errorf("expected sub-scoped vault token to be revoked on vault delete, got err=%v revokedAt=%v", err, gotSub.RevokedAt)
+	}
+	gotUnscoped, err := st.GetAppToken(t.Context(), unscopedTok.KeyID)
+	if err != nil || gotUnscoped.RevokedAt != nil {
+		t.Errorf("expected unscoped token to remain active after vault delete, got err=%v revokedAt=%v", err, gotUnscoped.RevokedAt)
+	}
+
+	// Deleted vault now returns 404.
+	goneReq := httptest.NewRequest(http.MethodGet, "/vaults/My%20Vault", nil)
+	goneReq.AddCookie(sessCookie)
+	goneRec := httptest.NewRecorder()
+	portal.ServeHTTP(goneRec, goneReq)
+	if goneRec.Code != http.StatusNotFound {
+		t.Errorf("GET deleted vault = %d, want 404", goneRec.Code)
+	}
+}
+
+func TestIsSafePortalReturn(t *testing.T) {
+	t.Parallel()
+
+	valid := []string{
+		"/_/account",
+		"/_/vaults/Notes",
+		"/_/vaults/My%20Vault",
+		"/_/vaults/100%25%20Notes",
+	}
+	for _, tc := range valid {
+		if !isSafePortalReturn(tc) {
+			t.Errorf("isSafePortalReturn(%q) = false, want true", tc)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"/",
+		"//evil.example.com",
+		"https://evil.example.com/_/account",
+		"/_/@evil.example.com\\x",
+		"/_/vaults/foo\r\nX-Injected: 1",
+		"/_/vaults/foo\x00bar",
+		"/dav/home/",
+	}
+	for _, tc := range invalid {
+		if isSafePortalReturn(tc) {
+			t.Errorf("isSafePortalReturn(%q) = true, want false", tc)
+		}
+	}
 }
 
 func TestNewHTTPClientEnforcesTLS12AndTimeout(t *testing.T) {

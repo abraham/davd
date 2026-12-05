@@ -678,6 +678,127 @@ func TestPortalMintRevokesTokenWhenFlashCookieEncodingFails(t *testing.T) {
 	}
 }
 
+func TestPortalFormPostsStaySameOriginOnExpiredSessionAndStepUp(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	pubURL, _ := url.Parse("https://dav.example.com")
+	issuer := "https://auth.example.com/application/o/davd/"
+
+	dir := t.TempDir()
+	mk, _, err := LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatalf("LoadOrCreateMasterKey: %v", err)
+	}
+	st, err := store.OpenSQLite(t.Context(), filepath.Join(dir, "davd.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	u, err := st.EnsureUser(t.Context(), store.UserIdentity{
+		Issuer:      issuer,
+		Subject:     "alice",
+		DisplayName: "Alice",
+		Email:       "alice@example.com",
+	})
+	if err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+
+	logger := slog.New(slog.DiscardHandler)
+	oidcSvc := NewOIDCService(issuer, nil, logger)
+	appSvc := NewAppPasswordService(st, mk, "", WithAppPasswordClock(clock))
+	portal, err := NewPortalHandler(PortalConfig{
+		PublicURL:    pubURL,
+		OIDC:         oidcSvc,
+		Store:        st,
+		MasterKey:    mk,
+		AppPasswords: appSvc,
+		ClientID:     "davd",
+		ClientSecret: "secret",
+		Logger:       logger,
+	}, WithPortalClock(clock))
+	if err != nil {
+		t.Fatalf("NewPortalHandler: %v", err)
+	}
+
+	t.Run("expired session on mint redirects to /_/account and shows error", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/account/tokens", strings.NewReader("name=Mac&expiry_days=30"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "https://dav.example.com")
+
+		rec := httptest.NewRecorder()
+		portal.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/_/account" {
+			t.Fatalf("mint without session = (%d, %q), want (303, /_/account)", rec.Code, rec.Header().Get("Location"))
+		}
+
+		acctReq := httptest.NewRequest(http.MethodGet, "/account", nil)
+		for _, c := range rec.Result().Cookies() {
+			acctReq.AddCookie(c)
+		}
+		acctRec := httptest.NewRecorder()
+		portal.ServeHTTP(acctRec, acctReq)
+		if acctRec.Code != http.StatusOK {
+			t.Fatalf("GET /account = %d, want 200", acctRec.Code)
+		}
+		body := acctRec.Body.String()
+		if !strings.Contains(body, "Your session expired") {
+			t.Errorf("expected expired-session message on /account, got body without it")
+		}
+		if !strings.Contains(body, `href="/_/login"`) {
+			t.Errorf("expected sign-in GET link on unauthenticated /account")
+		}
+	})
+
+	t.Run("expired session on revoke redirects to /_/account", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/account/tokens/abc123/revoke", nil)
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "https://dav.example.com")
+
+		rec := httptest.NewRecorder()
+		portal.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/_/account" {
+			t.Fatalf("revoke without session = (%d, %q), want (303, /_/account)", rec.Code, rec.Header().Get("Location"))
+		}
+	})
+
+	t.Run("stale auth_time on mint redirects to /_/account without minting", func(t *testing.T) {
+		staleSess, err := portal.cookies.Encode(sessionCookieName, sessionCookie{
+			UserID:    u.ID,
+			AuthTime:  now.Add(-StepUpMaxAge - time.Minute).Unix(),
+			IssuedAt:  now.Unix(),
+			ExpiresAt: now.Add(SessionLifetime).Unix(),
+		})
+		if err != nil {
+			t.Fatalf("encode session cookie: %v", err)
+		}
+
+		req := httptest.NewRequest(http.MethodPost, "/account/tokens", strings.NewReader("name=Mac&expiry_days=30"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "https://dav.example.com")
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: staleSess})
+
+		rec := httptest.NewRecorder()
+		portal.ServeHTTP(rec, req)
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/_/account" {
+			t.Fatalf("mint with stale auth_time = (%d, %q), want (303, /_/account)", rec.Code, rec.Header().Get("Location"))
+		}
+
+		tokens, err := st.ListUserAppTokens(t.Context(), u.ID)
+		if err != nil {
+			t.Fatalf("ListUserAppTokens: %v", err)
+		}
+		if len(tokens) != 0 {
+			t.Fatalf("expected 0 tokens minted when step-up required, got %d", len(tokens))
+		}
+	})
+}
+
 func TestNewHTTPClientEnforcesTLS12AndTimeout(t *testing.T) {
 	t.Parallel()
 

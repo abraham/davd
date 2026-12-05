@@ -80,6 +80,26 @@ func TestRenderAccount(t *testing.T) {
 			t.Errorf("revoke form action missing from rendered HTML")
 		}
 	})
+
+	t.Run("needs step-up renders GET login link instead of mint form", func(t *testing.T) {
+		t.Parallel()
+		rec := httptest.NewRecorder()
+		err := ui.RenderAccount(rec, ui.AccountPageData{
+			Authenticated: true,
+			DisplayName:   "Alice",
+			NeedsStepUp:   true,
+		})
+		if err != nil {
+			t.Fatalf("RenderAccount: %v", err)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, `href="/_/login?stepup=1"`) {
+			t.Errorf("expected step-up GET link in HTML")
+		}
+		if strings.Contains(body, `action="/_/account/tokens"`) {
+			t.Errorf("expected mint form to be hidden while NeedsStepUp is true")
+		}
+	})
 }
 
 func TestStaticHandlerServesCSS(t *testing.T) {

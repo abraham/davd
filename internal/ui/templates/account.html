@@ -68,9 +68,11 @@
 
   <section class="card">
     <h2>Create App Password</h2>
-    <p class="muted">Use per-device app passwords for macOS Finder, Windows Explorer, mobile WebDAV clients, and rclone.
-      {{if .NeedsStepUp}}Creating a new password requires confirming your login.{{end}}
-    </p>
+    <p class="muted">Use per-device app passwords for macOS Finder, Windows Explorer, mobile WebDAV clients, and rclone.</p>
+    {{if .NeedsStepUp}}
+    <p>Creating a new app password requires confirming your login.</p>
+    <a class="btn btn-primary" href="/_/login?stepup=1">Confirm login</a>
+    {{else}}
     <form method="post" action="/_/account/tokens">
       <div class="form-grid">
         <label>
@@ -96,6 +98,7 @@
       </div>
       <button type="submit" class="btn btn-primary">Create App Password</button>
     </form>
+    {{end}}
   </section>
 
   <section class="card">

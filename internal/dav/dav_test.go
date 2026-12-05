@@ -268,6 +268,38 @@ func TestAtomicPutPreconditionsAndAbortSafety(t *testing.T) {
 	}
 }
 
+func TestMkcolRejectsRequestBodies(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupDAVEnv(t)
+
+	mkcol := func(target string, body io.Reader, length int64) int {
+		req := httptest.NewRequest("MKCOL", target, body)
+		req.ContentLength = length
+		if length < 0 {
+			req.TransferEncoding = []string{"chunked"}
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	exists := func(target string) bool {
+		return doReq(h, "PROPFIND", target, nil, map[string]string{"Depth": "0"}).Code == http.StatusMultiStatus
+	}
+
+	if code := mkcol("/dav/home/sized", strings.NewReader("<x/>"), 4); code != http.StatusUnsupportedMediaType {
+		t.Errorf("MKCOL with Content-Length body = %d, want 415", code)
+	}
+	if code := mkcol("/dav/home/chunked", io.NopCloser(strings.NewReader("<x/>")), -1); code != http.StatusUnsupportedMediaType {
+		t.Errorf("MKCOL with chunked body = %d, want 415", code)
+	}
+	if exists("/dav/home/sized") || exists("/dav/home/chunked") {
+		t.Errorf("MKCOL with a body created the collection")
+	}
+	if code := mkcol("/dav/home/empty-chunked", io.NopCloser(strings.NewReader("")), -1); code != http.StatusCreated {
+		t.Errorf("MKCOL with empty chunked body = %d, want 201", code)
+	}
+}
+
 func TestPropfindDepthGuardsGzipAndXMLBodyLimit(t *testing.T) {
 	t.Parallel()
 	h, _, _ := setupDAVEnv(t)

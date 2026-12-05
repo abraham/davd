@@ -67,4 +67,7 @@
 //  12. Partial PUT rejection (webdav.go): PUT with Content-Range returns 400
 //     before any lock, quota, or staging work (RFC 9110 §14.5). Upstream stored
 //     the fragment as the entire resource.
+//  13. MKCOL body rejection (webdav.go, davd_ext.go): any request body, including
+//     a chunked body of unknown length, returns 415 (RFC 4918 §9.3). Upstream
+//     checked only Content-Length > 0.
 package webdav

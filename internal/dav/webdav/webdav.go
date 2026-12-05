@@ -565,8 +565,13 @@ func (h *Handler) handleMkcol(w http.ResponseWriter, r *http.Request) (status in
 
 	ctx := r.Context()
 
-	if r.ContentLength > 0 {
-		return http.StatusUnsupportedMediaType, nil
+	// RFC 4918 §9.3: davd supports no MKCOL request body, including chunked ones.
+	hasBody, err := requestHasBody(r)
+	if err != nil {
+		return http.StatusBadRequest, err
+	}
+	if hasBody {
+		return http.StatusUnsupportedMediaType, errUnsupportedMkcolBody
 	}
 	if err := h.FileSystem.Mkdir(ctx, reqPath, 0777); err != nil {
 		if os.IsNotExist(err) {

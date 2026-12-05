@@ -518,6 +518,28 @@ var errCopyEntryLimitExceeded = errors.New("webdav: copy entry limit exceeded")
 var errInvalidOverwrite = errors.New("webdav: invalid Overwrite header")
 var errDestinationChildOfSource = errors.New("webdav: destination is a child of source")
 
+var errUnsupportedMkcolBody = errors.New("webdav: MKCOL request body is not supported")
+
+// requestHasBody reports whether r carries at least one body byte. Requests of
+// unknown length (chunked) are probed by reading a single byte.
+func requestHasBody(r *http.Request) (bool, error) {
+	if r.ContentLength > 0 {
+		return true, nil
+	}
+	if r.ContentLength == 0 || r.Body == nil || r.Body == http.NoBody {
+		return false, nil
+	}
+	var b [1]byte
+	n, err := io.ReadFull(r.Body, b[:])
+	if n > 0 {
+		return true, nil
+	}
+	if errors.Is(err, io.EOF) {
+		return false, nil
+	}
+	return false, err
+}
+
 var errPartialPut = errors.New("webdav: partial PUT with Content-Range is not supported")
 
 var errSourceChildOfDestination = errors.New("webdav: overwritten destination contains source")

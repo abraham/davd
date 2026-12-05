@@ -204,7 +204,7 @@ The client-supplied `Content-Type` is not stored; `DAV:getcontenttype` is always
 
 ### 3.6 `MKCOL` & `DELETE`
 
-- **`MKCOL`**: Confirms locks, rejects any request body with `415 Unsupported Media Type` (RFC 4918 §9.3), creates the directory (`409 Conflict` if parent does not exist, `405 Method Not Allowed` if resource already exists or targets a virtual/mount root), and returns `201 Created`. A body is present when `Content-Length > 0` **or** the request uses `Transfer-Encoding: chunked` (`r.ContentLength == -1`) and at least one byte can be read. Checking only `Content-Length > 0` is insufficient (gap G6).
+- **`MKCOL`**: Confirms locks, rejects any request body with `415 Unsupported Media Type` (RFC 4918 §9.3), creates the directory (`409 Conflict` if parent does not exist, `405 Method Not Allowed` if resource already exists or targets a virtual/mount root), and returns `201 Created`. A body is present when `Content-Length > 0` **or** the request uses `Transfer-Encoding: chunked` (`r.ContentLength == -1`) and at least one byte can be read. An empty chunked body is accepted, and a failed body read returns `400 Bad Request`.
 - **`DELETE`**:
   1. Treats any `Depth` header as `infinity` (RFC 4918 §9.6.1).
   2. Confirms locks with **infinite depth**: the request fails with `423 Locked` if the target **or any member** is locked by another principal and the caller did not submit that lock's token (§5.4). Removing the target also changes its parent's membership, so a lock on the parent collection requires its token too.
@@ -484,7 +484,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 12-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 13-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
 - **Upstream defects**: Gap G8 is inherited from upstream `x/net/webdav`, as were the lock defects fixed in divergences 8–11. Fixes SHOULD also be reported upstream.
@@ -503,6 +503,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 10. Lock destruction on removal: `LockRemover` destroys locks rooted in a deleted tree, in a `MOVE` source, and below an overwritten destination (held locks on release). A lock rooted at the overwritten destination survives (RFC 4918 §7.5). Depth-infinity temporary locks are used only when no tokens are submitted (§5.2, §5.4).
 11. `DAV:lockdiscovery` in `PROPFIND` via `LockLister` (own tokens only), and a shared `<D:activelock>` renderer that emits `lockroot` as a prefixed, percent-encoded href in both `PROPFIND` and `LOCK` responses (§4.1).
 12. `PUT` with `Content-Range` rejected with `400` before any lock, quota, or staging work (§3.5).
+13. `MKCOL` rejects any request body with `415`, including chunked bodies of unknown length, by probing for a single byte (§3.6).
 
 ---
 
@@ -537,7 +538,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G6 | Medium | `MKCOL` rejects chunked request bodies with `415` (§3.6) | Only `Content-Length > 0` is rejected |
 | G8 | Medium | `MOVE` of a locked source to an unlocked destination succeeds with only the source token (§3.7, §5.4) | `memLS.Confirm` requires a submitted token covering the destination as well, so the request fails with `412` |
 | G11 | Medium | Overwriting a non-collection via `COPY`/`MOVE` replaces it atomically (§3.7) | `RemoveAll(dst)` runs before the copy or rename. A failure afterwards loses the original destination |
 | G14 | Medium | `423` and `409` lock errors carry RFC 4918 §16 `<D:error>` bodies (§5.3, §5.4) | Plain-text status bodies |

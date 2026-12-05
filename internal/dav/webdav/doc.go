@@ -64,4 +64,7 @@
 //     renderer that writes lockroot as a Handler-prefixed, percent-encoded href
 //     and Infinite timeouts correctly. Upstream left lockdiscovery unimplemented
 //     and wrote the unprefixed, unescaped internal path as lockroot.
+//  12. Partial PUT rejection (webdav.go): PUT with Content-Range returns 400
+//     before any lock, quota, or staging work (RFC 9110 §14.5). Upstream stored
+//     the fragment as the entire resource.
 package webdav

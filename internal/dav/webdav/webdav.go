@@ -428,6 +428,11 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 	if existingFI, statErr := h.FileSystem.Stat(ctx, reqPath); statErr == nil && existingFI.IsDir() {
 		return http.StatusMethodNotAllowed, ErrMethodNotAllowed
 	}
+	// Partial PUT is unsupported; storing the fragment as the whole representation
+	// would truncate the resource (RFC 9110 §14.5).
+	if _, ok := r.Header["Content-Range"]; ok {
+		return http.StatusBadRequest, errPartialPut
+	}
 	release, status, err := h.confirmLocks(r, reqPath, "")
 	if err != nil {
 		return status, err

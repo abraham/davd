@@ -518,6 +518,8 @@ var errCopyEntryLimitExceeded = errors.New("webdav: copy entry limit exceeded")
 var errInvalidOverwrite = errors.New("webdav: invalid Overwrite header")
 var errDestinationChildOfSource = errors.New("webdav: destination is a child of source")
 
+var errPartialPut = errors.New("webdav: partial PUT with Content-Range is not supported")
+
 var errSourceChildOfDestination = errors.New("webdav: overwritten destination contains source")
 
 type partialMoveError struct {

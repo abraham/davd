@@ -236,6 +236,26 @@ func TestAtomicPutPreconditionsAndAbortSafety(t *testing.T) {
 		t.Fatalf("after aborted PUT, file body = %q, want v1", getRec.Body.String())
 	}
 
+	// Partial PUT (Content-Range) is rejected without touching or creating the target.
+	rec = doReq(h, http.MethodPut, "/dav/home/file.txt", strings.NewReader("X"), map[string]string{
+		"Content-Range": "bytes 0-0/2",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("Content-Range PUT status = %d, want 400", rec.Code)
+	}
+	if body := doReq(h, http.MethodGet, "/dav/home/file.txt", nil, nil).Body.String(); body != "v1" {
+		t.Fatalf("after Content-Range PUT, file body = %q, want v1", body)
+	}
+	rec = doReq(h, http.MethodPut, "/dav/home/new.txt", strings.NewReader("X"), map[string]string{
+		"Content-Range": "bytes 0-0/2",
+	})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("Content-Range PUT on new path status = %d, want 400", rec.Code)
+	}
+	if code := doReq(h, http.MethodGet, "/dav/home/new.txt", nil, nil).Code; code != http.StatusNotFound {
+		t.Fatalf("Content-Range PUT created new.txt (GET = %d)", code)
+	}
+
 	// If-Match current ETag -> 204 No Content + new ETag.
 	rec = doReq(h, http.MethodPut, "/dav/home/file.txt", strings.NewReader("v2"), map[string]string{
 		"If-Match": etag1,

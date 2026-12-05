@@ -187,7 +187,7 @@ When the target is read-only for the caller (a virtual collection, a read-only m
 `PUT` is rewritten in the vendored fork to guarantee atomic, precondition-checked, quota-enforced uploads:
 
 1. **Collection guard**: If the target already exists and is a directory, return `405 Method Not Allowed`.
-2. **Partial-PUT guard**: If the request carries a `Content-Range` header, return `400 Bad Request` without touching the target. `davd` does not support partial `PUT`, and treating the fragment as the full representation would silently truncate the file (RFC 9110 §14.5; gap G7).
+2. **Partial-PUT guard**: If the request carries a `Content-Range` header, return `400 Bad Request` without touching the target. `davd` does not support partial `PUT`, and treating the fragment as the full representation would silently truncate the file (RFC 9110 §14.5). The check runs before lock confirmation, quota reservation, and staging, so neither an existing nor a new target is touched.
 3. **Lock confirmation**: Evaluate `If` header locks (or acquire a temporary lock) via `confirmLocks` (`412` / `423`; §5.4).
 4. **Conditional preconditions (RFC 9110 §13)**: Before reading the request body, evaluate in RFC 9110 §13.2.2 order: `If-Match` (strong comparison), then `If-Unmodified-Since` (only when `If-Match` is absent; gap G21), then `If-None-Match` (weak comparison, including `If-None-Match: *`). Any failure returns `412 Precondition Failed`.
 5. **Quota pre-reservation**: Determine expected upload size from `r.ContentLength` (if `>= 0`) or, for chunked uploads (macOS Finder), the non-negative `X-Expected-Entity-Length` header (`0` if neither is present). Call `QuotaReserver.ReserveQuota` **before** reading `r.Body`, so clients sending `Expect: 100-continue` receive an immediate `507 Insufficient Storage` without transmitting the payload.
@@ -484,7 +484,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 11-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 12-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
 - **Upstream defects**: Gap G8 is inherited from upstream `x/net/webdav`, as were the lock defects fixed in divergences 8–11. Fixes SHOULD also be reported upstream.
@@ -502,6 +502,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 9. Member and membership lock protection: depth-`infinity` temporary locks for `DELETE`, the `MOVE` source, and `COPY`/`MOVE` destinations; `LockScopeChecker` checks for locks on members and on parent collections; `LockDetails.Temporary`; and `403` for parent/child `COPY`/`MOVE` before lock confirmation (§3.7, §5.4).
 10. Lock destruction on removal: `LockRemover` destroys locks rooted in a deleted tree, in a `MOVE` source, and below an overwritten destination (held locks on release). A lock rooted at the overwritten destination survives (RFC 4918 §7.5). Depth-infinity temporary locks are used only when no tokens are submitted (§5.2, §5.4).
 11. `DAV:lockdiscovery` in `PROPFIND` via `LockLister` (own tokens only), and a shared `<D:activelock>` renderer that emits `lockroot` as a prefixed, percent-encoded href in both `PROPFIND` and `LOCK` responses (§4.1).
+12. `PUT` with `Content-Range` rejected with `400` before any lock, quota, or staging work (§3.5).
 
 ---
 
@@ -536,7 +537,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G7 | **High** | `PUT` with `Content-Range` returns `400` (§3.5) | Header ignored. The partial body replaces the entire file |
 | G6 | Medium | `MKCOL` rejects chunked request bodies with `415` (§3.6) | Only `Content-Length > 0` is rejected |
 | G8 | Medium | `MOVE` of a locked source to an unlocked destination succeeds with only the source token (§3.7, §5.4) | `memLS.Confirm` requires a submitted token covering the destination as well, so the request fails with `412` |
 | G11 | Medium | Overwriting a non-collection via `COPY`/`MOVE` replaces it atomically (§3.7) | `RemoveAll(dst)` runs before the copy or rename. A failure afterwards loses the original destination |

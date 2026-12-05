@@ -725,3 +725,44 @@ func (h *Handler) checkLockScope(now time.Time, src, dst string, scope lockScope
 	}
 	return 0, nil
 }
+
+// ActiveLock describes an active lock whose scope covers a resource.
+type ActiveLock struct {
+	// Token is the lock token, or empty if it is not disclosed to the caller.
+	Token string
+	// Details describes the lock. Root is the lock root path and Duration is the
+	// remaining timeout (negative means infinite).
+	Details LockDetails
+}
+
+// LockLister is optionally implemented by a LockSystem to report the locks
+// covering a resource for DAV:lockdiscovery (RFC 4918 §15.8).
+type LockLister interface {
+	// LocksFor returns the non-temporary locks rooted at name and the
+	// depth-infinity locks rooted at its ancestors.
+	LocksFor(now time.Time, name string) []ActiveLock
+}
+
+type hrefPrefixKey struct{}
+
+// withHrefPrefix records the Handler prefix so property finders can render hrefs.
+func withHrefPrefix(ctx context.Context, prefix string) context.Context {
+	return context.WithValue(ctx, hrefPrefixKey{}, prefix)
+}
+
+func findLockDiscovery(ctx context.Context, fs FileSystem, ls LockSystem, name string, fi os.FileInfo) (string, error) {
+	lister, ok := ls.(LockLister)
+	if !ok {
+		return "", nil
+	}
+	locks := lister.LocksFor(time.Now(), name)
+	if len(locks) == 0 {
+		return "", nil
+	}
+	prefix, _ := ctx.Value(hrefPrefixKey{}).(string)
+	var b []byte
+	for _, al := range locks {
+		b = appendActiveLock(b, prefix, al)
+	}
+	return string(b), nil
+}

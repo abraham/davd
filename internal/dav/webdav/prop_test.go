@@ -84,6 +84,7 @@ func TestMemPS(t *testing.T) {
 				{Space: "DAV:", Local: "resourcetype"},
 				{Space: "DAV:", Local: "displayname"},
 				{Space: "DAV:", Local: "supportedlock"},
+				{Space: "DAV:", Local: "lockdiscovery"},
 				{Space: "DAV:", Local: "getlastmodified"},
 			},
 		}, {
@@ -97,6 +98,7 @@ func TestMemPS(t *testing.T) {
 				{Space: "DAV:", Local: "getcontenttype"},
 				{Space: "DAV:", Local: "getetag"},
 				{Space: "DAV:", Local: "supportedlock"},
+				{Space: "DAV:", Local: "lockdiscovery"},
 			},
 		}},
 	}, {
@@ -119,6 +121,9 @@ func TestMemPS(t *testing.T) {
 				}, {
 					XMLName:  xml.Name{Space: "DAV:", Local: "supportedlock"},
 					InnerXML: []byte(lockEntry),
+				}, {
+					XMLName:  xml.Name{Space: "DAV:", Local: "lockdiscovery"},
+					InnerXML: []byte(""),
 				}},
 			}},
 		}, {
@@ -147,6 +152,9 @@ func TestMemPS(t *testing.T) {
 				}, {
 					XMLName:  xml.Name{Space: "DAV:", Local: "supportedlock"},
 					InnerXML: []byte(lockEntry),
+				}, {
+					XMLName:  xml.Name{Space: "DAV:", Local: "lockdiscovery"},
+					InnerXML: []byte(""),
 				}},
 			}},
 		}, {
@@ -179,6 +187,9 @@ func TestMemPS(t *testing.T) {
 				}, {
 					XMLName:  xml.Name{Space: "DAV:", Local: "supportedlock"},
 					InnerXML: []byte(lockEntry),
+				}, {
+					XMLName:  xml.Name{Space: "DAV:", Local: "lockdiscovery"},
+					InnerXML: []byte(""),
 				}}}, {
 				Status: http.StatusNotFound,
 				Props: []Property{{
@@ -469,6 +480,7 @@ func TestMemPS(t *testing.T) {
 				{Space: "DAV:", Local: "getcontenttype"},
 				{Space: "DAV:", Local: "getetag"},
 				{Space: "DAV:", Local: "supportedlock"},
+				{Space: "DAV:", Local: "lockdiscovery"},
 				{Space: "foo", Local: "bar"},
 			},
 		}},

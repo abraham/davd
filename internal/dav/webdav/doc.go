@@ -58,4 +58,10 @@
 //     destination survive (RFC 4918 §7.5). Depth-infinity temporary locks are used
 //     only when the request submits no lock tokens. Upstream kept locks on removed
 //     resources until they expired.
+//  11. DAV:lockdiscovery (prop.go, davd_ext.go, lock.go, xml.go): PROPFIND reports
+//     the locks covering a resource via the optional LockLister, disclosing lock
+//     tokens only to their owner. LOCK and PROPFIND share one <D:activelock>
+//     renderer that writes lockroot as a Handler-prefixed, percent-encoded href
+//     and Infinite timeouts correctly. Upstream left lockdiscovery unimplemented
+//     and wrote the unprefixed, unescaped internal path as lockroot.
 package webdav

@@ -752,6 +752,92 @@ func TestRemovedResourcesReleaseTheirLocks(t *testing.T) {
 	mustCode(req("alice", "UNLOCK", "/dav/shared/team/doc.txt", "", "Lock-Token", tok), http.StatusNoContent, "UNLOCK surviving lock")
 }
 
+func TestPropfindReportsLockDiscovery(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupDAVEnv(t)
+
+	lockBody := `<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+  <D:owner><D:href>mailto:alice@example.com</D:href></D:owner>
+</D:lockinfo>`
+	propfind := func(user, target, depth, body string) string {
+		t.Helper()
+		rec := doReq(h, "PROPFIND", target, strings.NewReader(body), map[string]string{
+			"X-Test-User": user, "X-Test-Share": "team", "Depth": depth,
+		})
+		if rec.Code != http.StatusMultiStatus {
+			t.Fatalf("PROPFIND %s = %d", target, rec.Code)
+		}
+		return rec.Body.String()
+	}
+	const lockdiscoveryBody = `<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:lockdiscovery/></D:prop></D:propfind>`
+
+	rec := doReq(h, "LOCK", "/dav/shared/team/my%20doc.txt", strings.NewReader(lockBody), map[string]string{
+		"X-Test-User": "alice", "X-Test-Share": "team", "Depth": "0",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("LOCK = %d", rec.Code)
+	}
+	token := strings.Trim(rec.Header().Get("Lock-Token"), "<>")
+	const wantRoot = "<D:lockroot><D:href>/dav/shared/team/my%20doc.txt</D:href></D:lockroot>"
+	if !strings.Contains(rec.Body.String(), wantRoot) {
+		t.Errorf("LOCK response lockroot not a prefixed, escaped href: %s", rec.Body.String())
+	}
+
+	own := propfind("alice", "/dav/shared/team/my%20doc.txt", "0", lockdiscoveryBody)
+	for _, want := range []string{
+		"<D:lockscope><D:exclusive/></D:lockscope>",
+		"<D:depth>0</D:depth>",
+		"mailto:alice@example.com",
+		"<D:timeout>Second-",
+		"<D:locktoken><D:href>" + token + "</D:href></D:locktoken>",
+		wantRoot,
+		"HTTP/1.1 200 OK",
+	} {
+		if !strings.Contains(own, want) {
+			t.Errorf("owner lockdiscovery missing %q: %s", want, own)
+		}
+	}
+
+	other := propfind("bob", "/dav/shared/team/my%20doc.txt", "0", lockdiscoveryBody)
+	if !strings.Contains(other, "<D:activelock>") || strings.Contains(other, token) {
+		t.Errorf("other principal should see the lock without its token: %s", other)
+	}
+
+	// A depth-infinity collection lock is reported on its members.
+	if code := doReq(h, "MKCOL", "/dav/shared/team/coll", nil, map[string]string{"X-Test-User": "alice", "X-Test-Share": "team"}).Code; code != http.StatusCreated {
+		t.Fatalf("MKCOL = %d", code)
+	}
+	if code := doReq(h, http.MethodPut, "/dav/shared/team/coll/f.txt", strings.NewReader("x"), map[string]string{"X-Test-User": "alice", "X-Test-Share": "team"}).Code; code != http.StatusCreated {
+		t.Fatalf("PUT = %d", code)
+	}
+	if code := doReq(h, "LOCK", "/dav/shared/team/coll", strings.NewReader(lockBody), map[string]string{"X-Test-User": "alice", "X-Test-Share": "team"}).Code; code != http.StatusOK {
+		t.Fatalf("collection LOCK = %d", code)
+	}
+	members := propfind("bob", "/dav/shared/team/coll/", "1", lockdiscoveryBody)
+	if got := strings.Count(members, "<D:lockroot><D:href>/dav/shared/team/coll</D:href></D:lockroot>"); got != 2 {
+		t.Errorf("collection lock reported on %d entries, want 2 (collection + member): %s", got, members)
+	}
+	if !strings.Contains(members, "<D:depth>infinity</D:depth>") {
+		t.Errorf("collection lock depth not reported: %s", members)
+	}
+
+	// Unlocked resources report an empty lockdiscovery, and allprop includes it.
+	if code := doReq(h, http.MethodPut, "/dav/shared/team/free.txt", strings.NewReader("x"), map[string]string{"X-Test-User": "alice", "X-Test-Share": "team"}).Code; code != http.StatusCreated {
+		t.Fatalf("PUT = %d", code)
+	}
+	free := propfind("alice", "/dav/shared/team/free.txt", "0", lockdiscoveryBody)
+	if strings.Contains(free, "<D:activelock>") || strings.Contains(free, "404 Not Found") {
+		t.Errorf("unlocked resource lockdiscovery should be empty and 200: %s", free)
+	}
+	all := propfind("alice", "/dav/shared/team/my%20doc.txt", "0", `<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`)
+	if !strings.Contains(all, "<D:locktoken><D:href>"+token+"</D:href></D:locktoken>") {
+		t.Errorf("allprop missing lockdiscovery: %s", all)
+	}
+}
+
 type sendfileSpyRecorder struct {
 	*httptest.ResponseRecorder
 	sawOSFileInReadFrom bool

@@ -19,7 +19,7 @@ This specification is normative. Where the current implementation does not yet m
 | **Credential scoping** | Segment-boundary `path_prefix` enforcement + filtered ancestor listings | Implemented |
 | **Atomic staged `PUT`** | Per-root `.davd-tmp/` staging with explicit `Commit()`, preconditions, and early quota `507` | Implemented |
 | **Streaming `PROPFIND` + gzip** | Batched `ReadDir(256)` walk, zero-reflection live-prop streaming, `gzip.BestSpeed` | Implemented |
-| **Per-root Class 2 locking** | One in-memory `LockSystem` per physical storage root (`LockManager`) with per-principal caps | Partial — see §10 (G4, G8, G14) |
+| **Per-root Class 2 locking** | One in-memory `LockSystem` per physical storage root (`LockManager`) with per-principal caps | Partial — see §10 (G8, G14) |
 | **`Destination` & `Overwrite` hardening** | Origin validation against `public_url`, path-only rewrite, cross-mount copy + delete `MOVE` | Implemented |
 | **Zero-copy `GET`/`HEAD` + XSS defense** | Bare `*os.File` → `http.ServeContent` (`sendfile`) with `CSP: sandbox`, `nosniff`, `attachment` | Implemented |
 | **Upstream fork security tracking** | Pinned upstream commit + weekly diff workflow (`.github/workflows/upstream-webdav-diff.yml`) | Implemented |
@@ -317,7 +317,7 @@ All XML response bodies (`207` multistatus, `LOCK` responses, and `<D:error>` bo
 | `DAV:getcontenttype` | Extension MIME type | Omitted (`404` if requested) | Never sniffs file bytes; falls back to `application/octet-stream` |
 | `DAV:getetag` | Strong quoted ETag | Omitted (`404` if requested) | Inode-based (§4.3) |
 | `DAV:supportedlock` | Exclusive + shared write | Exclusive + shared write | Advertises both `<D:exclusive/>` and `<D:shared/>` `<D:write/>`. MUST be empty on read-only resources and virtual collections, where `LOCK` is rejected (gap G10) |
-| `DAV:lockdiscovery` | Active locks | Active locks | **Required for Class 2** (RFC 4918 §15.8, §18.2). Lists every unexpired lock whose scope covers the resource (locks rooted at the resource and depth-infinity locks rooted at an ancestor), each as `<D:activelock>` with `lockscope`, `locktype`, `depth`, `owner`, `timeout`, `locktoken`, and `lockroot`. Lock tokens of other principals' locks MAY be omitted. Empty when unlocked (gap G4) |
+| `DAV:lockdiscovery` | Active locks | Active locks | **Required for Class 2** (RFC 4918 §15.8, §18.2). Lists every unexpired lock whose scope covers the resource (locks rooted at the resource and depth-infinity locks rooted at an ancestor), each as `<D:activelock>` with `lockscope`, `locktype`, `depth`, `owner` (when supplied), `timeout` (remaining seconds), `locktoken`, and `lockroot` (a percent-encoded `/dav/...` href). `locktoken` is included only for the caller's own locks; other principals' locks are listed without it. Request-scoped temporary locks are never listed. Empty when unlocked. Included in `allprop` and `propname`. Served by the optional `webdav.LockLister`, implemented by `memLS` and `compositeLockSystem` |
 | `DAV:quota-available-bytes`, `DAV:quota-used-bytes` | Account quota | Account quota | RFC 4331; SHOULD be exposed (not returned by `allprop`) so Finder and Windows Explorer can display capacity. Values are the owning account's remaining and used quota, accounting for the 1% free-space floor (gap G22) |
 | `DAV:creationdate`, `DAV:getcontentlanguage` | Not exposed | Not exposed | Protected names; not populated in v1 (`404` if explicitly requested) |
 
@@ -484,10 +484,10 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 10-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 11-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
-- **Upstream defects**: Gaps G4 and G8 are inherited from upstream `x/net/webdav`, as were the lock defects fixed in divergences 8–10. Fixes SHOULD also be reported upstream.
+- **Upstream defects**: Gap G8 is inherited from upstream `x/net/webdav`, as were the lock defects fixed in divergences 8–11. Fixes SHOULD also be reported upstream.
 
 ### 8.2 Tracked Divergences from Upstream
 
@@ -501,6 +501,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 8. Tagged `If`-list lock confirmation: a matching tagged list only proves the `If` header true; the Request-URI and `Destination` are then confirmed separately against all submitted tokens (`423` otherwise) (§5.4).
 9. Member and membership lock protection: depth-`infinity` temporary locks for `DELETE`, the `MOVE` source, and `COPY`/`MOVE` destinations; `LockScopeChecker` checks for locks on members and on parent collections; `LockDetails.Temporary`; and `403` for parent/child `COPY`/`MOVE` before lock confirmation (§3.7, §5.4).
 10. Lock destruction on removal: `LockRemover` destroys locks rooted in a deleted tree, in a `MOVE` source, and below an overwritten destination (held locks on release). A lock rooted at the overwritten destination survives (RFC 4918 §7.5). Depth-infinity temporary locks are used only when no tokens are submitted (§5.2, §5.4).
+11. `DAV:lockdiscovery` in `PROPFIND` via `LockLister` (own tokens only), and a shared `<D:activelock>` renderer that emits `lockroot` as a prefixed, percent-encoded href in both `PROPFIND` and `LOCK` responses (§4.1).
 
 ---
 
@@ -535,7 +536,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G4 | **High** | `DAV:lockdiscovery` is returned by `PROPFIND` (§4.1; RFC 4918 §18.2) | Not exposed (`404` in propstat) |
 | G7 | **High** | `PUT` with `Content-Range` returns `400` (§3.5) | Header ignored. The partial body replaces the entire file |
 | G6 | Medium | `MKCOL` rejects chunked request bodies with `415` (§3.6) | Only `Content-Length > 0` is rejected |
 | G8 | Medium | `MOVE` of a locked source to an unlocked destination succeeds with only the source token (§3.7, §5.4) | `memLS.Confirm` requires a submitted token covering the destination as well, so the request fails with `412` |

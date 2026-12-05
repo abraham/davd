@@ -376,6 +376,39 @@ func (m *memLS) CheckScope(now time.Time, name string, members, parent bool, sub
 	return nil
 }
 
+// LocksFor implements LockLister.
+func (m *memLS) LocksFor(now time.Time, name string) []ActiveLock {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.collectExpiredNodes(now)
+
+	var out []ActiveLock
+	add := func(n *memLSNode, onTarget bool) {
+		if n.details.Temporary || (!onTarget && n.details.ZeroDepth) {
+			return
+		}
+		d := n.details
+		if d.Duration >= 0 {
+			d.Duration = max(n.expiry.Sub(now), 0)
+		}
+		out = append(out, ActiveLock{Token: n.token, Details: d})
+	}
+	walkToRoot(slashClean(name), func(name0 string, first bool) bool {
+		n := m.byName[name0]
+		if n == nil {
+			return true
+		}
+		if n.token != "" {
+			add(n, first)
+		}
+		for _, s := range n.shared {
+			add(s, first)
+		}
+		return true
+	})
+	return out
+}
+
 // RemoveLocks implements LockRemover.
 func (m *memLS) RemoveLocks(now time.Time, name string, includeRoot bool) []string {
 	m.mu.Lock()

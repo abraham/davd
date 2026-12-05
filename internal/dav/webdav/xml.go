@@ -15,6 +15,9 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"path"
+	"strconv"
 	"time"
 
 	// As of https://go-review.googlesource.com/#/c/12772/ which was submitted
@@ -85,28 +88,53 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func writeLockInfo(w io.Writer, token string, ld LockDetails) (int, error) {
-	depth := "infinity"
-	if ld.ZeroDepth {
-		depth = "0"
-	}
-	scope := "exclusive"
+func writeLockInfo(w io.Writer, prefix, token string, ld LockDetails) (int, error) {
+	b := []byte(`<?xml version="1.0" encoding="utf-8"?>` + "\n" + `<D:prop xmlns:D="DAV:"><D:lockdiscovery>`)
+	b = appendActiveLock(b, prefix, ActiveLock{Token: token, Details: ld})
+	b = append(b, "</D:lockdiscovery></D:prop>"...)
+	return w.Write(b)
+}
+
+// appendActiveLock appends a <D:activelock> element (RFC 4918 §14.1). The lock
+// root is rendered as a percent-encoded href under prefix, and the lock token is
+// omitted when al.Token is empty.
+func appendActiveLock(b []byte, prefix string, al ActiveLock) []byte {
+	ld := al.Details
+	b = append(b, "<D:activelock><D:locktype><D:write/></D:locktype><D:lockscope>"...)
 	if ld.Shared {
-		scope = "shared"
+		b = append(b, "<D:shared/>"...)
+	} else {
+		b = append(b, "<D:exclusive/>"...)
 	}
-	timeout := ld.Duration / time.Second
-	return fmt.Fprintf(w, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n"+
-		"<D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>\n"+
-		"	<D:locktype><D:write/></D:locktype>\n"+
-		"	<D:lockscope><D:%s/></D:lockscope>\n"+
-		"	<D:depth>%s</D:depth>\n"+
-		"	<D:owner>%s</D:owner>\n"+
-		"	<D:timeout>Second-%d</D:timeout>\n"+
-		"	<D:locktoken><D:href>%s</D:href></D:locktoken>\n"+
-		"	<D:lockroot><D:href>%s</D:href></D:lockroot>\n"+
-		"</D:activelock></D:lockdiscovery></D:prop>",
-		scope, depth, ld.OwnerXML, timeout, escape(token), escape(ld.Root),
-	)
+	b = append(b, "</D:lockscope><D:depth>"...)
+	if ld.ZeroDepth {
+		b = append(b, '0')
+	} else {
+		b = append(b, "infinity"...)
+	}
+	b = append(b, "</D:depth>"...)
+	if ld.OwnerXML != "" {
+		b = append(b, "<D:owner>"...)
+		b = append(b, ld.OwnerXML...)
+		b = append(b, "</D:owner>"...)
+	}
+	b = append(b, "<D:timeout>"...)
+	if ld.Duration < 0 {
+		b = append(b, "Infinite"...)
+	} else {
+		b = append(b, "Second-"...)
+		b = strconv.AppendInt(b, int64(ld.Duration/time.Second), 10)
+	}
+	b = append(b, "</D:timeout>"...)
+	if al.Token != "" {
+		b = append(b, "<D:locktoken><D:href>"...)
+		b = append(b, escape(al.Token)...)
+		b = append(b, "</D:href></D:locktoken>"...)
+	}
+	root := (&url.URL{Path: path.Join("/", prefix, ld.Root)}).EscapedPath()
+	b = append(b, "<D:lockroot><D:href>"...)
+	b = append(b, escape(root)...)
+	return append(b, "</D:href></D:lockroot></D:activelock>"...)
 }
 
 func escape(s string) string {

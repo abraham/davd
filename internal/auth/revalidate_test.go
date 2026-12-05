@@ -175,6 +175,7 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 		PublicURL:     pubURL,
 		OIDC:          oidcSvc,
 		Store:         st,
+		LocalStore:    localStore,
 		MasterKey:     mk,
 		AppPasswords:  appSvc,
 		ClientID:      "davd",
@@ -323,32 +324,41 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 		t.Fatalf("WebDAV PUT with minted app password = %d, want 201", putRec.Code)
 	}
 
-	// 7. Step-up enforcement: after 11 minutes, minting redirects same-origin to
-	//    /_/account (never through /_/login to the cross-origin IdP, which would
-	//    violate CSP form-action 'self'), and /_/account renders a GET link to
-	//    /_/login?stepup=1 that initiates OIDC re-authentication with max_age=600.
-	clockMu.Lock()
-	curTime = curTime.Add(11 * time.Minute)
-	clockMu.Unlock()
-	stepUpRec := doPortal(http.MethodPost, "/_/account/tokens", strings.NewReader("name=Second&expiry_days=30"), map[string]string{
+	// 7. Step-up enforcement on vault token creation: create a vault, advance 11m,
+	//    and verify minting redirects same-origin to /_/vaults/Notes (never through
+	//    /_/login to the cross-origin IdP, which would violate CSP form-action 'self'),
+	//    while GET /_/vaults/Notes renders a GET link to /_/login?stepup=1&return=...
+	//    that initiates OIDC re-authentication with max_age=600.
+	createVaultRec := doPortal(http.MethodPost, "/_/vaults", strings.NewReader("name=Notes"), map[string]string{
 		"Content-Type":   "application/x-www-form-urlencoded",
 		"Sec-Fetch-Site": "same-origin",
 	})
-	if stepUpRec.Code != http.StatusSeeOther || stepUpRec.Header().Get("Location") != "/_/account" {
-		t.Fatalf("expected same-origin redirect to /_/account after 11m, got (%d, %q)", stepUpRec.Code, stepUpRec.Header().Get("Location"))
+	if createVaultRec.Code != http.StatusSeeOther || createVaultRec.Header().Get("Location") != "/_/vaults/Notes" {
+		t.Fatalf("POST /_/vaults = (%d, %q), want (303, /_/vaults/Notes)", createVaultRec.Code, createVaultRec.Header().Get("Location"))
 	}
-	stepUpAcctRec := doPortal(http.MethodGet, "/_/account", nil, nil)
-	if stepUpAcctRec.Code != http.StatusOK {
-		t.Fatalf("GET /_/account after step-up redirect = %d, want 200", stepUpAcctRec.Code)
+
+	clockMu.Lock()
+	curTime = curTime.Add(11 * time.Minute)
+	clockMu.Unlock()
+	stepUpRec := doPortal(http.MethodPost, "/_/vaults/Notes/tokens", strings.NewReader("name=Second&expiry_days=30"), map[string]string{
+		"Content-Type":   "application/x-www-form-urlencoded",
+		"Sec-Fetch-Site": "same-origin",
+	})
+	if stepUpRec.Code != http.StatusSeeOther || stepUpRec.Header().Get("Location") != "/_/vaults/Notes" {
+		t.Fatalf("expected same-origin redirect to /_/vaults/Notes after 11m, got (%d, %q)", stepUpRec.Code, stepUpRec.Header().Get("Location"))
 	}
-	stepUpBody := stepUpAcctRec.Body.String()
-	if !strings.Contains(stepUpBody, `href="/_/login?stepup=1"`) {
-		t.Errorf("expected step-up GET link in /_/account HTML")
+	stepUpVaultRec := doPortal(http.MethodGet, "/_/vaults/Notes", nil, nil)
+	if stepUpVaultRec.Code != http.StatusOK {
+		t.Fatalf("GET /_/vaults/Notes after step-up redirect = %d, want 200", stepUpVaultRec.Code)
 	}
-	if strings.Contains(stepUpBody, `action="/_/account/tokens"`) {
+	stepUpBody := stepUpVaultRec.Body.String()
+	if !strings.Contains(stepUpBody, `href="/_/login?stepup=1&amp;return=%2F_%2Fvaults%2FNotes"`) {
+		t.Errorf("expected step-up GET link in /_/vaults/Notes HTML")
+	}
+	if strings.Contains(stepUpBody, `action="/_/vaults/Notes/tokens"`) {
 		t.Errorf("mint form should not be rendered when NeedsStepUp is true")
 	}
-	stepUpLoginRec := doPortal(http.MethodGet, "/_/login?stepup=1", nil, nil)
+	stepUpLoginRec := doPortal(http.MethodGet, "/_/login?stepup=1&return=%2F_%2Fvaults%2FNotes", nil, nil)
 	if stepUpLoginRec.Code != http.StatusFound || !strings.Contains(stepUpLoginRec.Header().Get("Location"), "max_age=600") {
 		t.Fatalf("GET /_/login?stepup=1 = (%d, %q), want 302 with max_age=600", stepUpLoginRec.Code, stepUpLoginRec.Header().Get("Location"))
 	}

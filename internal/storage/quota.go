@@ -483,7 +483,16 @@ func (u *quotaStagedUpload) Close() error {
 	return u.StagedUpload.Close()
 }
 
+// TreeBytes computes the total regular-file byte size of name (or recursively if name is a directory)
+// within ufs, skipping symlinks and staging directories filtered by ufs.
+func TreeBytes(ctx context.Context, ufs UserFS, name string) int64 {
+	return computeTreeBytes(ctx, ufs, name)
+}
+
 func computeTreeBytes(ctx context.Context, ufs UserFS, name string) int64 {
+	if ctx.Err() != nil {
+		return 0
+	}
 	fi, err := ufs.Stat(ctx, name)
 	if err != nil {
 		return 0
@@ -498,6 +507,10 @@ func computeTreeBytes(ctx context.Context, ufs UserFS, name string) int64 {
 	var childNames []string
 	var total int64
 	for {
+		if ctx.Err() != nil {
+			_ = dir.Close()
+			return total
+		}
 		entries, err := dir.ReadDir(256)
 		for _, e := range entries {
 			if e.IsDir() {

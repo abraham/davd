@@ -12,7 +12,10 @@ import (
 //go:embed templates/*.html static/*
 var content embed.FS
 
-var accountTmpl = template.Must(template.ParseFS(content, "templates/account.html"))
+var (
+	accountTmpl = template.Must(template.ParseFS(content, "templates/account.html"))
+	vaultTmpl   = template.Must(template.ParseFS(content, "templates/vault.html"))
+)
 
 // MintedTokenView holds the one-time plaintext token shown immediately after creation.
 type MintedTokenView struct {
@@ -22,40 +25,89 @@ type MintedTokenView struct {
 	ReadOnly  bool
 }
 
-// TokenRow represents a single row in the App Passwords table.
+// TokenRow represents a single row in an App Passwords table.
 type TokenRow struct {
 	KeyID        string
 	Name         string
 	ReadOnly     bool
 	PathPrefix   string
+	SubPath      string
+	CreatedText  string
 	LastUsedText string
 	ExpiresText  string
 	Status       string
 	Active       bool
 }
 
-// AccountPageData supplies template data for /_/account.
+// VaultSummary describes a top-level user vault directory on the main overview page.
+type VaultSummary struct {
+	Name             string
+	Href             string
+	DAVPath          string
+	SizeBytes        int64
+	SizeHuman        string
+	ActiveTokenCount int
+}
+
+// ShareSummary describes an authorized configured shared space.
+type ShareSummary struct {
+	Name             string
+	DAVURL           string
+	ReadOnly         bool
+	SizeBytes        int64
+	SizeHuman        string
+	ActiveTokenCount int
+}
+
+// AccountPageData supplies template data for /_/account (vaults overview).
 type AccountPageData struct {
 	Authenticated     bool
 	DisplayName       string
 	Email             string
 	SuggestedUsername string
-	HomeURL           string
 	UsedBytes         int64
 	QuotaBytes        int64
 	UsedHuman         string
 	QuotaHuman        string
 	QuotaPercent      int
+	ErrorMessage      string
+	MintedToken       *MintedTokenView
+	Vaults            []VaultSummary
+	Shares            []ShareSummary
+	OtherTokens       []TokenRow
+}
+
+// VaultPageData supplies template data for /_/vaults/{name}.
+type VaultPageData struct {
+	DisplayName       string
+	Email             string
+	SuggestedUsername string
+	Name              string
+	VaultHref         string
+	StepUpHref        string
+	DAVURL            string
+	SizeBytes         int64
+	SizeHuman         string
+	ActiveTokenCount  int
 	NeedsStepUp       bool
 	ErrorMessage      string
 	MintedToken       *MintedTokenView
 	Tokens            []TokenRow
 }
 
-// RenderAccount renders the minimal server-side HTML account page.
+// RenderAccount renders the minimal server-side HTML vaults overview page.
 func RenderAccount(w http.ResponseWriter, data AccountPageData) error {
+	return renderTemplate(w, accountTmpl, data)
+}
+
+// RenderVault renders the server-side HTML detail page for a single vault.
+func RenderVault(w http.ResponseWriter, data VaultPageData) error {
+	return renderTemplate(w, vaultTmpl, data)
+}
+
+func renderTemplate(w http.ResponseWriter, tmpl *template.Template, data any) error {
 	var buf bytes.Buffer
-	if err := accountTmpl.Execute(&buf, data); err != nil {
+	if err := tmpl.Execute(&buf, data); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")

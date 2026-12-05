@@ -3,14 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>davd Account</title>
+  <title>davd — Vaults</title>
   <link rel="stylesheet" href="/_/static/style.css">
 </head>
 <body>
 <main>
   <header>
     <div>
-      <h1>davd</h1>
+      <h1><a class="brand" href="/_/account">davd</a></h1>
       {{if .Authenticated}}
       <div class="muted">{{.DisplayName}}{{if and .Email (ne .Email .DisplayName)}} ({{.Email}}){{end}}</div>
       {{end}}
@@ -29,7 +29,7 @@
   {{if not .Authenticated}}
   <section class="card">
     <h2>Sign in</h2>
-    <p class="muted">Sign in with your identity provider to manage WebDAV app passwords and view connection settings.</p>
+    <p class="muted">Sign in with your identity provider to manage WebDAV vaults and app passwords.</p>
     <a class="btn btn-primary" href="/_/login">Sign in with SSO</a>
   </section>
   {{else}}
@@ -57,103 +57,110 @@
   {{end}}
 
   <section class="card">
-    <h2>Storage Quota</h2>
-    {{if gt .QuotaBytes 0}}
-    <div>{{.UsedHuman}} of {{.QuotaHuman}} used ({{.QuotaPercent}}%)</div>
-    <progress value="{{.UsedBytes}}" max="{{.QuotaBytes}}"></progress>
-    {{else}}
-    <div>{{.UsedHuman}} used <span class="muted">(Unlimited)</span></div>
-    {{end}}
-  </section>
-
-  <section class="card">
-    <h2>Create App Password</h2>
-    <p class="muted">Use per-device app passwords for macOS Finder, Windows Explorer, mobile WebDAV clients, and rclone.</p>
-    {{if .NeedsStepUp}}
-    <p>Creating a new app password requires confirming your login.</p>
-    <a class="btn btn-primary" href="/_/login?stepup=1">Confirm login</a>
-    {{else}}
-    <form method="post" action="/_/account/tokens">
-      <div class="form-grid">
-        <label>
-          Device name
-          <input type="text" name="name" required maxlength="100" placeholder="e.g. MacBook Finder">
-        </label>
-        <label>
-          Expires in
-          <select name="expiry_days">
-            <option value="30">30 days</option>
-            <option value="90" selected>90 days</option>
-            <option value="365">365 days</option>
-          </select>
-        </label>
-        <label>
-          Optional folder scope
-          <input type="text" name="path_prefix" maxlength="256" placeholder="e.g. /docs (blank = all)">
-        </label>
-        <label class="checkbox">
-          <input type="checkbox" name="read_only" value="1">
-          Read-only access
-        </label>
-      </div>
-      <button type="submit" class="btn btn-primary">Create App Password</button>
-    </form>
-    {{end}}
-  </section>
-
-  <section class="card">
-    <h2>App Passwords</h2>
-    {{if not .Tokens}}
-    <p class="muted">No app passwords created yet.</p>
-    {{else}}
-    <table>
-      <thead>
-        <tr>
-          <th>Name</th>
-          <th>Scope</th>
-          <th>Last Used</th>
-          <th>Expires</th>
-          <th>Status</th>
-          <th></th>
-        </tr>
-      </thead>
-      <tbody>
-        {{range .Tokens}}
-        <tr>
-          <td><strong>{{.Name}}</strong><div class="muted"><code>{{.KeyID}}</code></div></td>
-          <td>
-            {{if .ReadOnly}}<span class="badge">Read-only</span>{{else}}<span class="badge">Read/Write</span>{{end}}
-            {{if .PathPrefix}}<div><code>{{.PathPrefix}}</code></div>{{end}}
-          </td>
-          <td>{{.LastUsedText}}</td>
-          <td>{{.ExpiresText}}</td>
-          <td><span class="badge">{{.Status}}</span></td>
-          <td>
-            {{if .Active}}
-            <form method="post" action="/_/account/tokens/{{.KeyID}}/revoke">
-              <button type="submit" class="btn btn-danger">Revoke</button>
-            </form>
-            {{end}}
-          </td>
-        </tr>
+    <div class="section-header">
+      <h2>Vaults</h2>
+      <div class="quota-summary muted">
+        {{if gt .QuotaBytes 0}}
+        <span>{{.UsedHuman}} of {{.QuotaHuman}} used ({{.QuotaPercent}}%)</span>
+        {{else}}
+        <span>{{.UsedHuman}} used</span>
         {{end}}
-      </tbody>
-    </table>
+      </div>
+    </div>
+    {{if gt .QuotaBytes 0}}
+    <progress class="quota-bar" value="{{.UsedBytes}}" max="{{.QuotaBytes}}"></progress>
+    {{end}}
+
+    <form class="inline-form" method="post" action="/_/vaults">
+      <input type="text" name="name" required maxlength="100" placeholder="New vault name (e.g. Notes, Photos)" aria-label="New vault name">
+      <button type="submit" class="btn btn-primary">Create Vault</button>
+    </form>
+
+    {{if not .Vaults}}
+    <p class="muted empty-state">No vaults yet. Enter a name above to create your first vault.</p>
+    {{else}}
+    <div class="vault-list">
+      {{range .Vaults}}
+      <a class="vault-item" href="{{.Href}}">
+        <div class="vault-item-main">
+          <div class="vault-name">{{.Name}}</div>
+          <div class="muted"><code>{{.DAVPath}}</code></div>
+        </div>
+        <div class="vault-item-meta">
+          <span class="vault-stat">{{.SizeHuman}}</span>
+          <span class="badge">{{.ActiveTokenCount}} {{if eq .ActiveTokenCount 1}}app password{{else}}app passwords{{end}}</span>
+          <span class="chevron" aria-hidden="true">&rsaquo;</span>
+        </div>
+      </a>
+      {{end}}
+    </div>
     {{end}}
   </section>
 
+  {{if .Shares}}
   <section class="card">
-    <h2>WebDAV Connection Info</h2>
-    <p class="muted">Home URL: <code>{{.HomeURL}}</code> &middot; Username: <code>{{.SuggestedUsername}}</code></p>
-    <h3>macOS Finder</h3>
-    <pre>{{.HomeURL}}</pre>
-    <h3>Windows</h3>
-    <pre>net use Z: "{{.HomeURL}}" /user:{{.SuggestedUsername}} *</pre>
-    <h3>Linux (GNOME Files / KDE Dolphin)</h3>
-    <pre>{{.HomeURL}}</pre>
-    <h3>rclone</h3>
-    <pre>rclone config create davd webdav url="{{.HomeURL}}" vendor=other user="{{.SuggestedUsername}}"</pre>
+    <h2>Shared Spaces</h2>
+    <div class="vault-list">
+      {{range .Shares}}
+      <div class="vault-item vault-item-static">
+        <div class="vault-item-main">
+          <div class="vault-name">{{.Name}}</div>
+          <div class="muted"><code>{{.DAVURL}}</code></div>
+        </div>
+        <div class="vault-item-meta">
+          <span class="vault-stat">{{.SizeHuman}}</span>
+          {{if .ReadOnly}}<span class="badge">Read-only</span>{{else}}<span class="badge">Read/Write</span>{{end}}
+          {{if gt .ActiveTokenCount 0}}
+          <span class="badge">{{.ActiveTokenCount}} {{if eq .ActiveTokenCount 1}}app password{{else}}app passwords{{end}}</span>
+          {{end}}
+        </div>
+      </div>
+      {{end}}
+    </div>
   </section>
+  {{end}}
+
+  {{if .OtherTokens}}
+  <section class="card">
+    <h2>Other App Passwords</h2>
+    <p class="muted">App passwords not scoped to a single vault.</p>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Scope</th>
+            <th>Created</th>
+            <th>Last Used</th>
+            <th>Status</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody>
+          {{range .OtherTokens}}
+          <tr>
+            <td><strong>{{.Name}}</strong><div class="muted"><code>{{.KeyID}}</code></div></td>
+            <td>
+              {{if .ReadOnly}}<span class="badge">Read-only</span>{{else}}<span class="badge">Read/Write</span>{{end}}
+              {{if .PathPrefix}}<div><code>{{.PathPrefix}}</code></div>{{else}}<div class="muted">All files</div>{{end}}
+            </td>
+            <td>{{.CreatedText}}</td>
+            <td>{{.LastUsedText}}</td>
+            <td><span class="badge">{{.Status}}</span></td>
+            <td>
+              {{if .Active}}
+              <form method="post" action="/_/account/tokens/{{.KeyID}}/revoke">
+                <button type="submit" class="btn btn-danger">Revoke</button>
+              </form>
+              {{end}}
+            </td>
+          </tr>
+          {{end}}
+        </tbody>
+      </table>
+    </div>
+  </section>
+  {{end}}
 
   {{end}}
 </main>

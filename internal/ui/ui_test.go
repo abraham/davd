@@ -29,7 +29,7 @@ func TestRenderAccount(t *testing.T) {
 		}
 	})
 
-	t.Run("authenticated escapes HTML and renders tokens and minted banner", func(t *testing.T) {
+	t.Run("authenticated renders vaults, escapes HTML, and hides absent optional sections", func(t *testing.T) {
 		t.Parallel()
 		rec := httptest.NewRecorder()
 		err := ui.RenderAccount(rec, ui.AccountPageData{
@@ -37,25 +37,78 @@ func TestRenderAccount(t *testing.T) {
 			DisplayName:       `<script>alert(1)</script>`,
 			Email:             "alice@example.com",
 			SuggestedUsername: "alice@example.com",
-			HomeURL:           "https://dav.example.com/dav/home/",
 			UsedBytes:         512 << 20,
 			QuotaBytes:        1 << 30,
 			UsedHuman:         "512.0 MiB",
 			QuotaHuman:        "1.00 GiB",
 			QuotaPercent:      50,
 			ErrorMessage:      "bad <b>input</b>",
+			Vaults: []ui.VaultSummary{
+				{
+					Name:             "My Notes",
+					Href:             "/_/vaults/My%20Notes",
+					DAVPath:          "/dav/home/My Notes/",
+					SizeBytes:        4096,
+					SizeHuman:        "4.0 KiB",
+					ActiveTokenCount: 2,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RenderAccount: %v", err)
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, "#ZgotmplZ") {
+			t.Errorf("template produced #ZgotmplZ")
+		}
+		if strings.Contains(body, "<script>alert(1)</script>") {
+			t.Errorf("raw script tag was not HTML-escaped")
+		}
+		if strings.Contains(body, "<b>input</b>") {
+			t.Errorf("raw HTML in ErrorMessage was not escaped")
+		}
+		if !strings.Contains(body, `action="/_/vaults"`) {
+			t.Errorf("quick-create vault form missing from main page")
+		}
+		if !strings.Contains(body, `href="/_/vaults/My%20Notes"`) || !strings.Contains(body, "4.0 KiB") || !strings.Contains(body, "2 app passwords") {
+			t.Errorf("vault summary row missing expected details")
+		}
+		if strings.Contains(body, "Shared Spaces") {
+			t.Errorf("Shared Spaces section should be hidden when empty")
+		}
+		if strings.Contains(body, "Other App Passwords") {
+			t.Errorf("Other App Passwords section should be hidden when empty")
+		}
+	})
+
+	t.Run("renders shares, other tokens, and minted banner when present", func(t *testing.T) {
+		t.Parallel()
+		rec := httptest.NewRecorder()
+		err := ui.RenderAccount(rec, ui.AccountPageData{
+			Authenticated:     true,
+			DisplayName:       "Alice",
+			SuggestedUsername: "alice@example.com",
 			MintedToken: &ui.MintedTokenView{
 				Name:      "MacBook",
 				Plaintext: "davd_keyid1234567_secret",
-				DAVURL:    "https://dav.example.com/dav/home/docs/",
+				DAVURL:    "https://dav.example.com/dav/home/",
 				ReadOnly:  true,
 			},
-			Tokens: []ui.TokenRow{
+			Shares: []ui.ShareSummary{
+				{
+					Name:             "team",
+					DAVURL:           "https://dav.example.com/dav/shared/team/",
+					ReadOnly:         false,
+					SizeHuman:        "12.0 MiB",
+					ActiveTokenCount: 1,
+				},
+			},
+			OtherTokens: []ui.TokenRow{
 				{
 					KeyID:        "keyid1234567",
 					Name:         "MacBook",
 					ReadOnly:     true,
-					PathPrefix:   "/home/docs",
+					CreatedText:  "2026-06-01",
 					LastUsedText: "Never",
 					ExpiresText:  "2027-01-01",
 					Status:       "Active",
@@ -67,37 +120,98 @@ func TestRenderAccount(t *testing.T) {
 			t.Fatalf("RenderAccount: %v", err)
 		}
 		body := rec.Body.String()
-		if strings.Contains(body, "<script>alert(1)</script>") {
-			t.Errorf("raw script tag was not HTML-escaped")
-		}
-		if strings.Contains(body, "<b>input</b>") {
-			t.Errorf("raw HTML in ErrorMessage was not escaped")
-		}
 		if !strings.Contains(body, "davd_keyid1234567_secret") {
 			t.Errorf("minted token plaintext missing from rendered HTML")
 		}
-		if !strings.Contains(body, `/_/account/tokens/keyid1234567/revoke`) {
-			t.Errorf("revoke form action missing from rendered HTML")
+		if !strings.Contains(body, "Shared Spaces") || !strings.Contains(body, "https://dav.example.com/dav/shared/team/") {
+			t.Errorf("Shared Spaces section missing when shares present")
+		}
+		if !strings.Contains(body, "Other App Passwords") || !strings.Contains(body, `/_/account/tokens/keyid1234567/revoke`) {
+			t.Errorf("Other App Passwords section or revoke action missing")
+		}
+	})
+}
+
+func TestRenderVault(t *testing.T) {
+	t.Parallel()
+
+	t.Run("renders vault details, tokens with dates, add form, and delete form", func(t *testing.T) {
+		t.Parallel()
+		rec := httptest.NewRecorder()
+		err := ui.RenderVault(rec, ui.VaultPageData{
+			DisplayName:       "Alice",
+			Email:             "alice@example.com",
+			SuggestedUsername: "alice@example.com",
+			Name:              "My Vault",
+			VaultHref:         "/_/vaults/My%20Vault",
+			StepUpHref:        "/_/login?stepup=1&return=%2F_%2Fvaults%2FMy%2520Vault",
+			DAVURL:            "https://dav.example.com/dav/home/My%20Vault/",
+			SizeBytes:         2048,
+			SizeHuman:         "2.0 KiB",
+			ActiveTokenCount:  1,
+			MintedToken: &ui.MintedTokenView{
+				Name:      "iPad",
+				Plaintext: "davd_keyid9999999_secret",
+				DAVURL:    "https://dav.example.com/dav/home/My%20Vault/",
+			},
+			Tokens: []ui.TokenRow{
+				{
+					KeyID:        "keyid1234567",
+					Name:         "MacBook Finder",
+					CreatedText:  "2026-06-01",
+					LastUsedText: "2026-06-02 10:00 UTC",
+					ExpiresText:  "2026-09-01",
+					Status:       "Active",
+					Active:       true,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RenderVault: %v", err)
+		}
+		body := rec.Body.String()
+		if strings.Contains(body, "#ZgotmplZ") {
+			t.Errorf("template produced #ZgotmplZ")
+		}
+		for _, want := range []string{
+			"My Vault",
+			"2.0 KiB",
+			"https://dav.example.com/dav/home/My%20Vault/",
+			"MacBook Finder",
+			"2026-06-01",
+			"2026-06-02 10:00 UTC",
+			`action="/_/vaults/My%20Vault/tokens"`,
+			`action="/_/vaults/My%20Vault/delete"`,
+			`name="return" value="/_/vaults/My%20Vault"`,
+			"davd_keyid9999999_secret",
+		} {
+			if !strings.Contains(body, want) {
+				t.Errorf("vault HTML missing %q", want)
+			}
 		}
 	})
 
-	t.Run("needs step-up renders GET login link instead of mint form", func(t *testing.T) {
+	t.Run("needs step-up renders GET login link instead of add app password form", func(t *testing.T) {
 		t.Parallel()
 		rec := httptest.NewRecorder()
-		err := ui.RenderAccount(rec, ui.AccountPageData{
-			Authenticated: true,
-			DisplayName:   "Alice",
-			NeedsStepUp:   true,
+		err := ui.RenderVault(rec, ui.VaultPageData{
+			DisplayName: "Alice",
+			Name:        "Notes",
+			VaultHref:   "/_/vaults/Notes",
+			StepUpHref:  "/_/login?stepup=1&return=%2F_%2Fvaults%2FNotes",
+			DAVURL:      "https://dav.example.com/dav/home/Notes/",
+			SizeHuman:   "0 B",
+			NeedsStepUp: true,
 		})
 		if err != nil {
-			t.Fatalf("RenderAccount: %v", err)
+			t.Fatalf("RenderVault: %v", err)
 		}
 		body := rec.Body.String()
-		if !strings.Contains(body, `href="/_/login?stepup=1"`) {
-			t.Errorf("expected step-up GET link in HTML")
+		if !strings.Contains(body, `href="/_/login?stepup=1&amp;return=%2F_%2Fvaults%2FNotes"`) {
+			t.Errorf("expected step-up GET link in vault HTML")
 		}
-		if strings.Contains(body, `action="/_/account/tokens"`) {
-			t.Errorf("expected mint form to be hidden while NeedsStepUp is true")
+		if strings.Contains(body, `action="/_/vaults/Notes/tokens"`) {
+			t.Errorf("expected add app password form to be hidden while NeedsStepUp is true")
 		}
 	})
 }

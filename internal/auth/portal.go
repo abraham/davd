@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -12,6 +13,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -23,6 +25,9 @@ import (
 	"golang.org/x/oauth2"
 
 	"github.com/abraham/davd/internal/audit"
+	"github.com/abraham/davd/internal/authz"
+	"github.com/abraham/davd/internal/config"
+	"github.com/abraham/davd/internal/storage"
 	"github.com/abraham/davd/internal/store"
 	"github.com/abraham/davd/internal/ui"
 )
@@ -70,13 +75,17 @@ type flashCookie struct {
 	ExpiresAt       int64  `json:"e"`
 }
 
-// PortalHandler serves /_/login, /_/callback, /_/logout, /_/account, token mint/revoke,
-// and /_/static/* with OIDC Authorization Code + PKCE (S256), encrypted __Host- cookies,
-// strict CSP/no-store headers, and stdlib http.CrossOriginProtection CSRF defense (§2.2, §4.5).
+// PortalHandler serves /_/login, /_/callback, /_/logout, /_/account, /_/vaults/*,
+// token mint/revoke, and /_/static/* with OIDC Authorization Code + PKCE (S256),
+// encrypted __Host- cookies, strict CSP/no-store headers, and stdlib
+// http.CrossOriginProtection CSRF defense (§2.2, §4.5).
 type PortalHandler struct {
 	publicURL     *url.URL
 	oidc          *OIDCService
 	store         store.Store
+	localStore    *storage.LocalStore
+	quotaMgr      *storage.QuotaManager
+	shares        []config.ShareConfig
 	masterKey     *MasterKey
 	appPasswords  *AppPasswordService
 	clientID      string
@@ -120,6 +129,9 @@ type PortalConfig struct {
 	PublicURL     *url.URL
 	OIDC          *OIDCService
 	Store         store.Store
+	LocalStore    *storage.LocalStore
+	QuotaManager  *storage.QuotaManager
+	Shares        []config.ShareConfig
 	MasterKey     *MasterKey
 	AppPasswords  *AppPasswordService
 	ClientID      string
@@ -148,10 +160,19 @@ func NewPortalHandler(cfg PortalConfig, opts ...PortalOption) (*PortalHandler, e
 	sc.SetSerializer(securecookie.JSONEncoder{})
 	sc.MaxAge(int(SessionLifetime.Seconds()))
 
+	var clonedShares []config.ShareConfig
+	if len(cfg.Shares) > 0 {
+		clonedShares = make([]config.ShareConfig, len(cfg.Shares))
+		copy(clonedShares, cfg.Shares)
+	}
+
 	p := &PortalHandler{
 		publicURL:     cfg.PublicURL,
 		oidc:          cfg.OIDC,
 		store:         cfg.Store,
+		localStore:    cfg.LocalStore,
+		quotaMgr:      cfg.QuotaManager,
+		shares:        clonedShares,
 		masterKey:     cfg.MasterKey,
 		appPasswords:  cfg.AppPasswords,
 		clientID:      cfg.ClientID,
@@ -181,6 +202,10 @@ func NewPortalHandler(cfg PortalConfig, opts ...PortalOption) (*PortalHandler, e
 	r.Get("/callback", p.handleCallback)
 	r.Post("/logout", p.handleLogout)
 	r.Get("/account", p.handleAccount)
+	r.Post("/vaults", p.handleCreateVault)
+	r.Get("/vaults/{name}", p.handleVault)
+	r.Post("/vaults/{name}/tokens", p.handleMintVaultToken)
+	r.Post("/vaults/{name}/delete", p.handleDeleteVault)
 	r.Post("/account/tokens", p.handleMintToken)
 	r.Post("/account/tokens/{keyID}/revoke", p.handleRevokeToken)
 	r.Handle("/static/*", http.StripPrefix("/_/static/", ui.StaticHandler()))
@@ -236,7 +261,7 @@ func (p *PortalHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	verifier := oauth2.GenerateVerifier()
 
 	returnTo := "/_/account"
-	if rt := r.URL.Query().Get("return"); strings.HasPrefix(rt, "/_/") && !strings.HasPrefix(rt, "//") {
+	if rt := r.URL.Query().Get("return"); isSafePortalReturn(rt) {
 		returnTo = rt
 	}
 
@@ -438,11 +463,7 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	p.recordSessionAuth("success")
 	audit.Log(r.Context(), p.logger, audit.EventPortalLogin, "user_id", u.ID)
 
-	returnTo := loginState.ReturnTo
-	if !strings.HasPrefix(returnTo, "/_/") {
-		returnTo = "/_/account"
-	}
-	http.Redirect(w, r, returnTo, http.StatusSeeOther)
+	redirectPortal(w, r, loginState.ReturnTo)
 }
 
 func (p *PortalHandler) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -491,6 +512,66 @@ func (p *PortalHandler) handleAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	vaults, err := p.listUserVaults(r.Context(), u.ID)
+	if err != nil {
+		p.logger.ErrorContext(r.Context(), "list user vaults failed", "user_id", u.ID, "error", err)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+
+	vaultIndex := make(map[string]int, len(vaults))
+	for i, v := range vaults {
+		vaultIndex[v.Name] = i
+	}
+
+	var shares []ui.ShareSummary
+	shareIndex := make(map[string]int)
+	if len(p.shares) > 0 {
+		principal := &authz.Principal{
+			UserID: u.ID,
+			Groups: u.GroupsSnapshot,
+		}
+		for _, authShare := range authz.AuthorizedShares(principal, p.shares) {
+			var sizeBytes int64
+			if p.quotaMgr != nil {
+				sizeBytes = p.quotaMgr.Used("share:" + authShare.Config.Name)
+			} else if sa, sErr := p.store.GetShare(r.Context(), authShare.Config.Name); sErr == nil {
+				sizeBytes = sa.UsedBytes
+			}
+			shareIndex[authShare.Config.Name] = len(shares)
+			shares = append(shares, ui.ShareSummary{
+				Name:      authShare.Config.Name,
+				DAVURL:    strings.TrimRight(p.publicURL.String(), "/") + "/dav/shared/" + url.PathEscape(authShare.Config.Name) + "/",
+				ReadOnly:  authShare.Permission != authz.ShareAccessWrite,
+				SizeBytes: sizeBytes,
+				SizeHuman: ui.FormatBytes(sizeBytes),
+			})
+		}
+	}
+
+	var otherTokens []ui.TokenRow
+	for _, tok := range tokens {
+		matchedVault := false
+		if vName, ok := vaultNameFromPathPrefix(tok.PathPrefix); ok {
+			if idx, exists := vaultIndex[vName]; exists {
+				matchedVault = true
+				if isTokenActive(tok, now) {
+					vaults[idx].ActiveTokenCount++
+				}
+			}
+		}
+		if matchedVault {
+			continue
+		}
+		if sName, ok := shareNameFromPathPrefix(tok.PathPrefix); ok {
+			if idx, exists := shareIndex[sName]; exists && isTokenActive(tok, now) {
+				shares[idx].ActiveTokenCount++
+			}
+		}
+		row, _ := buildTokenRow(tok, now, "")
+		otherTokens = append(otherTokens, row)
+	}
+
 	flash := p.consumeFlash(w, r, now)
 
 	var mintedView *ui.MintedTokenView
@@ -507,60 +588,36 @@ func (p *PortalHandler) handleAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	usedBytes := u.UsedBytes
+	if p.quotaMgr != nil {
+		usedBytes = p.quotaMgr.Used("user:" + u.ID)
+	}
 	effectiveQuota := p.defaultQuota
 	if u.QuotaBytes != nil {
 		effectiveQuota = *u.QuotaBytes
 	}
 	quotaPct := 0
 	if effectiveQuota > 0 {
-		quotaPct = int(min(100, (u.UsedBytes*100)/effectiveQuota))
-	}
-
-	rows := make([]ui.TokenRow, 0, len(tokens))
-	for _, tok := range tokens {
-		status := "Active"
-		active := true
-		if tok.RevokedAt != nil {
-			status = "Revoked"
-			active = false
-		} else if now.After(tok.ExpiresAt) {
-			status = "Expired"
-			active = false
-		}
-		lastUsed := "Never"
-		if tok.LastUsedAt != nil {
-			lastUsed = tok.LastUsedAt.UTC().Format("2006-01-02 15:04 UTC")
-		}
-		rows = append(rows, ui.TokenRow{
-			KeyID:        tok.KeyID,
-			Name:         tok.Name,
-			ReadOnly:     tok.ReadOnly,
-			PathPrefix:   tok.PathPrefix,
-			LastUsedText: lastUsed,
-			ExpiresText:  tok.ExpiresAt.UTC().Format("2006-01-02"),
-			Status:       status,
-			Active:       active,
-		})
+		quotaPct = int(min(100, (usedBytes*100)/effectiveQuota))
 	}
 
 	suggestedUser := firstNonEmpty(u.Email, u.DisplayName, "davd")
-	homeURL := strings.TrimRight(p.publicURL.String(), "/") + "/dav/home/"
 
 	data := ui.AccountPageData{
 		Authenticated:     true,
 		DisplayName:       firstNonEmpty(u.DisplayName, u.Email, u.Subject),
 		Email:             u.Email,
 		SuggestedUsername: suggestedUser,
-		HomeURL:           homeURL,
-		UsedBytes:         u.UsedBytes,
+		UsedBytes:         usedBytes,
 		QuotaBytes:        effectiveQuota,
-		UsedHuman:         ui.FormatBytes(u.UsedBytes),
+		UsedHuman:         ui.FormatBytes(usedBytes),
 		QuotaHuman:        ui.FormatBytes(effectiveQuota),
 		QuotaPercent:      quotaPct,
-		NeedsStepUp:       now.Sub(time.Unix(sess.AuthTime, 0).UTC()) > StepUpMaxAge,
 		ErrorMessage:      errMsg,
 		MintedToken:       mintedView,
-		Tokens:            rows,
+		Vaults:            vaults,
+		Shares:            shares,
+		OtherTokens:       otherTokens,
 	}
 	p.renderAccount(w, r, data)
 }
@@ -571,23 +628,23 @@ func (p *PortalHandler) renderAccount(w http.ResponseWriter, r *http.Request, da
 	}
 }
 
-func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) {
+func (p *PortalHandler) renderVault(w http.ResponseWriter, r *http.Request, data ui.VaultPageData) {
+	if err := ui.RenderVault(w, data); err != nil {
+		p.logger.ErrorContext(r.Context(), "render vault template failed", "error", err)
+	}
+}
+
+func (p *PortalHandler) handleCreateVault(w http.ResponseWriter, r *http.Request) {
 	sess, ok := p.currentSession(r)
 	if !ok {
-		// Redirect same-origin instead of /_/login: CSP form-action 'self' blocks
-		// form-initiated redirect chains that cross to the OIDC provider's origin.
-		p.redirectWithError(w, r, "Your session expired. Please sign in again.")
+		p.redirectToWithError(w, r, "/_/account", "Your session expired. Please sign in again.")
 		return
 	}
 	if _, ok := p.requireActiveUser(w, r, sess); !ok {
 		return
 	}
-
-	now := p.now().UTC()
-	// Step-up authentication: minting requires an interactive login within the last 10 minutes (§2.2).
-	// Redirect same-origin to /_/account, which renders a GET link to /_/login?stepup=1.
-	if now.Sub(time.Unix(sess.AuthTime, 0).UTC()) > StepUpMaxAge {
-		p.redirectWithError(w, r, "Please confirm your login before creating an app password.")
+	if p.localStore == nil {
+		http.Error(w, "Vault storage is not available", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -597,18 +654,348 @@ func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
 			return
 		}
-		p.redirectWithError(w, r, "Invalid form submission")
+		p.redirectToWithError(w, r, "/_/account", "Invalid form submission")
+		return
+	}
+
+	name, err := validateVaultName(r.FormValue("name"))
+	if err != nil {
+		p.redirectToWithError(w, r, "/_/account", err.Error())
+		return
+	}
+
+	homeFS, err := p.localStore.OpenUser(sess.UserID)
+	if err != nil {
+		p.logger.ErrorContext(r.Context(), "open user storage for vault creation failed", "user_id", sess.UserID, "error", err)
+		p.redirectToWithError(w, r, "/_/account", "Failed to create vault")
+		return
+	}
+	defer func() { _ = homeFS.Close() }()
+
+	if _, err := homeFS.Stat(r.Context(), name); err == nil {
+		p.redirectToWithError(w, r, "/_/account", "A vault with that name already exists.")
+		return
+	} else if !errors.Is(err, os.ErrNotExist) {
+		p.logger.ErrorContext(r.Context(), "stat vault before creation failed", "user_id", sess.UserID, "vault", name, "error", err)
+		p.redirectToWithError(w, r, "/_/account", "Failed to create vault")
+		return
+	}
+
+	if err := homeFS.Mkdir(r.Context(), name); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			p.redirectToWithError(w, r, "/_/account", "A vault with that name already exists.")
+			return
+		}
+		p.logger.ErrorContext(r.Context(), "create vault directory failed", "user_id", sess.UserID, "vault", name, "error", err)
+		p.redirectToWithError(w, r, "/_/account", "Failed to create vault")
+		return
+	}
+
+	audit.Log(r.Context(), p.logger, audit.EventVaultCreated,
+		"user_id", sess.UserID,
+		"vault", name,
+	)
+
+	redirectPortal(w, r, vaultHref(name))
+}
+
+func (p *PortalHandler) handleVault(w http.ResponseWriter, r *http.Request) {
+	now := p.now().UTC()
+	sess, ok := p.currentSession(r)
+	if !ok {
+		http.Redirect(w, r, "/_/account", http.StatusSeeOther)
+		return
+	}
+
+	u, err := p.store.GetUser(r.Context(), sess.UserID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			p.clearCookie(w, sessionCookieName)
+			p.clearCookie(w, flashCookieName)
+			http.Redirect(w, r, "/_/account", http.StatusSeeOther)
+			return
+		}
+		p.logger.ErrorContext(r.Context(), "lookup portal session user failed", "user_id", sess.UserID, "error", err)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+	if u.Disabled || u.DeletedAt != nil {
+		p.clearCookie(w, sessionCookieName)
+		p.clearCookie(w, flashCookieName)
+		http.Redirect(w, r, "/_/account", http.StatusSeeOther)
+		return
+	}
+
+	if p.localStore == nil {
+		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+		return
+	}
+	name, err := vaultNameParam(r)
+	if err != nil {
+		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+		return
+	}
+
+	homeFS, err := p.localStore.OpenUser(u.ID)
+	if err != nil {
+		p.logger.ErrorContext(r.Context(), "open user storage for vault detail failed", "user_id", u.ID, "error", err)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+	defer func() { _ = homeFS.Close() }()
+
+	fi, err := homeFS.Stat(r.Context(), name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, storage.ErrSymlink) {
+			http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+			return
+		}
+		p.logger.ErrorContext(r.Context(), "stat vault failed", "user_id", u.ID, "vault", name, "error", err)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+	if !fi.IsDir() {
+		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+		return
+	}
+
+	sizeBytes := storage.TreeBytes(r.Context(), homeFS, name)
+
+	tokens, err := p.store.ListUserAppTokens(r.Context(), u.ID)
+	if err != nil {
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+
+	var rows []ui.TokenRow
+	activeCount := 0
+	for _, tok := range tokens {
+		subPath, ok := tokenVaultSubPath(tok.PathPrefix, name)
+		if !ok {
+			continue
+		}
+		row, active := buildTokenRow(tok, now, subPath)
+		if active {
+			activeCount++
+		}
+		rows = append(rows, row)
+	}
+
+	flash := p.consumeFlash(w, r, now)
+	var mintedView *ui.MintedTokenView
+	var errMsg string
+	if flash != nil {
+		errMsg = flash.ErrorMessage
+		if flash.MintedPlaintext != "" {
+			mintedView = &ui.MintedTokenView{
+				Name:      flash.MintedName,
+				Plaintext: flash.MintedPlaintext,
+				DAVURL:    flash.MintedDAVURL,
+				ReadOnly:  flash.MintedReadOnly,
+			}
+		}
+	}
+
+	href := vaultHref(name)
+	data := ui.VaultPageData{
+		DisplayName:       firstNonEmpty(u.DisplayName, u.Email, u.Subject),
+		Email:             u.Email,
+		SuggestedUsername: firstNonEmpty(u.Email, u.DisplayName, "davd"),
+		Name:              name,
+		VaultHref:         href,
+		StepUpHref:        "/_/login?stepup=1&return=" + url.QueryEscape(href),
+		DAVURL:            strings.TrimRight(p.publicURL.String(), "/") + "/dav" + escapeDAVPath("/home/"+name) + "/",
+		SizeBytes:         sizeBytes,
+		SizeHuman:         ui.FormatBytes(sizeBytes),
+		ActiveTokenCount:  activeCount,
+		NeedsStepUp:       now.Sub(time.Unix(sess.AuthTime, 0).UTC()) > StepUpMaxAge,
+		ErrorMessage:      errMsg,
+		MintedToken:       mintedView,
+		Tokens:            rows,
+	}
+	p.renderVault(w, r, data)
+}
+
+func (p *PortalHandler) handleMintVaultToken(w http.ResponseWriter, r *http.Request) {
+	sess, ok := p.currentSession(r)
+	if !ok {
+		p.redirectToWithError(w, r, "/_/account", "Your session expired. Please sign in again.")
+		return
+	}
+	if _, ok := p.requireActiveUser(w, r, sess); !ok {
+		return
+	}
+	if p.localStore == nil {
+		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+		return
+	}
+	name, err := vaultNameParam(r)
+	if err != nil {
+		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+		return
+	}
+
+	homeFS, err := p.localStore.OpenUser(sess.UserID)
+	if err != nil {
+		p.logger.ErrorContext(r.Context(), "open user storage for vault token mint failed", "user_id", sess.UserID, "error", err)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+	fi, statErr := homeFS.Stat(r.Context(), name)
+	_ = homeFS.Close()
+	if statErr != nil || !fi.IsDir() {
+		if statErr == nil || errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, storage.ErrSymlink) {
+			http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+			return
+		}
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+
+	p.mintToken(w, r, sess, "/home/"+name, vaultHref(name))
+}
+
+func (p *PortalHandler) handleDeleteVault(w http.ResponseWriter, r *http.Request) {
+	sess, ok := p.currentSession(r)
+	if !ok {
+		p.redirectToWithError(w, r, "/_/account", "Your session expired. Please sign in again.")
+		return
+	}
+	if _, ok := p.requireActiveUser(w, r, sess); !ok {
+		return
+	}
+	if p.localStore == nil {
+		http.Error(w, "Vault storage is not available", http.StatusServiceUnavailable)
+		return
+	}
+	name, err := vaultNameParam(r)
+	if err != nil {
+		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxPortalFormBytes)
+	if err := r.ParseForm(); err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+			return
+		}
+		p.redirectToWithError(w, r, vaultHref(name), "Invalid form submission")
+		return
+	}
+	if r.FormValue("confirm") != "1" {
+		p.redirectToWithError(w, r, vaultHref(name), "Please confirm deletion before deleting the vault.")
+		return
+	}
+
+	homeFS, err := p.localStore.OpenUser(sess.UserID)
+	if err != nil {
+		p.logger.ErrorContext(r.Context(), "open user storage for vault deletion failed", "user_id", sess.UserID, "error", err)
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+	defer func() { _ = homeFS.Close() }()
+
+	fi, err := homeFS.Stat(r.Context(), name)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, storage.ErrSymlink) {
+			http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+			return
+		}
+		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+	if !fi.IsDir() {
+		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
+		return
+	}
+
+	tokens, err := p.store.ListUserAppTokens(r.Context(), sess.UserID)
+	if err != nil {
+		p.logger.ErrorContext(r.Context(), "list tokens before vault deletion failed", "user_id", sess.UserID, "vault", name, "error", err)
+		p.redirectToWithError(w, r, vaultHref(name), "Failed to delete vault")
+		return
+	}
+	revokedCount := 0
+	for _, tok := range tokens {
+		if tok.RevokedAt != nil {
+			continue
+		}
+		if _, ok := tokenVaultSubPath(tok.PathPrefix, name); !ok {
+			continue
+		}
+		if err := p.appPasswords.Revoke(r.Context(), tok.KeyID); err != nil {
+			p.logger.ErrorContext(r.Context(), "revoke vault token failed", "user_id", sess.UserID, "vault", name, "key_id", tok.KeyID, "error", err)
+			p.redirectToWithError(w, r, vaultHref(name), "Failed to revoke vault app passwords")
+			return
+		}
+		revokedCount++
+	}
+
+	var removeFS storage.UserFS = homeFS
+	if p.quotaMgr != nil {
+		removeFS = storage.NewQuotaFS(homeFS, p.quotaMgr, "user:"+sess.UserID)
+	}
+	if err := removeFS.RemoveAll(r.Context(), name); err != nil {
+		p.logger.ErrorContext(r.Context(), "delete vault directory failed", "user_id", sess.UserID, "vault", name, "error", err)
+		p.redirectToWithError(w, r, vaultHref(name), "Failed to delete vault")
+		return
+	}
+
+	audit.Log(r.Context(), p.logger, audit.EventVaultDeleted,
+		"user_id", sess.UserID,
+		"vault", name,
+		"tokens_revoked", revokedCount,
+	)
+
+	http.Redirect(w, r, "/_/account", http.StatusSeeOther)
+}
+
+func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) {
+	sess, ok := p.currentSession(r)
+	if !ok {
+		// Redirect same-origin instead of /_/login: CSP form-action 'self' blocks
+		// form-initiated redirect chains that cross to the OIDC provider's origin.
+		p.redirectToWithError(w, r, "/_/account", "Your session expired. Please sign in again.")
+		return
+	}
+	if _, ok := p.requireActiveUser(w, r, sess); !ok {
+		return
+	}
+
+	p.mintToken(w, r, sess, "", "/_/account")
+}
+
+func (p *PortalHandler) mintToken(w http.ResponseWriter, r *http.Request, sess sessionCookie, forcedPathPrefix, redirectTarget string) {
+	now := p.now().UTC()
+	// Step-up authentication: minting requires an interactive login within the last 10 minutes (§2.2).
+	// Redirect same-origin to redirectTarget, which renders a GET link to /_/login?stepup=1.
+	if now.Sub(time.Unix(sess.AuthTime, 0).UTC()) > StepUpMaxAge {
+		p.redirectToWithError(w, r, redirectTarget, "Please confirm your login before creating an app password.")
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxPortalFormBytes)
+	if err := r.ParseForm(); err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			http.Error(w, http.StatusText(http.StatusRequestEntityTooLarge), http.StatusRequestEntityTooLarge)
+			return
+		}
+		p.redirectToWithError(w, r, redirectTarget, "Invalid form submission")
 		return
 	}
 
 	name := r.FormValue("name")
 	expiryDays, err := strconv.Atoi(r.FormValue("expiry_days"))
 	if err != nil {
-		p.redirectWithError(w, r, "Invalid expiry duration")
+		p.redirectToWithError(w, r, redirectTarget, "Invalid expiry duration")
 		return
 	}
 	readOnly := r.FormValue("read_only") == "1" || r.FormValue("read_only") == "on"
-	pathPrefix := r.FormValue("path_prefix")
+	pathPrefix := forcedPathPrefix
+	if pathPrefix == "" {
+		pathPrefix = r.FormValue("path_prefix")
+	}
 
 	plaintext, tok, err := p.appPasswords.Mint(r.Context(), MintAppPasswordRequest{
 		UserID:     sess.UserID,
@@ -619,14 +1006,14 @@ func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) 
 	})
 	if err != nil {
 		if errors.Is(err, ErrInvalidAppPasswordInput) {
-			p.redirectWithError(w, r, err.Error())
+			p.redirectToWithError(w, r, redirectTarget, err.Error())
 			return
 		}
 		p.logger.ErrorContext(r.Context(), "mint app password failed",
 			"user_id", sess.UserID,
 			"error", err,
 		)
-		p.redirectWithError(w, r, "Failed to create app password")
+		p.redirectToWithError(w, r, redirectTarget, "Failed to create app password")
 		return
 	}
 
@@ -639,7 +1026,7 @@ func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) 
 
 	davURL := strings.TrimRight(p.publicURL.String(), "/") + "/dav/home/"
 	if tok.PathPrefix != "" {
-		davURL = strings.TrimRight(p.publicURL.String(), "/") + "/dav" + tok.PathPrefix + "/"
+		davURL = strings.TrimRight(p.publicURL.String(), "/") + "/dav" + escapeDAVPath(tok.PathPrefix) + "/"
 	}
 
 	if err := p.setEncryptedCookie(w, flashCookieName, flashCookie{
@@ -665,17 +1052,24 @@ func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	http.Redirect(w, r, "/_/account", http.StatusSeeOther)
+	redirectPortal(w, r, redirectTarget)
 }
 
 func (p *PortalHandler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
 	sess, ok := p.currentSession(r)
 	if !ok {
-		p.redirectWithError(w, r, "Your session expired. Please sign in again.")
+		p.redirectToWithError(w, r, "/_/account", "Your session expired. Please sign in again.")
 		return
 	}
 	if _, ok := p.requireActiveUser(w, r, sess); !ok {
 		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxPortalFormBytes)
+	_ = r.ParseForm()
+	redirectTarget := "/_/account"
+	if rt := r.FormValue("return"); isSafePortalReturn(rt) {
+		redirectTarget = rt
 	}
 
 	keyID := chi.URLParam(r, "keyID")
@@ -703,7 +1097,54 @@ func (p *PortalHandler) handleRevokeToken(w http.ResponseWriter, r *http.Request
 		"key_id", keyID,
 	)
 
-	http.Redirect(w, r, "/_/account", http.StatusSeeOther)
+	redirectPortal(w, r, redirectTarget)
+}
+
+func (p *PortalHandler) listUserVaults(ctx context.Context, userID string) ([]ui.VaultSummary, error) {
+	if p.localStore == nil {
+		return nil, nil
+	}
+	homeFS, err := p.localStore.OpenUser(userID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = homeFS.Close() }()
+
+	dir, err := homeFS.OpenRead(ctx, ".")
+	if err != nil {
+		return nil, err
+	}
+	entries, err := dir.ReadDir(-1)
+	_ = dir.Close()
+	if err != nil {
+		return nil, err
+	}
+
+	var vaults []ui.VaultSummary
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		sizeBytes := storage.TreeBytes(ctx, homeFS, name)
+		vaults = append(vaults, ui.VaultSummary{
+			Name:      name,
+			Href:      vaultHref(name),
+			DAVPath:   "/dav/home/" + name + "/",
+			SizeBytes: sizeBytes,
+			SizeHuman: ui.FormatBytes(sizeBytes),
+		})
+	}
+	slices.SortFunc(vaults, func(a, b ui.VaultSummary) int {
+		return cmp.Or(
+			cmp.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)),
+			cmp.Compare(a.Name, b.Name),
+		)
+	})
+	return vaults, nil
 }
 
 func (p *PortalHandler) requireActiveUser(w http.ResponseWriter, r *http.Request, sess sessionCookie) (*store.User, bool) {
@@ -740,14 +1181,154 @@ func (p *PortalHandler) consumeFlash(w http.ResponseWriter, r *http.Request, now
 	return &fc
 }
 
-func (p *PortalHandler) redirectWithError(w http.ResponseWriter, r *http.Request, msg string) {
+func (p *PortalHandler) redirectToWithError(w http.ResponseWriter, r *http.Request, target, msg string) {
 	if err := p.setEncryptedCookie(w, flashCookieName, flashCookie{
 		ErrorMessage: msg,
 		ExpiresAt:    p.now().UTC().Add(flashLifetime).Unix(),
 	}, int(flashLifetime.Seconds())); err != nil {
 		p.logger.WarnContext(r.Context(), "encode error flash cookie failed", "error", err)
 	}
-	http.Redirect(w, r, "/_/account", http.StatusSeeOther)
+	redirectPortal(w, r, target)
+}
+
+func redirectPortal(w http.ResponseWriter, r *http.Request, target string) {
+	if !isSafePortalReturn(target) {
+		target = "/_/account"
+	}
+	//nolint:gosec // G710: target is validated by isSafePortalReturn as a relative /_/ path with no scheme or host
+	http.Redirect(w, r, target, http.StatusSeeOther)
+}
+
+func isSafePortalReturn(rt string) bool {
+	if !strings.HasPrefix(rt, "/_/") || strings.HasPrefix(rt, "//") {
+		return false
+	}
+	for _, r := range rt {
+		if r == '\\' || r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	u, err := url.Parse(rt)
+	if err != nil {
+		return false
+	}
+	return u.Scheme == "" && u.Host == "" && u.Opaque == "" && u.User == nil && strings.HasPrefix(u.Path, "/_/")
+}
+
+func validateVaultName(raw string) (string, error) {
+	name := storage.NormalizePath(strings.TrimSpace(raw))
+	if name == "" || len(name) > 100 {
+		return "", errors.New("vault name must be 1–100 characters")
+	}
+	if strings.HasPrefix(name, ".") {
+		return "", errors.New("vault name must not start with a dot")
+	}
+	for _, r := range name {
+		if r == '/' || r == '\\' || r < 0x20 || r == 0x7f {
+			return "", errors.New("vault name contains invalid characters")
+		}
+	}
+	return name, nil
+}
+
+func vaultNameParam(r *http.Request) (string, error) {
+	raw := chi.URLParam(r, "name")
+	if r.URL.RawPath != "" {
+		unescaped, err := url.PathUnescape(raw)
+		if err != nil {
+			return "", errors.New("invalid vault name encoding")
+		}
+		raw = unescaped
+	}
+	return validateVaultName(raw)
+}
+
+func vaultHref(name string) string {
+	return "/_/vaults/" + url.PathEscape(name)
+}
+
+func escapeDAVPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	parts := strings.Split(p, "/")
+	for i, seg := range parts {
+		if seg != "" {
+			parts[i] = url.PathEscape(seg)
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+func vaultNameFromPathPrefix(prefix string) (string, bool) {
+	rest, ok := strings.CutPrefix(prefix, "/home/")
+	if !ok || rest == "" {
+		return "", false
+	}
+	name, _, _ := strings.Cut(rest, "/")
+	if name == "" {
+		return "", false
+	}
+	return name, true
+}
+
+func shareNameFromPathPrefix(prefix string) (string, bool) {
+	rest, ok := strings.CutPrefix(prefix, "/shared/")
+	if !ok || rest == "" {
+		return "", false
+	}
+	name, _, _ := strings.Cut(rest, "/")
+	if name == "" {
+		return "", false
+	}
+	return name, true
+}
+
+func tokenVaultSubPath(prefix, vaultName string) (string, bool) {
+	base := "/home/" + vaultName
+	if prefix == base {
+		return "", true
+	}
+	if after, ok := strings.CutPrefix(prefix, base+"/"); ok {
+		return "/" + after, true
+	}
+	return "", false
+}
+
+func isTokenActive(tok *store.AppToken, now time.Time) bool {
+	return tok.RevokedAt == nil && !now.After(tok.ExpiresAt)
+}
+
+func buildTokenRow(tok *store.AppToken, now time.Time, subPath string) (ui.TokenRow, bool) {
+	status := "Active"
+	active := true
+	if tok.RevokedAt != nil {
+		status = "Revoked"
+		active = false
+	} else if now.After(tok.ExpiresAt) {
+		status = "Expired"
+		active = false
+	}
+	lastUsed := "Never"
+	if tok.LastUsedAt != nil {
+		lastUsed = tok.LastUsedAt.UTC().Format("2006-01-02 15:04 UTC")
+	}
+	created := "—"
+	if !tok.CreatedAt.IsZero() {
+		created = tok.CreatedAt.UTC().Format("2006-01-02")
+	}
+	return ui.TokenRow{
+		KeyID:        tok.KeyID,
+		Name:         tok.Name,
+		ReadOnly:     tok.ReadOnly,
+		PathPrefix:   tok.PathPrefix,
+		SubPath:      subPath,
+		CreatedText:  created,
+		LastUsedText: lastUsed,
+		ExpiresText:  tok.ExpiresAt.UTC().Format("2006-01-02"),
+		Status:       status,
+		Active:       active,
+	}, active
 }
 
 func (p *PortalHandler) currentSession(r *http.Request) (sessionCookie, bool) {

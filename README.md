@@ -48,7 +48,7 @@ Configure your OIDC client with redirect URI `https://<your-public-url>/_/callba
 
 ## Connecting Clients
 
-Sign in at `https://<your-public-url>/_/account` to create vaults, mint vault-scoped App Passwords (30, 90, or 365 days; optional read-only), and copy connection snippets for macOS Finder, Windows Explorer, Linux, and `rclone`. OAuth-capable apps can instead be given the server or vault URL (for example `https://<your-public-url>/dav/home/Notes/`); they discover davd's authorization server, you approve access to one vault in the browser, and the app appears under **Connected Apps** on that vault's page. See [docs/AUTH.md](./docs/AUTH.md) for the full authentication specification.
+Sign in at `https://<your-public-url>/_/account` to create vaults, mint vault-scoped App Passwords (30, 90, or 365 days; optional read-only), and copy connection snippets for macOS Finder, Windows Explorer, Linux, and `rclone`. OAuth-capable apps can instead be given the server or vault URL (for example `https://<your-public-url>/dav/home/Notes/`); they discover davd's authorization server, you approve access to one vault in the browser, and the app appears under **Connected Apps** on that vault's page. See [docs/AUTH.md](./docs/AUTH.md) for the full authentication specification and [docs/WEBDAV.md](./docs/WEBDAV.md) for the WebDAV protocol specification.
 
 ## CLI & Operations
 

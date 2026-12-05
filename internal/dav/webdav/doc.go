@@ -51,4 +51,11 @@
 //     collection, unless the caller submitted that lock's token. Parent/child
 //     COPY/MOVE is rejected (403) before lock confirmation. Upstream used
 //     zero-depth temporary locks and ignored members and parent collections.
+//  10. Lock destruction on removal (webdav.go, davd_ext.go, lock.go): the
+//     optional LockRemover destroys locks rooted in a deleted tree, in a MOVE
+//     source, and strictly below an overwritten COPY/MOVE destination. Locks held
+//     by the request are destroyed when released. Locks rooted at an overwritten
+//     destination survive (RFC 4918 §7.5). Depth-infinity temporary locks are used
+//     only when the request submits no lock tokens. Upstream kept locks on removed
+//     resources until they expired.
 package webdav

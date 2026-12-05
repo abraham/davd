@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -415,6 +416,44 @@ func (c *compositeLockSystem) CheckScope(now time.Time, name string, members, pa
 		return nil
 	}
 	return checker.CheckScope(now, rel, members, parent, raw)
+}
+
+// RemoveLocks implements webdav.LockRemover for every principal's locks in the
+// storage root containing name, dropping their external token records.
+func (c *compositeLockSystem) RemoveLocks(now time.Time, name string, includeRoot bool) []string {
+	mt, rel, ok := c.resolve(name)
+	if !ok {
+		return nil
+	}
+	c.mgr.mu.Lock()
+	store := c.mgr.getStoreLocked(mt.RootKey)
+	c.mgr.mu.Unlock()
+	remover, ok := store.(webdav.LockRemover)
+	if !ok {
+		return nil
+	}
+	raw := remover.RemoveLocks(now, rel, includeRoot)
+	if len(raw) == 0 {
+		return nil
+	}
+
+	c.mgr.mu.Lock()
+	defer c.mgr.mu.Unlock()
+	var removed []string
+	for ext, rec := range c.mgr.tokens {
+		if rec.rootKey != mt.RootKey || !slices.Contains(raw, rec.rawToken) {
+			continue
+		}
+		delete(c.mgr.tokens, ext)
+		if c.mgr.principalCnt[rec.principalID] > 0 {
+			c.mgr.principalCnt[rec.principalID]--
+		}
+		if c.mgr.principalCnt[rec.principalID] == 0 {
+			delete(c.mgr.principalCnt, rec.principalID)
+		}
+		removed = append(removed, ext)
+	}
+	return removed
 }
 
 func cleanMountPath(p string) string {

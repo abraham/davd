@@ -671,6 +671,87 @@ func TestLocksProtectCollectionMembersAndMembership(t *testing.T) {
 	mustCode(req("bob", http.MethodDelete, "/dav/shared/team/other", ""), http.StatusNoContent, "Bob DELETE unlocked collection")
 }
 
+func TestRemovedResourcesReleaseTheirLocks(t *testing.T) {
+	t.Parallel()
+	h, _, locks := setupDAVEnv(t)
+
+	lockBody := `<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+</D:lockinfo>`
+	req := func(user, method, target, body string, extra ...string) int {
+		t.Helper()
+		hdrs := map[string]string{"X-Test-User": user, "X-Test-Share": "team"}
+		for i := 0; i+1 < len(extra); i += 2 {
+			hdrs[extra[i]] = extra[i+1]
+		}
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		return doReq(h, method, target, rd, hdrs).Code
+	}
+	lock := func(target string) string {
+		t.Helper()
+		rec := doReq(h, "LOCK", target, strings.NewReader(lockBody), map[string]string{
+			"X-Test-User": "alice", "X-Test-Share": "team", "Depth": "0",
+		})
+		if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
+			t.Fatalf("LOCK %s = %d", target, rec.Code)
+		}
+		return rec.Header().Get("Lock-Token")
+	}
+	tagged := func(target, token string) string {
+		return "<https://dav.example.com" + target + "> (" + token + ")"
+	}
+	mustCode := func(got, want int, what string) {
+		t.Helper()
+		if got != want {
+			t.Errorf("%s = %d, want %d", what, got, want)
+		}
+	}
+	mustActive := func(want int, what string) {
+		t.Helper()
+		if got := locks.ActiveLocks(); got != want {
+			t.Errorf("active locks after %s = %d, want %d", what, got, want)
+		}
+	}
+
+	// DELETE destroys the lock, so the path can be recreated by anyone.
+	tok := lock("/dav/shared/team/a.txt")
+	mustCode(req("alice", http.MethodDelete, "/dav/shared/team/a.txt", "", "If", "("+tok+")"), http.StatusNoContent, "DELETE locked file with token")
+	mustActive(0, "DELETE")
+	mustCode(req("bob", http.MethodPut, "/dav/shared/team/a.txt", "b"), http.StatusCreated, "Bob PUT deleted path")
+	mustCode(req("alice", "UNLOCK", "/dav/shared/team/a.txt", "", "Lock-Token", tok), http.StatusConflict, "UNLOCK destroyed lock")
+
+	// Deleting a collection destroys locks on its members once their tokens are submitted.
+	mustCode(req("alice", "MKCOL", "/dav/shared/team/dir", ""), http.StatusCreated, "MKCOL dir")
+	mustCode(req("alice", http.MethodPut, "/dav/shared/team/dir/f.txt", "a"), http.StatusCreated, "PUT dir/f.txt")
+	tok = lock("/dav/shared/team/dir/f.txt")
+	mustCode(req("alice", http.MethodDelete, "/dav/shared/team/dir", "", "If", tagged("/dav/shared/team/dir/f.txt", tok)), http.StatusNoContent, "DELETE dir with member token")
+	mustActive(0, "collection DELETE")
+	mustCode(req("bob", "MKCOL", "/dav/shared/team/dir", ""), http.StatusCreated, "Bob MKCOL deleted dir")
+	mustCode(req("bob", http.MethodPut, "/dav/shared/team/dir/f.txt", "b"), http.StatusCreated, "Bob PUT deleted member")
+
+	// MOVE leaves the lock behind and destroys it; neither URL stays locked.
+	mustCode(req("alice", http.MethodPut, "/dav/shared/team/m.txt", "a"), http.StatusCreated, "PUT m.txt")
+	tok = lock("/dav/shared/team/m.txt")
+	mustCode(req("alice", "MOVE", "/dav/shared/team/m.txt", "", "Destination", "/dav/shared/team/m2.txt", "If", tagged("/dav/shared/team/m.txt", tok)), http.StatusCreated, "MOVE locked file")
+	mustActive(0, "MOVE")
+	mustCode(req("bob", http.MethodPut, "/dav/shared/team/m.txt", "b"), http.StatusCreated, "Bob PUT moved-from path")
+	mustCode(req("bob", http.MethodPut, "/dav/shared/team/m2.txt", "b"), http.StatusNoContent, "Bob PUT moved-to path")
+
+	// Save-by-rename: a lock rooted at the overwritten destination survives (RFC 4918 §7.5).
+	mustCode(req("alice", http.MethodPut, "/dav/shared/team/doc.txt", "v1"), http.StatusCreated, "PUT doc.txt")
+	tok = lock("/dav/shared/team/doc.txt")
+	mustCode(req("alice", http.MethodPut, "/dav/shared/team/tmp.txt", "v2"), http.StatusCreated, "PUT tmp.txt")
+	mustCode(req("alice", "MOVE", "/dav/shared/team/tmp.txt", "", "Destination", "/dav/shared/team/doc.txt", "If", tagged("/dav/shared/team/doc.txt", tok)), http.StatusNoContent, "MOVE over locked doc.txt")
+	mustActive(1, "save-by-rename")
+	mustCode(req("bob", http.MethodPut, "/dav/shared/team/doc.txt", "b"), http.StatusLocked, "Bob PUT doc.txt still locked")
+	mustCode(req("alice", "UNLOCK", "/dav/shared/team/doc.txt", "", "Lock-Token", tok), http.StatusNoContent, "UNLOCK surviving lock")
+}
+
 type sendfileSpyRecorder struct {
 	*httptest.ResponseRecorder
 	sawOSFileInReadFrom bool

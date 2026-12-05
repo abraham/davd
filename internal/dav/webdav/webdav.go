@@ -191,6 +191,12 @@ func (h *Handler) confirmTargetLocks(r *http.Request, src, dst string, scope loc
 	if !ok {
 		return nil, http.StatusBadRequest, errInvalidIfHeader
 	}
+	if len(ih.submittedTokens()) > 0 {
+		// Submitted tokens may cover locks on members, which a depth-infinity
+		// temporary lock would conflict with. Use zero-depth temporary locks and
+		// leave members to checkLockScope, which honors submitted tokens.
+		scope.srcMembers, scope.dstMembers = false, false
+	}
 	// ih is a disjunction (OR) of ifLists, so any ifList will do.
 	ctx := r.Context()
 	for _, l := range ih.lists {
@@ -409,6 +415,7 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status i
 	if err := h.FileSystem.RemoveAll(ctx, reqPath); err != nil {
 		return mapFSError(err, http.StatusMethodNotAllowed), err
 	}
+	h.removeLocks(reqPath, true)
 	return http.StatusNoContent, nil
 }
 
@@ -636,7 +643,13 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 				return http.StatusBadRequest, errInvalidDepth
 			}
 		}
-		return copyFiles(ctx, h.FileSystem, src, dst, overwrite, depth, h.maxCopyEntries())
+		st, err := copyFiles(ctx, h.FileSystem, src, dst, overwrite, depth, h.maxCopyEntries())
+		if err == nil && (st == http.StatusCreated || st == http.StatusNoContent) {
+			// Locks rooted at dst survive and cover the copy (RFC 4918 §7.5); locks
+			// on members of an overwritten destination went away with them.
+			h.removeLocks(dst, false)
+		}
+		return st, err
 	}
 
 	release, status, err := h.confirmLocks(r, src, dst)
@@ -665,6 +678,12 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 		})
 		_ = mw.close()
 		return 0, mvErr
+	}
+	if mvErr == nil && (st == http.StatusCreated || st == http.StatusNoContent) {
+		// Locks never move with a resource (RFC 4918 §7.5, §9.9); a lock rooted at
+		// dst survives and covers the moved resource.
+		h.removeLocks(src, true)
+		h.removeLocks(dst, false)
 	}
 	return st, mvErr
 }

@@ -19,7 +19,7 @@ This specification is normative. Where the current implementation does not yet m
 | **Credential scoping** | Segment-boundary `path_prefix` enforcement + filtered ancestor listings | Implemented |
 | **Atomic staged `PUT`** | Per-root `.davd-tmp/` staging with explicit `Commit()`, preconditions, and early quota `507` | Implemented |
 | **Streaming `PROPFIND` + gzip** | Batched `ReadDir(256)` walk, zero-reflection live-prop streaming, `gzip.BestSpeed` | Implemented |
-| **Per-root Class 2 locking** | One in-memory `LockSystem` per physical storage root (`LockManager`) with per-principal caps | Partial — see §10 (G3, G4, G8, G14) |
+| **Per-root Class 2 locking** | One in-memory `LockSystem` per physical storage root (`LockManager`) with per-principal caps | Partial — see §10 (G4, G8, G14) |
 | **`Destination` & `Overwrite` hardening** | Origin validation against `public_url`, path-only rewrite, cross-mount copy + delete `MOVE` | Implemented |
 | **Zero-copy `GET`/`HEAD` + XSS defense** | Bare `*os.File` → `http.ServeContent` (`sendfile`) with `CSP: sandbox`, `nosniff`, `attachment` | Implemented |
 | **Upstream fork security tracking** | Pinned upstream commit + weekly diff workflow (`.github/workflows/upstream-webdav-diff.yml`) | Implemented |
@@ -137,7 +137,7 @@ sequenceDiagram
 | `DELETE` | Yes | Recursive delete (`204`, or `207` on partial failure); refuses virtual dirs, mount roots, `path_prefix` root, vault roots (`403`); destroys locks rooted at or below the target |
 | `MKCOL` | Yes | Any request body rejected (`415`); creates collection (`201`) |
 | `COPY` | Yes | `Depth: 0` or `infinity` (omitted = `infinity`); 100k entry cap; partial cleanup on failure |
-| `MOVE` | Yes | Same-root atomic rename or cross-mount copy + delete (`201`/`204`/`207`); source locks destroyed |
+| `MOVE` | Yes | Same-root atomic rename or cross-mount copy + delete (`201`/`204`/`207`); source locks destroyed, destination locks kept |
 | `PROPFIND` | Yes | `Depth: 0` or `1` only (`infinity`/omitted → `403`); streaming XML + optional `gzip` |
 | `PROPPATCH` | Yes | Atomic xattr dead-property update (`207`); `3 KiB` cap (`507` propstat) |
 | `LOCK` | Yes | Exclusive & shared write locks; create (`200`/`201`) or empty-body refresh (`200`) |
@@ -210,7 +210,7 @@ The client-supplied `Content-Type` is not stored; `DAV:getcontenttype` is always
   2. Confirms locks with **infinite depth**: the request fails with `423 Locked` if the target **or any member** is locked by another principal and the caller did not submit that lock's token (§5.4). Removing the target also changes its parent's membership, so a lock on the parent collection requires its token too.
   3. Stats the target first (`404 Not Found` if missing) and blocks virtual collections, mount roots, the `path_prefix` root, and vault roots (`403 Forbidden`).
   4. Removes the tree recursively.
-  5. On success, destroys every lock rooted at or below the target (RFC 4918 §9.6; gap G3) and returns `204 No Content`.
+  5. On success, destroys every lock rooted at or below the target, including locks held by the request itself (RFC 4918 §9.6), and returns `204 No Content`.
   6. If some members cannot be removed, returns `207 Multi-Status` listing each failed member href with its status (RFC 4918 §9.6.1; gap G12). Ancestors of a failed member are not removed and are not listed.
 
 ### 3.7 `COPY` & `MOVE`
@@ -236,7 +236,8 @@ Every `COPY` and `MOVE` validates the `Destination` header in `dav.Handler` befo
   - Allowed values: `"T"`, `"F"`, or omitted. Any other value returns `400 Bad Request`.
   - Omitted `Overwrite` defaults to `"T"` on **both `COPY` and `MOVE`** per RFC 4918 §9.8.4 and §9.9.3 (upstream `x/net/webdav` treated omitted `Overwrite` as `"F"` on `MOVE`).
   - If destination exists and `Overwrite: F`, returns `412 Precondition Failed`.
-  - If destination exists and `Overwrite: T`, the operation behaves as if `DELETE` (Depth `infinity`) were applied to the destination first (RFC 4918 §9.8.4, §9.9.3), subject to vault-root and scope guards. This includes confirming that no member of the destination is locked by another principal (§5.4), and destroying the destination's locks.
+  - If destination exists and `Overwrite: T`, the operation behaves as if `DELETE` (Depth `infinity`) were applied to the destination first (RFC 4918 §9.8.4, §9.9.3), subject to vault-root and scope guards. This includes confirming that no member of the destination is locked by another principal (§5.4).
+  - **Destination locks on overwrite** (RFC 4918 §7.5): A lock rooted at the destination URL itself survives an overwriting `COPY`/`MOVE`, and the new resource falls within its scope. This supports save-by-rename clients that write a temporary file and `MOVE` it over a locked original. Locks rooted strictly below an overwritten destination collection are destroyed along with those members.
   - **Atomic replacement for non-collections** (gap G11): When neither source nor destination is a collection, the destination MUST be replaced atomically rather than deleted first. Same-root `MOVE` uses `rename(2)` over the destination, and `COPY` (or cross-mount `MOVE`) stages the new content and commits it over the destination exactly like `PUT` (§3.5). A failed request then leaves the existing destination intact, consistent with Invariant 4. Overwriting a collection is inherently non-atomic: the destination tree is removed before the copy or rename, and a failure afterwards can leave the destination absent or partial.
 - **Status codes**: `201 Created` when destination did not previously exist; `204 No Content` when an existing destination was overwritten; `207 Multi-Status` on partial failure as described below.
 
@@ -255,7 +256,7 @@ Every `COPY` and `MOVE` validates the `Destination` header in `dav.Handler` befo
 
 - **Lock confirmation**: Confirms locks on **both source and destination**, with infinite depth for collections. A `MOVE` changes the membership of both parent collections, so the source tree and any overwritten destination tree MUST be free of other principals' locks, and locks on either parent collection require their tokens (§5.4).
   - A lock token is required only for resources that are actually locked. A client holding the source's lock token MUST be able to `MOVE` it to an unlocked destination without also supplying a token for the destination (gap G8).
-- **Locks do not move** (RFC 4918 §9.9): A successful `MOVE` destroys every lock rooted at or below the source (gap G3). The moved resource is unlocked at its new URL unless the destination falls within the scope of an existing depth-infinity lock on a destination ancestor, in which case it joins that lock.
+- **Locks do not move** (RFC 4918 §7.5, §9.9): A successful `MOVE` destroys every lock rooted at or below the source. The moved resource is unlocked at its new URL unless the destination is covered by an existing lock (rooted at the destination itself or a depth-infinity lock on an ancestor), in which case it joins that lock. A `MOVE` that fails or returns `207` leaves source locks in place.
 - **`Depth` header**: If present, MUST be `infinity` (`400 Bad Request` otherwise).
 - **Same-root `MOVE`**: Executes an atomic `Rename` inside the storage root (preserving xattr dead properties and leaving quota unchanged).
 - **Cross-mount `MOVE`** (e.g., `/dav/home/...` ↔ `/dav/shared/<name>/...`):
@@ -372,7 +373,7 @@ RFC 9110 §13 preconditions apply to every method, not only `GET`/`HEAD`/`PUT` (
 | Max lock TTL (`LOCK` create or refresh) | **`1 hour`** (`MaxLockTTL`) | `Timeout: Infinite` or values `> 3600s` are clamped to `Second-3600` |
 | Persistence across restarts | Ephemeral (in-memory only) | Cleared on server restart; clients re-lock |
 
-Expired locks are reaped lazily before every `Create`, `Refresh`, `Unlock`, `Confirm`, and `ActiveLocks` call. Locks are also destroyed eagerly when the resource they are rooted at is removed by `DELETE`, by `MOVE` (source side), or by an overwriting `COPY`/`MOVE` (destination side) (RFC 4918 §9.6, §9.9; gap G3). Without this, a recreated path would stay locked until the stale lock expired.
+Expired locks are reaped lazily before every `Create`, `Refresh`, `Unlock`, `Confirm`, and `ActiveLocks` call. Locks are also destroyed eagerly when the resource they are rooted at is removed: by a successful `DELETE`, by the source side of a successful `MOVE`, and, for members of an overwritten destination collection, by a successful `COPY`/`MOVE` (RFC 4918 §9.6, §9.9). Without this, a recreated path would stay locked until the stale lock expired. A lock rooted at an overwritten destination itself is kept (§3.7). Destruction goes through the optional `webdav.LockRemover`, implemented by `memLS` and `compositeLockSystem`, which also drops the external token records and per-principal counts. A lock held by the current request's `Confirm` is destroyed when the request releases it. Request-scoped temporary locks are never destroyed this way.
 
 ### 5.3 `LOCK` & `UNLOCK` Semantics
 
@@ -418,7 +419,7 @@ The request's **affected set** is:
 For every unexpired lock that covers any resource in the affected set, the caller MUST have submitted that lock's token somewhere in the `If` header, and MUST own it. A lock covers a resource when it is rooted at the resource, or rooted at an ancestor with depth `infinity`. A lock on a collection, of any depth, also covers that collection's **membership**: adding or removing an internal member of a locked collection requires its token (RFC 4918 §7.4). Otherwise the request fails with `423 Locked` and a `<D:lock-token-submitted>` error body listing the root of each unsatisfied lock (gap G14).
 
 - A token is required only for resources that are actually locked. Submitting the source's token is sufficient to `MOVE` a locked file to an unlocked destination (gap G8).
-- **Implementation via temporary locks**: `confirmLocks` enforces (B) by acquiring temporary locks on the affected resources for the duration of the request, exempting locks whose tokens the caller submitted. The temporary locks MUST be taken on the real Request-URI and `Destination`, never on `If`-tag resources. For `DELETE`, the `MOVE` source, and `COPY`/`MOVE` destinations they have depth `infinity`; for other methods they are zero-depth. Temporary locks are marked `LockDetails.Temporary`.
+- **Implementation via temporary locks**: `confirmLocks` enforces (B) by acquiring temporary locks on the affected resources for the duration of the request, exempting locks whose tokens the caller submitted. The temporary locks MUST be taken on the real Request-URI and `Destination`, never on `If`-tag resources. For `DELETE`, the `MOVE` source, and `COPY`/`MOVE` destinations they have depth `infinity` when the request submits no lock tokens. Otherwise they are zero-depth, because a depth-infinity temporary lock would conflict with the caller's own submitted member locks; the member check below then honors those tokens. Temporary locks are marked `LockDetails.Temporary`.
 - **Members and membership**: Temporary locks and `Confirm` cannot see locks on members or depth-0 locks on a parent, and the token paths take no temporary locks at all. After the targets are confirmed, `confirmLocks` therefore calls the optional `webdav.LockScopeChecker` on every path, implemented by `memLS` and `compositeLockSystem`. It fails the request with `423` if a non-temporary lock is rooted below a target whose members are affected, or rooted at the parent of a target whose parent's membership changes, unless the caller submitted that lock's token and owns it. Membership changes come from `DELETE`, `MKCOL`, a `PUT` or `LOCK` that creates a resource, the `MOVE` source and destination, and the `COPY` destination; overwriting an existing member's content with `PUT` is not one. Temporary locks are ignored so concurrent requests in one collection do not block each other.
 - **Cross-root operations**: Positive token conditions are routed by `rootKey` to each root's `LockSystem`. When a two-resource operation (`MOVE` across mounts) spans two roots, `compositeLockSystem.Confirm` locks the two root stores in **deterministic ascending `rootKey` order** and releases the first if the second fails, preventing deadlocks.
 
@@ -483,10 +484,10 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 9-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 10-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
-- **Upstream defects**: Gaps G3, G4, and G8 are inherited from upstream `x/net/webdav`, as were the lock bypasses fixed in divergences 8 and 9. Fixes SHOULD also be reported upstream.
+- **Upstream defects**: Gaps G4 and G8 are inherited from upstream `x/net/webdav`, as were the lock defects fixed in divergences 8–10. Fixes SHOULD also be reported upstream.
 
 ### 8.2 Tracked Divergences from Upstream
 
@@ -499,6 +500,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 7. `LOCK` creation via `StagedFileSystem` (`409` on missing parent), shared write locks (RFC 4918 §6.1), full `Condition.Not` + `Condition.ETag` evaluation in `If` headers (RFC 4918 §10.4.3), and rejection of invalid empty prefixed `xmlns` declarations in `internal/xml`.
 8. Tagged `If`-list lock confirmation: a matching tagged list only proves the `If` header true; the Request-URI and `Destination` are then confirmed separately against all submitted tokens (`423` otherwise) (§5.4).
 9. Member and membership lock protection: depth-`infinity` temporary locks for `DELETE`, the `MOVE` source, and `COPY`/`MOVE` destinations; `LockScopeChecker` checks for locks on members and on parent collections; `LockDetails.Temporary`; and `403` for parent/child `COPY`/`MOVE` before lock confirmation (§3.7, §5.4).
+10. Lock destruction on removal: `LockRemover` destroys locks rooted in a deleted tree, in a `MOVE` source, and below an overwritten destination (held locks on release). A lock rooted at the overwritten destination survives (RFC 4918 §7.5). Depth-infinity temporary locks are used only when no tokens are submitted (§5.2, §5.4).
 
 ---
 
@@ -508,7 +510,7 @@ Changes to `internal/dav/` or `internal/dav/webdav/` MUST satisfy all four verif
 
 1. **Unit & race suite (`go test -race -count=1 ./internal/dav/... ./internal/authz/...`)**:
    - Method semantics, preconditions (`If-Match`/`If-None-Match`), staged `PUT` abort safety, quota reservation & `507` early rejection, `Destination` validation & host rewriting, `Overwrite` defaults, cross-mount `MOVE` + `207` partial failure, `COPY` entry cap + `RemoveCreatedTree` cleanup, per-root lock isolation/caps/principal ownership, `path_prefix` filtered ancestor traversal, and vault-root `403` guards.
-   - **Lock-integrity regressions** (required when closing G3 and G8; the tagged-`If`, locked-member, and depth-0-parent cases are covered by `TestTaggedIfListDoesNotBypassLocksOnRequestTargets` and `TestLocksProtectCollectionMembersAndMembership`). Each scenario uses two principals sharing one space:
+   - **Lock-integrity regressions** (required when closing G8; the tagged-`If`, locked-member, depth-0-parent, and lock-destruction cases are covered by `TestTaggedIfListDoesNotBypassLocksOnRequestTargets`, `TestLocksProtectCollectionMembersAndMembership`, and `TestRemovedResourcesReleaseTheirLocks`). Each scenario uses two principals sharing one space:
      - A tagged `If` list carrying the caller's own token for resource X MUST NOT permit `PUT`/`DELETE` of resource Y locked by another principal (`423`).
      - `DELETE` or `MOVE` of a collection whose member is locked by another principal MUST fail (`423`).
      - `PUT` of a new member into a collection depth-0-locked by another principal MUST fail (`423`).
@@ -533,7 +535,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G3 | **High** | `DELETE`, `MOVE` (source), and overwriting `COPY`/`MOVE` (destination) destroy locks rooted in the removed tree (§3.6, §3.7, §5.2) | Locks remain until expiry (≤ 1 h). A recreated path stays locked |
 | G4 | **High** | `DAV:lockdiscovery` is returned by `PROPFIND` (§4.1; RFC 4918 §18.2) | Not exposed (`404` in propstat) |
 | G7 | **High** | `PUT` with `Content-Range` returns `400` (§3.5) | Header ignored. The partial body replaces the entire file |
 | G6 | Medium | `MKCOL` rejects chunked request bodies with `415` (§3.6) | Only `Content-Length > 0` is rejected |

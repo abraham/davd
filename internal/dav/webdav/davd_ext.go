@@ -660,6 +660,22 @@ type LockScopeChecker interface {
 	CheckScope(now time.Time, name string, members, parent bool, submitted []string) error
 }
 
+// LockRemover is optionally implemented by a LockSystem to destroy locks whose
+// resources were removed (RFC 4918 §9.6, §9.9).
+type LockRemover interface {
+	// RemoveLocks destroys every non-temporary lock rooted strictly below name,
+	// and the lock rooted at name itself when includeRoot is true. Locks held by
+	// an in-flight Confirm are destroyed when released. It returns the tokens of
+	// the destroyed locks.
+	RemoveLocks(now time.Time, name string, includeRoot bool) []string
+}
+
+func (h *Handler) removeLocks(name string, includeRoot bool) {
+	if lr, ok := h.LockSystem.(LockRemover); ok {
+		lr.RemoveLocks(time.Now(), name, includeRoot)
+	}
+}
+
 // lockScope records which resources beyond src and dst themselves a request
 // affects.
 type lockScope struct {

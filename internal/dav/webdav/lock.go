@@ -209,9 +209,15 @@ func (m *memLS) Confirm(now time.Time, name0, name1 string, conditions ...Condit
 		defer m.mu.Unlock()
 		if n1 != nil {
 			m.unhold(n1)
+			if n1.doomed {
+				m.remove(n1)
+			}
 		}
 		if n0 != nil {
 			m.unhold(n0)
+			if n0.doomed {
+				m.remove(n0)
+			}
 		}
 	}, nil
 }
@@ -370,6 +376,40 @@ func (m *memLS) CheckScope(now time.Time, name string, members, parent bool, sub
 	return nil
 }
 
+// RemoveLocks implements LockRemover.
+func (m *memLS) RemoveLocks(now time.Time, name string, includeRoot bool) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.collectExpiredNodes(now)
+
+	name = slashClean(name)
+	memberPrefix := name + "/"
+	if name == "/" {
+		memberPrefix = "/"
+	}
+	var removed []string
+	for token, n := range m.byToken {
+		if n.details.Temporary {
+			continue
+		}
+		root := n.details.Root
+		if root == name {
+			if !includeRoot {
+				continue
+			}
+		} else if !strings.HasPrefix(root, memberPrefix) {
+			continue
+		}
+		removed = append(removed, token)
+		if n.held {
+			n.doomed = true
+			continue
+		}
+		m.remove(n)
+	}
+	return removed
+}
+
 func (m *memLS) canCreate(name string, zeroDepth bool) bool {
 	return m.canCreateScope(name, zeroDepth, false)
 }
@@ -455,6 +495,7 @@ func (m *memLS) remove(n *memLSNode) {
 		}
 	}
 	n.token = ""
+	n.doomed = false
 	walkToRoot(n.details.Root, func(name0 string, first bool) bool {
 		x := m.byName[name0]
 		x.refCount--
@@ -507,6 +548,9 @@ type memLSNode struct {
 	byExpiryIndex int
 	// held is whether this node's lock is actively held by a Confirm call.
 	held bool
+	// doomed marks a held lock whose resource was removed; it is destroyed
+	// when the Confirm holding it is released.
+	doomed bool
 }
 
 type byExpiry []*memLSNode

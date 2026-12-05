@@ -335,3 +335,22 @@ progress {
   font-size: 0.78rem;
   border: 1px solid var(--border);
 }
+
+.consent-actions {
+  display: flex;
+  gap: 0.6rem;
+  margin-top: 1rem;
+}
+
+.radio-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin: 0.5rem 0 0.75rem;
+}
+
+label.radio {
+  flex-direction: row;
+  align-items: center;
+  gap: 0.5rem;
+}

@@ -662,3 +662,66 @@ func (d *discardResponseWriter) Write(p []byte) (int, error) { return len(p), ni
 
 // Keep context import used cleanly for future extensions.
 var _ = context.Background
+
+func TestVaultRootsCannotBeDeletedOrReplacedOverWebDAV(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupDAVEnv(t)
+	dst := func(p string) map[string]string {
+		return map[string]string{"Destination": "https://dav.example.com" + p}
+	}
+
+	for _, p := range []string{"/dav/home/Notes", "/dav/home/Other", "/dav/home/.hidden", "/dav/home/Notes/sub"} {
+		if rec := doReq(h, "MKCOL", p, nil, nil); rec.Code != http.StatusCreated {
+			t.Fatalf("MKCOL %s = %d, want 201", p, rec.Code)
+		}
+	}
+	doReq(h, http.MethodPut, "/dav/home/file.txt", strings.NewReader("x"), nil)
+	doReq(h, http.MethodPut, "/dav/home/Notes/a.txt", strings.NewReader("a"), nil)
+
+	forbidden := []struct {
+		name    string
+		method  string
+		target  string
+		headers map[string]string
+	}{
+		{"DELETE vault root", http.MethodDelete, "/dav/home/Notes", nil},
+		{"DELETE vault root with trailing slash", http.MethodDelete, "/dav/home/Notes/", nil},
+		{"MOVE vault root", "MOVE", "/dav/home/Notes", dst("/dav/home/Renamed")},
+		{"MOVE onto existing vault root", "MOVE", "/dav/home/file.txt", dst("/dav/home/Other")},
+		{"COPY onto existing vault root", "COPY", "/dav/home/Notes", dst("/dav/home/Other")},
+		{"MOVE vault root across mounts", "MOVE", "/dav/home/Notes", map[string]string{
+			"Destination":  "https://dav.example.com/dav/shared/team/Notes",
+			"X-Test-Share": "team",
+		}},
+	}
+	for _, tc := range forbidden {
+		if rec := doReq(h, tc.method, tc.target, nil, tc.headers); rec.Code != http.StatusForbidden {
+			t.Errorf("%s = %d, want 403", tc.name, rec.Code)
+		}
+	}
+	if got := doReq(h, http.MethodGet, "/dav/home/Notes/a.txt", nil, nil).Body.String(); got != "a" {
+		t.Fatalf("vault content changed after rejected operations: %q", got)
+	}
+	if rec := doReq(h, "PROPFIND", "/dav/shared/team/Notes", nil, map[string]string{"Depth": "0", "X-Test-Share": "team"}); rec.Code != http.StatusNotFound {
+		t.Errorf("rejected cross-mount MOVE left a partial copy (PROPFIND = %d)", rec.Code)
+	}
+
+	allowed := []struct {
+		name   string
+		method string
+		target string
+		header map[string]string
+		want   int
+	}{
+		{"DELETE inside a vault", http.MethodDelete, "/dav/home/Notes/sub", nil, http.StatusNoContent},
+		{"DELETE hidden top-level dir", http.MethodDelete, "/dav/home/.hidden", nil, http.StatusNoContent},
+		{"DELETE top-level file", http.MethodDelete, "/dav/home/file.txt", nil, http.StatusNoContent},
+		{"COPY vault to new vault name", "COPY", "/dav/home/Notes", dst("/dav/home/Copy"), http.StatusCreated},
+		{"MOVE file into vault", "MOVE", "/dav/home/Copy/a.txt", dst("/dav/home/Notes/b.txt"), http.StatusCreated},
+	}
+	for _, tc := range allowed {
+		if rec := doReq(h, tc.method, tc.target, nil, tc.header); rec.Code != tc.want {
+			t.Errorf("%s = %d, want %d", tc.name, rec.Code, tc.want)
+		}
+	}
+}

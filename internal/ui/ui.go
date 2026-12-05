@@ -13,8 +13,10 @@ import (
 var content embed.FS
 
 var (
-	accountTmpl = template.Must(template.ParseFS(content, "templates/account.html"))
-	vaultTmpl   = template.Must(template.ParseFS(content, "templates/vault.html"))
+	accountTmpl      = template.Must(template.ParseFS(content, "templates/account.html"))
+	vaultTmpl        = template.Must(template.ParseFS(content, "templates/vault.html"))
+	oauthConsentTmpl = template.Must(template.ParseFS(content, "templates/oauth_consent.html"))
+	oauthErrorTmpl   = template.Must(template.ParseFS(content, "templates/oauth_error.html"))
 )
 
 // MintedTokenView holds the one-time plaintext token shown immediately after creation.
@@ -39,6 +41,17 @@ type TokenRow struct {
 	Active       bool
 }
 
+// GrantRow represents one OAuth app connected to a vault (an access/refresh token family).
+type GrantRow struct {
+	GrantID      string
+	ClientName   string
+	ReadOnly     bool
+	GrantedText  string
+	LastUsedText string
+	Status       string
+	Active       bool
+}
+
 // VaultSummary describes a top-level user vault directory on the main overview page.
 type VaultSummary struct {
 	Name             string
@@ -47,6 +60,7 @@ type VaultSummary struct {
 	SizeBytes        int64
 	SizeHuman        string
 	ActiveTokenCount int
+	ActiveAppCount   int
 }
 
 // ShareSummary describes an authorized configured shared space.
@@ -71,6 +85,7 @@ type AccountPageData struct {
 	QuotaHuman        string
 	QuotaPercent      int
 	ErrorMessage      string
+	StalenessWarning  string
 	MintedToken       *MintedTokenView
 	Vaults            []VaultSummary
 	Shares            []ShareSummary
@@ -91,8 +106,37 @@ type VaultPageData struct {
 	ActiveTokenCount  int
 	NeedsStepUp       bool
 	ErrorMessage      string
+	StalenessWarning  string
 	MintedToken       *MintedTokenView
 	Tokens            []TokenRow
+	ConnectedApps     []GrantRow
+}
+
+// HiddenField is a hidden form input carried through the OAuth consent form.
+type HiddenField struct {
+	Name  string
+	Value string
+}
+
+// OAuthConsentData supplies template data for the zero-JS vault consent page.
+type OAuthConsentData struct {
+	ClientName     string
+	RedirectTarget string
+	DisplayName    string
+	Email          string
+	PinnedVault    string
+	Vaults         []string
+	ReadOnlyLocked bool
+	Offline        bool
+	Hidden         []HiddenField
+}
+
+// OAuthErrorData supplies template data for OAuth authorization error pages.
+type OAuthErrorData struct {
+	Message     string
+	ShowAccount bool
+	ActionHref  string
+	ActionText  string
 }
 
 // RenderAccount renders the minimal server-side HTML vaults overview page.
@@ -105,13 +149,27 @@ func RenderVault(w http.ResponseWriter, data VaultPageData) error {
 	return renderTemplate(w, vaultTmpl, data)
 }
 
+// RenderOAuthConsent renders the OAuth vault consent page.
+func RenderOAuthConsent(w http.ResponseWriter, data OAuthConsentData) error {
+	return renderTemplate(w, oauthConsentTmpl, data)
+}
+
+// RenderOAuthError renders an OAuth authorization error page with the given status.
+func RenderOAuthError(w http.ResponseWriter, status int, data OAuthErrorData) error {
+	return renderTemplateStatus(w, oauthErrorTmpl, status, data)
+}
+
 func renderTemplate(w http.ResponseWriter, tmpl *template.Template, data any) error {
+	return renderTemplateStatus(w, tmpl, http.StatusOK, data)
+}
+
+func renderTemplateStatus(w http.ResponseWriter, tmpl *template.Template, status int, data any) error {
 	var buf bytes.Buffer
 	if err := tmpl.Execute(&buf, data); err != nil {
 		return err
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusOK)
+	w.WriteHeader(status)
 	_, err := w.Write(buf.Bytes())
 	return err
 }

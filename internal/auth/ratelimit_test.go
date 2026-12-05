@@ -27,14 +27,14 @@ func TestAuthFailureRateLimitingDoesNotCountProbesOrLockOtherTokens(t *testing.T
 	_ = st.UpdateUserIdentity(ctx, u.ID, []string{"dav-users"}, now, nil)
 
 	appSvc := auth.NewAppPasswordService(st, mk, "dav-users")
-	tokA, parsedA, _ := appSvc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "A", ExpiryDays: 30})
-	tokB, _, _ := appSvc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "B", ExpiryDays: 30})
+	tokA, parsedA, _ := appSvc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "A", ExpiryDays: 30, PathPrefix: "/home/x"})
+	tokB, _, _ := appSvc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "B", ExpiryDays: 30, PathPrefix: "/home/x"})
 	// Construct a valid-checksum token for key_id A with WRONG secret!
 	wrongSecretA := forgeWrongSecretSameKeyID(t, parsedA.KeyID)
 
 	limiter := auth.NewAuthFailureLimiterWithLimits(5, 3, time.Minute, func() time.Time { return now })
 	pubURL, _ := url.Parse("https://dav.example.com")
-	mw := auth.Middleware(pubURL, nil, appSvc, slog.New(slog.DiscardHandler), auth.WithAuthFailureLimiter(limiter))
+	mw := auth.Middleware(pubURL, appSvc, slog.New(slog.DiscardHandler), auth.WithAuthFailureLimiter(limiter))
 	handler := server.TrustedProxy([]netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})(mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})))

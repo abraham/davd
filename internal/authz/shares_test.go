@@ -266,8 +266,9 @@ func TestCrossMountCopyMoveBoundariesAndDeadProps(t *testing.T) {
 	if rec := doAs(h, alice, "PROPPATCH", "/dav/home/draft.txt", strings.NewReader(patchXML), nil); rec.Code != 207 {
 		t.Fatalf("PROPPATCH draft.txt = %d", rec.Code)
 	}
-	doAs(h, alice, "MKCOL", "/dav/home/pkg", nil, nil)
-	doAs(h, alice, http.MethodPut, "/dav/home/pkg/readme.md", strings.NewReader("# pkg"), nil)
+	doAs(h, alice, "MKCOL", "/dav/home/proj", nil, nil)
+	doAs(h, alice, "MKCOL", "/dav/home/proj/pkg", nil, nil)
+	doAs(h, alice, http.MethodPut, "/dav/home/proj/pkg/readme.md", strings.NewReader("# pkg"), nil)
 
 	// 1. Cross-mount MOVE (home -> writable share) copies file + dead properties and deletes source.
 	if rec := doAs(h, alice, "MOVE", "/dav/home/draft.txt", nil, map[string]string{
@@ -283,8 +284,14 @@ func TestCrossMountCopyMoveBoundariesAndDeadProps(t *testing.T) {
 		t.Errorf("dead property lost on cross-mount MOVE: %s", rec.Body.String())
 	}
 
-	// 2. Cross-mount MOVE of a directory tree (home/pkg -> shared/team/pkg).
-	if rec := doAs(h, alice, "MOVE", "/dav/home/pkg", nil, map[string]string{
+	// 2. Cross-mount MOVE of a directory tree (home/proj/pkg -> shared/team/pkg). Vault
+	//    roots themselves (home/proj) cannot be moved (§5.1).
+	if rec := doAs(h, alice, "MOVE", "/dav/home/proj", nil, map[string]string{
+		"Destination": "https://dav.example.com/dav/shared/team/proj",
+	}); rec.Code != http.StatusForbidden {
+		t.Fatalf("cross-mount MOVE of vault root = %d, want 403", rec.Code)
+	}
+	if rec := doAs(h, alice, "MOVE", "/dav/home/proj/pkg", nil, map[string]string{
 		"Destination": "https://dav.example.com/dav/shared/team/pkg",
 	}); rec.Code != http.StatusCreated {
 		t.Fatalf("cross-mount MOVE dir = %d, want 201", rec.Code)

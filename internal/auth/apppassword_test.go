@@ -63,8 +63,14 @@ func TestAppPasswordFormatChecksumZeroDBHitAndScoping(t *testing.T) {
 	svc := auth.NewAppPasswordService(counting, mk, "dav-users", auth.WithAppPasswordClock(clock))
 
 	// Invalid expiry days rejected.
-	if _, _, err := svc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "bad", ExpiryDays: 14}); err == nil {
+	if _, _, err := svc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "bad", ExpiryDays: 14, PathPrefix: "/home/docs"}); err == nil {
 		t.Errorf("expected error for non-menu expiry 14 days")
+	}
+	// Every new app password must name exactly one vault or share.
+	for _, prefix := range []string{"", "/", "/dav", "/home", "/home/docs/sub", "/home/.hidden", "/shared", "/shared/team/sub"} {
+		if _, _, err := svc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "bad", ExpiryDays: 30, PathPrefix: prefix}); !errors.Is(err, auth.ErrInvalidAppPasswordInput) {
+			t.Errorf("Mint with path_prefix %q = %v, want ErrInvalidAppPasswordInput", prefix, err)
+		}
 	}
 
 	plain, tok, err := svc.Mint(ctx, auth.MintAppPasswordRequest{
@@ -124,6 +130,7 @@ func TestAppPasswordFormatChecksumZeroDBHitAndScoping(t *testing.T) {
 		UserID:     u.ID,
 		Name:       "iPad",
 		ExpiryDays: 30,
+		PathPrefix: "/home/docs",
 	})
 	if err != nil {
 		t.Fatalf("Mint 2: %v", err)
@@ -209,7 +216,7 @@ func TestScopedAppPasswordSegmentBoundaryAndFilteredAncestors(t *testing.T) {
 	issURL, _ := url.Parse("https://auth.example.com/")
 	logger := slog.New(slog.DiscardHandler)
 	davH := dav.NewHandler(pubURL, dav.NewLockManager(), authz.NewHomeMountResolver(localStore, st), logger)
-	protected := auth.Middleware(pubURL, nil, appSvc, logger)(davH)
+	protected := auth.Middleware(pubURL, appSvc, logger)(davH)
 
 	srv := server.New(&config.Config{
 		PublicURL:      pubURL,
@@ -321,14 +328,14 @@ func TestAuthEpochWatcherAppliesOutOfProcessRevocations(t *testing.T) {
 	}
 
 	svc := auth.NewAppPasswordService(daemonStore, mk, "")
-	watcher := auth.NewAuthEpochWatcher(daemonStore, svc, nil, slog.New(slog.DiscardHandler))
+	watcher := auth.NewAuthEpochWatcher(daemonStore, svc, slog.New(slog.DiscardHandler))
 	watcher.Poll(ctx)
 
-	plainA, tokA, err := svc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "A", ExpiryDays: 30})
+	plainA, tokA, err := svc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "A", ExpiryDays: 30, PathPrefix: "/home/x"})
 	if err != nil {
 		t.Fatalf("Mint A: %v", err)
 	}
-	plainB, _, err := svc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "B", ExpiryDays: 30})
+	plainB, _, err := svc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "B", ExpiryDays: 30, PathPrefix: "/home/x"})
 	if err != nil {
 		t.Fatalf("Mint B: %v", err)
 	}

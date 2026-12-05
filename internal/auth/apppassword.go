@@ -25,6 +25,8 @@ import (
 
 const (
 	appPasswordPrefix      = "davd"
+	oauthAccessPrefix      = "davd_oa"
+	oauthRefreshPrefix     = "davd_or"
 	appPasswordKeyIDLen    = 12
 	appPasswordSecretLen   = 43 // 62^43 > 2^256 (256 bits CSPRNG entropy)
 	appPasswordChecksumLen = 6  // 62^6 > 2^32 (full CRC32 checksum)
@@ -58,21 +60,36 @@ type appPasswordInputError struct {
 func (e *appPasswordInputError) Error() string { return e.msg }
 func (e *appPasswordInputError) Unwrap() error { return ErrInvalidAppPasswordInput }
 
-// ParsedAppPassword holds the validated components of a davd_<key_id>_<secret><checksum> token.
+// ParsedAppPassword holds the validated components of a <prefix>_<key_id>_<secret><checksum> token.
 type ParsedAppPassword struct {
 	KeyID  string
 	Secret string
 }
 
-// ParseAppPassword parses and checksum-verifies davd_<key_id>_<secret><checksum> without any DB lookup (§2.2).
+// ParseAppPassword parses and checksum-verifies davd_<key_id>_<secret><checksum> without any DB lookup (§3.2).
 func ParseAppPassword(raw string) (ParsedAppPassword, error) {
-	parts := strings.SplitN(raw, "_", 3)
-	if len(parts) != 3 || parts[0] != appPasswordPrefix {
+	return parseCredential(raw, appPasswordPrefix)
+}
+
+// ParseOAuthAccessToken parses and checksum-verifies davd_oa_<key_id>_<secret><checksum> (§2.5).
+func ParseOAuthAccessToken(raw string) (ParsedAppPassword, error) {
+	return parseCredential(raw, oauthAccessPrefix)
+}
+
+// ParseOAuthRefreshToken parses and checksum-verifies davd_or_<key_id>_<secret><checksum> (§2.5).
+func ParseOAuthRefreshToken(raw string) (ParsedAppPassword, error) {
+	return parseCredential(raw, oauthRefreshPrefix)
+}
+
+// parseCredential validates <prefix>_<key_id>_<secret><checksum>. Because key_id is a fixed
+// 12 base62 characters, the app password prefix "davd" never matches "davd_oa_…" tokens.
+func parseCredential(raw, prefix string) (ParsedAppPassword, error) {
+	rest, ok := strings.CutPrefix(raw, prefix+"_")
+	if !ok {
 		return ParsedAppPassword{}, ErrInvalidAppPassword
 	}
-	keyID := parts[1]
-	tail := parts[2]
-	if len(keyID) != appPasswordKeyIDLen || len(tail) != appPasswordSecretLen+appPasswordChecksumLen {
+	keyID, tail, ok := strings.Cut(rest, "_")
+	if !ok || len(keyID) != appPasswordKeyIDLen || len(tail) != appPasswordSecretLen+appPasswordChecksumLen {
 		return ParsedAppPassword{}, ErrInvalidAppPassword
 	}
 	if !isBase62(keyID) || !isBase62(tail) {
@@ -81,7 +98,7 @@ func ParseAppPassword(raw string) (ParsedAppPassword, error) {
 
 	secret := tail[:appPasswordSecretLen]
 	givenChecksum := tail[appPasswordSecretLen:]
-	wantChecksum := computeAppPasswordChecksum(keyID, secret)
+	wantChecksum := computeCredentialChecksum(prefix, keyID, secret)
 	if subtle.ConstantTimeCompare([]byte(givenChecksum), []byte(wantChecksum)) != 1 {
 		return ParsedAppPassword{}, ErrInvalidAppPassword
 	}
@@ -130,6 +147,28 @@ func NormalizeTokenPathPrefix(raw string) (string, error) {
 	return cleaned, nil
 }
 
+// errUnscopedCredential is returned when a credential scope does not name exactly one vault or share.
+var errUnscopedCredential = &appPasswordInputError{msg: "app passwords must be scoped to a single vault (/home/<vault>) or share (/shared/<share>)"}
+
+// ValidateCredentialScope requires a normalized path_prefix to be exactly /home/<vault>
+// (a non-hidden top-level vault) or /shared/<share>, so every new credential is bound to a
+// unit whose lifecycle davd controls (§3.3, §5.1).
+func ValidateCredentialScope(prefix string) error {
+	if vault, ok := strings.CutPrefix(prefix, "/home/"); ok {
+		if vault == "" || strings.Contains(vault, "/") || strings.HasPrefix(vault, ".") {
+			return errUnscopedCredential
+		}
+		return nil
+	}
+	if share, ok := strings.CutPrefix(prefix, "/shared/"); ok {
+		if share == "" || strings.Contains(share, "/") {
+			return errUnscopedCredential
+		}
+		return nil
+	}
+	return errUnscopedCredential
+}
+
 // MintAppPasswordRequest describes parameters for minting a new per-device app password.
 type MintAppPasswordRequest struct {
 	UserID     string
@@ -145,7 +184,8 @@ type cachedAppToken struct {
 	epoch int64
 }
 
-// AppPasswordService mints, revokes, and verifies scoped app passwords with HMAC-SHA256 + 60 s caching.
+// AppPasswordService mints, revokes, and verifies davd-issued scoped credentials (app
+// passwords and OAuth broker tokens) with HMAC-SHA256 digests and 60 s caching.
 type AppPasswordService struct {
 	store         store.Store
 	pepper        []byte
@@ -194,24 +234,22 @@ func (s *AppPasswordService) Mint(ctx context.Context, req MintAppPasswordReques
 	if err != nil {
 		return "", nil, err
 	}
+	if err := ValidateCredentialScope(normPrefix); err != nil {
+		return "", nil, err
+	}
 
-	keyID, err := randomBase62(appPasswordKeyIDLen)
+	plaintext, keyID, secretHash, err := s.newCredential(appPasswordPrefix)
 	if err != nil {
-		return "", nil, fmt.Errorf("generate key_id: %w", err)
+		return "", nil, err
 	}
-	secret, err := randomSecret256Base62()
-	if err != nil {
-		return "", nil, fmt.Errorf("generate secret: %w", err)
-	}
-	checksum := computeAppPasswordChecksum(keyID, secret)
-	plaintext = appPasswordPrefix + "_" + keyID + "_" + secret + checksum
 
 	now := s.now().UTC()
 	tok = &store.AppToken{
 		KeyID:      keyID,
 		UserID:     req.UserID,
 		Name:       name,
-		SecretHash: s.hashSecret(keyID, secret),
+		Kind:       store.TokenKindAppPassword,
+		SecretHash: secretHash,
 		ReadOnly:   req.ReadOnly,
 		PathPrefix: normPrefix,
 		ExpiresAt:  now.Add(time.Duration(req.ExpiryDays) * 24 * time.Hour),
@@ -230,6 +268,46 @@ func (s *AppPasswordService) Revoke(ctx context.Context, keyID string) error {
 	}
 	s.InvalidateToken(keyID)
 	return nil
+}
+
+// InvalidateTokens removes every key in keyIDs from the verification cache immediately.
+func (s *AppPasswordService) InvalidateTokens(keyIDs []string) {
+	for _, k := range keyIDs {
+		s.cache.Remove(k)
+	}
+}
+
+// hashOAuthCode returns the HMAC digest under which an authorization code is stored.
+// The "oauth-code" domain cannot collide with 12-character base62 key IDs.
+func (s *AppPasswordService) hashOAuthCode(code string) []byte {
+	return s.hashSecret("oauth-code", code)
+}
+
+// newOAuthTokenPair builds (but does not persist) a grant's access token and, when
+// withRefresh is set, a refresh token expiring at refreshExpiry. tmpl supplies the shared
+// grant fields and CreatedAt.
+func (s *AppPasswordService) newOAuthTokenPair(tmpl store.AppToken, withRefresh bool, refreshExpiry time.Time) (access string, accessTok *store.AppToken, refresh string, refreshTok *store.AppToken, err error) {
+	access, keyID, hash, err := s.newCredential(oauthAccessPrefix)
+	if err != nil {
+		return "", nil, "", nil, err
+	}
+	at := tmpl
+	at.KeyID, at.SecretHash, at.Kind = keyID, hash, store.TokenKindOAuthAccess
+	at.ExpiresAt = tmpl.CreatedAt.Add(OAuthAccessTokenLifetime)
+	if withRefresh && refreshExpiry.Before(at.ExpiresAt) {
+		at.ExpiresAt = refreshExpiry
+	}
+	accessTok = &at
+	if !withRefresh {
+		return access, accessTok, "", nil, nil
+	}
+	refresh, keyID, hash, err = s.newCredential(oauthRefreshPrefix)
+	if err != nil {
+		return "", nil, "", nil, err
+	}
+	rt := tmpl
+	rt.KeyID, rt.SecretHash, rt.Kind, rt.ExpiresAt = keyID, hash, store.TokenKindOAuthRefresh, refreshExpiry
+	return access, accessTok, refresh, &rt, nil
 }
 
 // InvalidateToken removes keyID from the 60 s verification cache immediately.
@@ -252,14 +330,57 @@ func (s *AppPasswordService) InvalidateUser(userID string) {
 	}
 }
 
+// newCredential generates <prefix>_<key_id>_<secret><checksum> and the HMAC digest to store.
+func (s *AppPasswordService) newCredential(prefix string) (plaintext, keyID string, secretHash []byte, err error) {
+	keyID, err = randomBase62(appPasswordKeyIDLen)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("generate key_id: %w", err)
+	}
+	secret, err := randomSecret256Base62()
+	if err != nil {
+		return "", "", nil, fmt.Errorf("generate secret: %w", err)
+	}
+	plaintext = prefix + "_" + keyID + "_" + secret + computeCredentialChecksum(prefix, keyID, secret)
+	return plaintext, keyID, s.hashSecret(keyID, secret), nil
+}
+
 // AuthenticateBasic verifies HTTP Basic Auth where password is an app password.
-// The username is ignored for lookup (§2.2); key_id alone identifies the user.
+// The username is ignored for lookup (§3.2); key_id alone identifies the user.
 func (s *AppPasswordService) AuthenticateBasic(ctx context.Context, _ string, password string) (*authz.Principal, error) {
 	parsed, err := ParseAppPassword(password)
 	if err != nil {
 		return nil, ErrInvalidAppPassword
 	}
+	return s.authenticate(ctx, parsed, store.TokenKindAppPassword, "app_password")
+}
 
+// AuthenticateBearer verifies an OAuth broker access token (davd_oa_…) sent as
+// Authorization: Bearer (§2.5). Any other value is rejected without a store lookup.
+func (s *AppPasswordService) AuthenticateBearer(ctx context.Context, token string) (*authz.Principal, error) {
+	parsed, err := ParseOAuthAccessToken(token)
+	if err != nil {
+		return nil, ErrInvalidAppPassword
+	}
+	return s.authenticate(ctx, parsed, store.TokenKindOAuthAccess, "oauth")
+}
+
+// lookupCredential verifies a parsed credential's digest and returns its token row (fresh
+// from the store, bypassing the cache) when it matches kind. Used by the token endpoint.
+func (s *AppPasswordService) lookupCredential(ctx context.Context, parsed ParsedAppPassword, kind string) (*store.AppToken, error) {
+	tok, err := s.store.GetAppToken(ctx, parsed.KeyID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, ErrInvalidAppPassword
+		}
+		return nil, err
+	}
+	if subtle.ConstantTimeCompare(s.hashSecret(parsed.KeyID, parsed.Secret), tok.SecretHash) != 1 || tok.Kind != kind {
+		return nil, ErrInvalidAppPassword
+	}
+	return tok, nil
+}
+
+func (s *AppPasswordService) authenticate(ctx context.Context, parsed ParsedAppPassword, kind, method string) (*authz.Principal, error) {
 	// Read the epoch before the store so a revocation racing this lookup still invalidates the entry.
 	epoch := s.authEpoch.Load()
 	entry, ok := s.cache.Get(parsed.KeyID)
@@ -282,9 +403,10 @@ func (s *AppPasswordService) AuthenticateBasic(ctx context.Context, _ string, pa
 		s.cache.Add(parsed.KeyID, entry)
 	}
 
-	// Verify HMAC-SHA256 digest in constant time.
+	// Verify HMAC-SHA256 digest in constant time, and that the credential is used only
+	// through its own scheme (app passwords via Basic, access tokens via Bearer).
 	expectedHash := s.hashSecret(parsed.KeyID, parsed.Secret)
-	if subtle.ConstantTimeCompare(expectedHash, entry.token.SecretHash) != 1 {
+	if subtle.ConstantTimeCompare(expectedHash, entry.token.SecretHash) != 1 || entry.token.Kind != kind {
 		return nil, ErrInvalidAppPassword
 	}
 
@@ -314,7 +436,7 @@ func (s *AppPasswordService) AuthenticateBasic(ctx context.Context, _ string, pa
 		DisplayName: entry.user.DisplayName,
 		Email:       entry.user.Email,
 		Groups:      slices.Clone(entry.user.GroupsSnapshot),
-		AuthMethod:  "app_password",
+		AuthMethod:  method,
 		ReadOnly:    entry.token.ReadOnly,
 		PathPrefix:  entry.token.PathPrefix,
 	}, nil
@@ -328,8 +450,8 @@ func (s *AppPasswordService) hashSecret(keyID, secret string) []byte {
 	return mac.Sum(nil)
 }
 
-func computeAppPasswordChecksum(keyID, secret string) string {
-	sum := crc32.ChecksumIEEE([]byte(appPasswordPrefix + "_" + keyID + "_" + secret))
+func computeCredentialChecksum(prefix, keyID, secret string) string {
+	sum := crc32.ChecksumIEEE([]byte(prefix + "_" + keyID + "_" + secret))
 	return encodeBase62Uint64(uint64(sum), appPasswordChecksumLen)
 }
 

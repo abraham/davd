@@ -16,15 +16,14 @@ const AuthEpochPollInterval = time.Second
 type AuthEpochWatcher struct {
 	store        store.Store
 	appPasswords *AppPasswordService
-	bearer       *BearerAuthenticator
 	logger       *slog.Logger
 	failing      bool
 }
 
-// NewAuthEpochWatcher creates a watcher that invalidates appPasswords and bearer caches
-// (either may be nil) whenever the store's auth epoch changes.
-func NewAuthEpochWatcher(st store.Store, appPasswords *AppPasswordService, bearer *BearerAuthenticator, logger *slog.Logger) *AuthEpochWatcher {
-	return &AuthEpochWatcher{store: st, appPasswords: appPasswords, bearer: bearer, logger: logger}
+// NewAuthEpochWatcher creates a watcher that invalidates the credential cache of
+// appPasswords (app passwords and OAuth tokens) whenever the store's auth epoch changes.
+func NewAuthEpochWatcher(st store.Store, appPasswords *AppPasswordService, logger *slog.Logger) *AuthEpochWatcher {
+	return &AuthEpochWatcher{store: st, appPasswords: appPasswords, logger: logger}
 }
 
 // Run polls the auth epoch every AuthEpochPollInterval until ctx is cancelled.
@@ -57,8 +56,5 @@ func (w *AuthEpochWatcher) Poll(ctx context.Context) {
 	}
 	if w.appPasswords != nil {
 		w.appPasswords.ObserveAuthEpoch(epoch)
-	}
-	if w.bearer != nil {
-		w.bearer.ObserveAuthEpoch(epoch)
 	}
 }

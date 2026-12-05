@@ -488,10 +488,7 @@ func (s *SQLiteStore) CreateAppToken(ctx context.Context, tok *AppToken) error {
 	if createdAt.IsZero() {
 		createdAt = time.Now().UTC()
 	}
-	_, err := s.writer.ExecContext(ctx, `
-		INSERT INTO app_tokens (key_id, user_id, name, secret_hash, read_only, path_prefix, expires_at, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, tok.KeyID, tok.UserID, tok.Name, tok.SecretHash, boolToInt(tok.ReadOnly), tok.PathPrefix, tok.ExpiresAt.UTC().Unix(), createdAt.UTC().Unix())
+	_, err := insertAppToken(ctx, s.writer, tok, createdAt)
 	if err != nil {
 		if isSQLiteUniqueErr(err) {
 			return fmt.Errorf("%w: %w", ErrAlreadyExists, err)
@@ -504,8 +501,7 @@ func (s *SQLiteStore) CreateAppToken(ctx context.Context, tok *AppToken) error {
 // GetAppToken fetches an app password by its indexed key_id.
 func (s *SQLiteStore) GetAppToken(ctx context.Context, keyID string) (*AppToken, error) {
 	row := s.reader.QueryRowContext(ctx, `
-		SELECT key_id, user_id, name, secret_hash, read_only, path_prefix,
-		       expires_at, revoked_at, last_used_at, created_at
+		SELECT `+appTokenColumns+`
 		FROM app_tokens
 		WHERE key_id = ?
 	`, keyID)
@@ -522,8 +518,7 @@ func (s *SQLiteStore) GetAppToken(ctx context.Context, keyID string) (*AppToken,
 // ListAppTokens returns all app tokens across all users ordered newest first.
 func (s *SQLiteStore) ListAppTokens(ctx context.Context) ([]*AppToken, error) {
 	rows, err := s.reader.QueryContext(ctx, `
-		SELECT key_id, user_id, name, secret_hash, read_only, path_prefix,
-		       expires_at, revoked_at, last_used_at, created_at
+		SELECT `+appTokenColumns+`
 		FROM app_tokens
 		ORDER BY created_at DESC, key_id ASC
 	`)
@@ -549,8 +544,7 @@ func (s *SQLiteStore) ListAppTokens(ctx context.Context) ([]*AppToken, error) {
 // ListUserAppTokens returns all app tokens belonging to userID ordered newest first.
 func (s *SQLiteStore) ListUserAppTokens(ctx context.Context, userID string) ([]*AppToken, error) {
 	rows, err := s.reader.QueryContext(ctx, `
-		SELECT key_id, user_id, name, secret_hash, read_only, path_prefix,
-		       expires_at, revoked_at, last_used_at, created_at
+		SELECT `+appTokenColumns+`
 		FROM app_tokens
 		WHERE user_id = ?
 		ORDER BY created_at DESC, key_id ASC
@@ -853,6 +847,38 @@ func scanUser(sc rowScanner) (*User, error) {
 	return &u, nil
 }
 
+// appTokenColumns lists app_tokens columns in scanAppToken order.
+//
+//nolint:gosec // G101: column list, not a credential
+const appTokenColumns = `key_id, user_id, name, secret_hash, read_only, path_prefix,
+		       expires_at, revoked_at, last_used_at, created_at,
+		       kind, COALESCE(grant_id, ''), COALESCE(client_id, ''), COALESCE(parent_key_id, ''), used_at`
+
+type execer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func insertAppToken(ctx context.Context, db execer, tok *AppToken, createdAt time.Time) (sql.Result, error) {
+	kind := tok.Kind
+	if kind == "" {
+		kind = TokenKindAppPassword
+	}
+	return db.ExecContext(ctx, `
+		INSERT INTO app_tokens (key_id, user_id, name, secret_hash, read_only, path_prefix, expires_at, created_at,
+		                        kind, grant_id, client_id, parent_key_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, tok.KeyID, tok.UserID, tok.Name, tok.SecretHash, boolToInt(tok.ReadOnly), tok.PathPrefix,
+		tok.ExpiresAt.UTC().Unix(), createdAt.UTC().Unix(),
+		kind, nullIfEmpty(tok.GrantID), nullIfEmpty(tok.ClientID), nullIfEmpty(tok.ParentKeyID))
+}
+
+func nullIfEmpty(v string) any {
+	if v == "" {
+		return nil
+	}
+	return v
+}
+
 func scanAppToken(sc rowScanner) (*AppToken, error) {
 	var (
 		t           AppToken
@@ -861,14 +887,20 @@ func scanAppToken(sc rowScanner) (*AppToken, error) {
 		revokedAt   sql.NullInt64
 		lastUsedAt  sql.NullInt64
 		createdUnix int64
+		usedAt      sql.NullInt64
 	)
 	err := sc.Scan(
 		&t.KeyID, &t.UserID, &t.Name, &t.SecretHash,
 		&readOnlyInt, &t.PathPrefix, &expiresUnix,
 		&revokedAt, &lastUsedAt, &createdUnix,
+		&t.Kind, &t.GrantID, &t.ClientID, &t.ParentKeyID, &usedAt,
 	)
 	if err != nil {
 		return nil, err
+	}
+	if usedAt.Valid {
+		v := time.Unix(usedAt.Int64, 0).UTC()
+		t.UsedAt = &v
 	}
 	t.ReadOnly = readOnlyInt != 0
 	t.ExpiresAt = time.Unix(expiresUnix, 0).UTC()

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -162,6 +163,7 @@ func TestPortalTokenMutationsRejectDisabledOrDeletedUser(t *testing.T) {
 			UserID:     u.ID,
 			Name:       "Finder",
 			ExpiryDays: 30,
+			PathPrefix: "/home/Docs",
 		})
 		if err != nil {
 			t.Fatalf("Mint: %v", err)
@@ -463,6 +465,7 @@ func TestPortalMintBodyLimitAndErrorRedaction(t *testing.T) {
 		PublicURL:    pubURL,
 		OIDC:         oidcSvc,
 		Store:        wrappedStore,
+		LocalStore:   newTestLocalStore(t, u.ID, "Docs"),
 		MasterKey:    mk,
 		AppPasswords: appSvc,
 		ClientID:     "davd",
@@ -527,8 +530,31 @@ func TestPortalMintBodyLimitAndErrorRedaction(t *testing.T) {
 		}
 	})
 
+	t.Run("unscoped app password is rejected", func(t *testing.T) {
+		for _, prefix := range []string{"", "/home/Docs/sub", "/home/Missing", "/shared/team"} {
+			form := url.Values{"name": {"Mac"}, "expiry_days": {"30"}, "path_prefix": {prefix}}
+			req := httptest.NewRequest(http.MethodPost, "/account/tokens", strings.NewReader(form.Encode()))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("Sec-Fetch-Site", "same-origin")
+			req.Header.Set("Origin", "https://dav.example.com")
+			req.AddCookie(sessCookie)
+
+			rec := httptest.NewRecorder()
+			portal.ServeHTTP(rec, req)
+			var fc flashCookie
+			for _, c := range rec.Result().Cookies() {
+				if c.Name == flashCookieName {
+					_ = portal.cookies.Decode(flashCookieName, c.Value, &fc)
+				}
+			}
+			if rec.Code != http.StatusSeeOther || fc.ErrorMessage == "" || fc.ErrorMessage == "Failed to create app password" {
+				t.Errorf("mint with path_prefix %q = (%d, %q), want 303 with a validation message", prefix, rec.Code, fc.ErrorMessage)
+			}
+		}
+	})
+
 	t.Run("internal store error is redacted in flash cookie", func(t *testing.T) {
-		req := httptest.NewRequest(http.MethodPost, "/account/tokens", strings.NewReader("name=Mac&expiry_days=30"))
+		req := httptest.NewRequest(http.MethodPost, "/account/tokens", strings.NewReader("name=Mac&expiry_days=30&path_prefix=%2Fhome%2FDocs"))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		req.Header.Set("Sec-Fetch-Site", "same-origin")
 		req.Header.Set("Origin", "https://dav.example.com")
@@ -629,6 +655,7 @@ func TestPortalMintRevokesTokenWhenFlashCookieEncodingFails(t *testing.T) {
 		PublicURL:    pubURL,
 		OIDC:         oidcSvc,
 		Store:        st,
+		LocalStore:   newTestLocalStore(t, u.ID, "Docs"),
 		MasterKey:    mk,
 		AppPasswords: appSvc,
 		ClientID:     "davd",
@@ -650,13 +677,13 @@ func TestPortalMintRevokesTokenWhenFlashCookieEncodingFails(t *testing.T) {
 	}
 	sessCookie := &http.Cookie{Name: sessionCookieName, Value: encoded}
 
-	// Exceed securecookie's default 4096-byte cookie limit with a very long path_prefix
-	// while staying within maxPortalFormBytes (64 KiB).
-	longPrefix := "/home/" + strings.Repeat("a", 5000)
+	// Cap encoded cookies just above the session cookie so the larger flash cookie
+	// (carrying a 100-character device name and the plaintext token) cannot be encoded.
+	portal.cookies.MaxLength(len(encoded) + 16)
 	form := url.Values{
-		"name":        {"Finder"},
+		"name":        {strings.Repeat("a", 100)},
 		"expiry_days": {"30"},
-		"path_prefix": {longPrefix},
+		"path_prefix": {"/home/Docs"},
 	}
 	req := httptest.NewRequest(http.MethodPost, "/account/tokens", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -983,24 +1010,9 @@ func TestPortalVaultLifecycleAndValidation(t *testing.T) {
 		}
 	}
 
-	// Add a deeper sub-scoped token under My Vault and an unscoped token.
-	_, subTok, err := appSvc.Mint(t.Context(), MintAppPasswordRequest{
-		UserID:     u.ID,
-		Name:       "Subfolder Client",
-		ExpiryDays: 30,
-		PathPrefix: "/home/My Vault/sub",
-	})
-	if err != nil {
-		t.Fatalf("Mint subTok: %v", err)
-	}
-	_, unscopedTok, err := appSvc.Mint(t.Context(), MintAppPasswordRequest{
-		UserID:     u.ID,
-		Name:       "Global Backup",
-		ExpiryDays: 30,
-	})
-	if err != nil {
-		t.Fatalf("Mint unscopedTok: %v", err)
-	}
+	// Legacy tokens minted before scopes were required: one sub-scoped under My Vault and one unscoped.
+	subTok := createLegacyAppToken(t, st, u.ID, "Subfolder Client", "/home/My Vault/sub", now)
+	unscopedTok := createLegacyAppToken(t, st, u.ID, "Global Backup", "", now)
 
 	// 5. Main page lists vaults with size + active token count (2 for My Vault), shared spaces, and other tokens.
 	acctReq := httptest.NewRequest(http.MethodGet, "/account", nil)
@@ -1130,4 +1142,254 @@ func TestNewHTTPClientEnforcesTLS12AndTimeout(t *testing.T) {
 	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
 		t.Fatalf("expected MinVersion >= TLS 1.2, got %+v", tr.TLSClientConfig)
 	}
+}
+
+// newTestIdPPortal starts a TLS OIDC provider whose ID tokens carry the claims returned by
+// extraClaims (merged over iss/sub/aud/exp/iat/nonce/groups), and a portal wired to it.
+func newTestIdPPortal(t *testing.T, extraClaims func() map[string]any) (*PortalHandler, store.Store) {
+	t.Helper()
+	rsaPriv, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+	pubJWK := jose.JSONWebKey{Key: &rsaPriv.PublicKey, KeyID: "k1", Algorithm: string(jose.RS256), Use: "sig"}
+
+	var (
+		idpSrv      *httptest.Server
+		storedNonce atomic.Value
+	)
+	storedNonce.Store("")
+	mux := http.NewServeMux()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"issuer":                                idpSrv.URL,
+			"authorization_endpoint":                idpSrv.URL + "/authorize",
+			"token_endpoint":                        idpSrv.URL + "/token",
+			"jwks_uri":                              idpSrv.URL + "/jwks",
+			"id_token_signing_alg_values_supported": []string{"RS256"},
+		})
+	})
+	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{pubJWK}})
+	})
+	mux.HandleFunc("/authorize", func(w http.ResponseWriter, r *http.Request) {
+		storedNonce.Store(r.URL.Query().Get("nonce"))
+	})
+	mux.HandleFunc("/token", func(w http.ResponseWriter, _ *http.Request) {
+		signer, err := jose.NewSigner(
+			jose.SigningKey{Algorithm: jose.RS256, Key: jose.JSONWebKey{Key: rsaPriv, KeyID: "k1"}},
+			(&jose.SignerOptions{}).WithType("JWT"),
+		)
+		if err != nil {
+			t.Errorf("NewSigner: %v", err)
+			return
+		}
+		claims := map[string]any{
+			"iss":    idpSrv.URL,
+			"sub":    "alice",
+			"aud":    "davd",
+			"exp":    time.Now().Add(10 * time.Minute).Unix(),
+			"iat":    time.Now().Unix(),
+			"nonce":  storedNonce.Load().(string),
+			"groups": []string{"engineering"},
+		}
+		maps.Copy(claims, extraClaims())
+		payload, _ := json.Marshal(claims)
+		obj, err := signer.Sign(payload)
+		if err != nil {
+			t.Errorf("Sign: %v", err)
+			return
+		}
+		raw, _ := obj.CompactSerialize()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "at-1", "token_type": "Bearer", "expires_in": 300, "id_token": raw,
+		})
+	})
+	idpSrv = httptest.NewTLSServer(mux)
+	t.Cleanup(idpSrv.Close)
+
+	dir := t.TempDir()
+	mk, _, err := LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatalf("LoadOrCreateMasterKey: %v", err)
+	}
+	st, err := store.OpenSQLite(t.Context(), filepath.Join(dir, "davd.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	logger := slog.New(slog.DiscardHandler)
+	oidcSvc := NewOIDCService(idpSrv.URL, idpSrv.Client(), logger)
+	if err := oidcSvc.Init(t.Context()); err != nil {
+		t.Fatalf("OIDCService.Init: %v", err)
+	}
+	pubURL, _ := url.Parse("https://dav.example.com")
+	portal, err := NewPortalHandler(PortalConfig{
+		PublicURL:    pubURL,
+		OIDC:         oidcSvc,
+		Store:        st,
+		MasterKey:    mk,
+		AppPasswords: NewAppPasswordService(st, mk, ""),
+		ClientID:     "davd",
+		ClientSecret: "secret",
+		HTTPClient:   idpSrv.Client(),
+		Logger:       logger,
+	})
+	if err != nil {
+		t.Fatalf("NewPortalHandler: %v", err)
+	}
+	return portal, st
+}
+
+// runPortalLogin drives GET /login(?stepup=1) → IdP authorize → GET /callback and returns the callback response.
+func runPortalLogin(t *testing.T, portal *PortalHandler, loginPath string) *httptest.ResponseRecorder {
+	t.Helper()
+	loginRec := httptest.NewRecorder()
+	portal.ServeHTTP(loginRec, httptest.NewRequest(http.MethodGet, loginPath, nil))
+	if loginRec.Code != http.StatusFound {
+		t.Fatalf("GET %s = %d, want 302", loginPath, loginRec.Code)
+	}
+	// Visit the IdP authorize URL (as a browser would) so the test IdP records the nonce.
+	authURL := loginRec.Header().Get("Location")
+	resp, err := portal.httpClient.Get(authURL)
+	if err != nil {
+		t.Fatalf("visit IdP authorize: %v", err)
+	}
+	_ = resp.Body.Close()
+	loc, _ := url.Parse(authURL)
+
+	cbReq := httptest.NewRequest(http.MethodGet, "/callback?code=c&state="+url.QueryEscape(loc.Query().Get("state")), nil)
+	for _, c := range loginRec.Result().Cookies() {
+		cbReq.AddCookie(c)
+	}
+	cbRec := httptest.NewRecorder()
+	portal.ServeHTTP(cbRec, cbReq)
+	return cbRec
+}
+
+func sessionFromRecorder(t *testing.T, portal *PortalHandler, rec *httptest.ResponseRecorder) (sessionCookie, bool) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/account", nil)
+	found := false
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName && c.Value != "" {
+			req.AddCookie(c)
+			found = true
+		}
+	}
+	if !found {
+		return sessionCookie{}, false
+	}
+	return portal.currentSession(req)
+}
+
+func TestPortalCallbackStepUpRequiresFreshAuthTime(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name         string
+		loginPath    string
+		authTime     func() any
+		wantCode     int
+		wantSession  bool
+		wantAuthTime func(int64) bool
+	}{
+		{
+			name:         "step-up with fresh auth_time",
+			loginPath:    "/login?stepup=1",
+			authTime:     func() any { return time.Now().Add(-time.Minute).Unix() },
+			wantCode:     http.StatusSeeOther,
+			wantSession:  true,
+			wantAuthTime: func(at int64) bool { return time.Since(time.Unix(at, 0)) < 2*time.Minute },
+		},
+		{
+			name:      "step-up without auth_time",
+			loginPath: "/login?stepup=1",
+			authTime:  func() any { return nil },
+			wantCode:  http.StatusUnauthorized,
+		},
+		{
+			name:      "step-up with stale auth_time",
+			loginPath: "/login?stepup=1",
+			authTime:  func() any { return time.Now().Add(-StepUpMaxAge - time.Minute).Unix() },
+			wantCode:  http.StatusUnauthorized,
+		},
+		{
+			name:         "normal login without auth_time is stale",
+			loginPath:    "/login",
+			authTime:     func() any { return nil },
+			wantCode:     http.StatusSeeOther,
+			wantSession:  true,
+			wantAuthTime: func(at int64) bool { return at == 0 },
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			portal, _ := newTestIdPPortal(t, func() map[string]any {
+				if v := tc.authTime(); v != nil {
+					return map[string]any{"auth_time": v}
+				}
+				return nil
+			})
+			rec := runPortalLogin(t, portal, tc.loginPath)
+			if rec.Code != tc.wantCode {
+				t.Fatalf("callback = %d, want %d (body=%q)", rec.Code, tc.wantCode, rec.Body.String())
+			}
+			sess, ok := sessionFromRecorder(t, portal, rec)
+			if ok != tc.wantSession {
+				t.Fatalf("session issued = %v, want %v", ok, tc.wantSession)
+			}
+			if ok && !tc.wantAuthTime(sess.AuthTime) {
+				t.Fatalf("session auth_time = %d, unexpected", sess.AuthTime)
+			}
+		})
+	}
+}
+
+// newTestLocalStore creates a LocalStore under a temp dir with the given vault directories for userID.
+func newTestLocalStore(t *testing.T, userID string, vaults ...string) *storage.LocalStore {
+	t.Helper()
+	ls := storage.NewLocalStore(t.TempDir())
+	if _, err := ls.Init(); err != nil {
+		t.Fatalf("LocalStore.Init: %v", err)
+	}
+	homeFS, err := ls.OpenUser(userID)
+	if err != nil {
+		t.Fatalf("OpenUser: %v", err)
+	}
+	defer func() { _ = homeFS.Close() }()
+	for _, v := range vaults {
+		if err := homeFS.Mkdir(t.Context(), v); err != nil {
+			t.Fatalf("Mkdir %q: %v", v, err)
+		}
+	}
+	return ls
+}
+
+// createLegacyAppToken inserts an app token row directly, bypassing Mint's scope rules, to
+// model credentials created before every app password had to name a vault or share.
+func createLegacyAppToken(t *testing.T, st store.Store, userID, name, pathPrefix string, now time.Time) *store.AppToken {
+	t.Helper()
+	keyID, err := randomBase62(appPasswordKeyIDLen)
+	if err != nil {
+		t.Fatalf("randomBase62: %v", err)
+	}
+	tok := &store.AppToken{
+		KeyID:      keyID,
+		UserID:     userID,
+		Name:       name,
+		SecretHash: []byte("legacy-test-hash"),
+		PathPrefix: pathPrefix,
+		ExpiresAt:  now.Add(30 * 24 * time.Hour),
+		CreatedAt:  now,
+	}
+	if err := st.CreateAppToken(t.Context(), tok); err != nil {
+		t.Fatalf("CreateAppToken: %v", err)
+	}
+	return tok
 }

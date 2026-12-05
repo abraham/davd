@@ -33,16 +33,17 @@ type RevalidationStats struct {
 	GroupRemoved int64
 	Errors       int64
 	StaleUsers   int64
+	// LaggingUsers counts users whose identity was last confirmed more than 2 h ago.
+	LaggingUsers int64
 }
 
-// Revalidator periodically refreshes IdP tokens and userinfo for users with active
-// app passwords, disabling accounts on invalid_grant or required_group removal (§2.4).
+// Revalidator periodically refreshes IdP tokens and userinfo for users with active app
+// passwords or OAuth grants, disabling accounts on invalid_grant or required_group removal (§3.4).
 type Revalidator struct {
 	oidc          *OIDCService
 	store         store.Store
 	masterKey     *MasterKey
 	appPasswords  *AppPasswordService
-	bearer        *BearerAuthenticator
 	clientID      string
 	clientSecret  string
 	requiredGroup string
@@ -55,6 +56,7 @@ type Revalidator struct {
 	statGroupRemoved atomic.Int64
 	statErrors       atomic.Int64
 	statStaleUsers   atomic.Int64
+	statLagging      atomic.Int64
 }
 
 // Stats returns a point-in-time snapshot of revalidation counters and stale user count.
@@ -65,6 +67,7 @@ func (r *Revalidator) Stats() RevalidationStats {
 		GroupRemoved: r.statGroupRemoved.Load(),
 		Errors:       r.statErrors.Load(),
 		StaleUsers:   r.statStaleUsers.Load(),
+		LaggingUsers: r.statLagging.Load(),
 	}
 }
 
@@ -84,7 +87,6 @@ type RevalidatorConfig struct {
 	Store         store.Store
 	MasterKey     *MasterKey
 	AppPasswords  *AppPasswordService
-	Bearer        *BearerAuthenticator
 	ClientID      string
 	ClientSecret  string
 	RequiredGroup string
@@ -107,7 +109,6 @@ func NewRevalidator(cfg RevalidatorConfig, opts ...RevalidatorOption) *Revalidat
 		store:         cfg.Store,
 		masterKey:     cfg.MasterKey,
 		appPasswords:  cfg.AppPasswords,
-		bearer:        cfg.Bearer,
 		clientID:      cfg.ClientID,
 		clientSecret:  cfg.ClientSecret,
 		requiredGroup: cfg.RequiredGroup,
@@ -149,8 +150,9 @@ func (r *Revalidator) RevalidateAll(ctx context.Context) error {
 	}
 
 	var (
-		errs       []error
-		staleCount int64
+		errs         []error
+		staleCount   int64
+		laggingCount int64
 	)
 	for _, u := range users {
 		if ctx.Err() != nil {
@@ -166,7 +168,16 @@ func (r *Revalidator) RevalidateAll(ctx context.Context) error {
 			staleCount++
 		}
 	}
+	// Re-read validation times after this sweep's refreshes to report who is still lagging.
+	if refreshed, err := r.store.ListUsersWithActiveAppTokens(ctx, now); err == nil {
+		for _, u := range refreshed {
+			if u.IdentityValidatedAt == nil || r.now().UTC().Sub(*u.IdentityValidatedAt) > stalenessWarningAfter {
+				laggingCount++
+			}
+		}
+	}
 	r.statStaleUsers.Store(staleCount)
+	r.statLagging.Store(laggingCount)
 	return errors.Join(errs...)
 }
 
@@ -250,9 +261,6 @@ func (r *Revalidator) disableUser(ctx context.Context, userID string) error {
 	}
 	if r.appPasswords != nil {
 		r.appPasswords.InvalidateUser(userID)
-	}
-	if r.bearer != nil {
-		r.bearer.InvalidateUserStatus(userID)
 	}
 	return nil
 }

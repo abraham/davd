@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-DAVD_URL="${DAVD_URL:-https://caddy:8443/dav/home/}"
+# litmus creates and deletes its own collection under DAVD_URL. Top-level folders in a
+# home are vaults, which cannot be deleted over WebDAV, so run inside a vault.
+DAVD_URL="${DAVD_URL:-https://caddy:8443/dav/home/litmus-vault/}"
 DAVD_USER="${DAVD_USER:-litmus}"
 DAVD_PASS="${DAVD_PASS:-litmus}"
 export TESTS="${TESTS:-basic copymove props locks http}"
@@ -18,6 +20,13 @@ for i in $(seq 1 30); do
   fi
   sleep 1
 done
+
+# Create the vault (201) or accept that it already exists (405).
+code=$(curl -sk -o /dev/null -w '%{http_code}' -u "${DAVD_USER}:${DAVD_PASS}" -X MKCOL "${DAVD_URL}" || true)
+if [ "${code}" != "201" ] && [ "${code}" != "405" ]; then
+  echo "Failed to create litmus vault ${DAVD_URL} (HTTP ${code})" >&2
+  exit 1
+fi
 
 output_file=$(mktemp)
 trap 'rm -f "${output_file}"' EXIT

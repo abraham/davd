@@ -14,12 +14,14 @@ import (
 	"github.com/abraham/davd/internal/server"
 )
 
-// BasicAuthenticator validates HTTP Basic credentials (implemented by AppPasswordService).
-type BasicAuthenticator interface {
+// CredentialAuthenticator validates davd-issued credentials (implemented by AppPasswordService):
+// app passwords via HTTP Basic and OAuth broker access tokens via Bearer.
+type CredentialAuthenticator interface {
 	AuthenticateBasic(ctx context.Context, username, password string) (*authz.Principal, error)
+	AuthenticateBearer(ctx context.Context, token string) (*authz.Principal, error)
 }
 
-// AuthMetricsRecorder records auth successes and failures by method (oidc_bearer, app_password, session).
+// AuthMetricsRecorder records auth successes and failures by method (oauth, app_password, session).
 type AuthMetricsRecorder interface {
 	RecordAuth(method, outcome string)
 }
@@ -46,10 +48,11 @@ func WithAuthMetrics(m AuthMetricsRecorder) MiddlewareOption {
 	}
 }
 
-// Middleware enforces authentication on WebDAV endpoints using OIDC Bearer JWTs or
-// HTTP Basic Auth (App Passwords), requiring trusted HTTPS, emitting WWW-Authenticate:
-// Basic before Bearer (§4.3), and rate-limiting failed credentialed attempts per IP and key_id (§5).
-func Middleware(publicURL *url.URL, bearer *BearerAuthenticator, basic BasicAuthenticator, logger *slog.Logger, opts ...MiddlewareOption) func(http.Handler) http.Handler {
+// Middleware enforces authentication on WebDAV endpoints using davd-issued credentials only:
+// OAuth broker access tokens (Bearer) or app passwords (Basic). IdP-issued tokens are never
+// accepted (§1). It requires trusted HTTPS, emits WWW-Authenticate: Basic before Bearer with a
+// path-specific RFC 9728 metadata URL, and rate-limits failed attempts per IP and key_id (§6).
+func Middleware(publicURL *url.URL, creds CredentialAuthenticator, logger *slog.Logger, opts ...MiddlewareOption) func(http.Handler) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
@@ -64,18 +67,15 @@ func Middleware(publicURL *url.URL, bearer *BearerAuthenticator, basic BasicAuth
 		}
 	}
 
-	metadataURL := ProtectedResourceMetadataURL(publicURL)
-	basicChallenge := `Basic realm="davd", charset="UTF-8"`
-	bearerChallenge := fmt.Sprintf(`Bearer resource_metadata=%q`, metadataURL)
-	bearerInvalidTokenChallenge := fmt.Sprintf(`Bearer resource_metadata=%q, error="invalid_token"`, metadataURL)
-
-	writeUnauthorized := func(w http.ResponseWriter, invalidBearer bool) {
-		// Basic MUST come first because some native OS WebDAV clients only consider the first challenge (§4.3).
+	const basicChallenge = `Basic realm="davd", charset="UTF-8"`
+	writeUnauthorized := func(w http.ResponseWriter, r *http.Request, invalidBearer bool) {
+		metadataURL := ResourceMetadataURLForPath(publicURL, r.URL.Path)
+		// Basic MUST come first because some native OS WebDAV clients only consider the first challenge (§1).
 		w.Header().Add("WWW-Authenticate", basicChallenge)
 		if invalidBearer {
-			w.Header().Add("WWW-Authenticate", bearerInvalidTokenChallenge)
+			w.Header().Add("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata=%q, error="invalid_token"`, metadataURL))
 		} else {
-			w.Header().Add("WWW-Authenticate", bearerChallenge)
+			w.Header().Add("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata=%q`, metadataURL))
 		}
 		http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
 	}
@@ -99,134 +99,90 @@ func Middleware(publicURL *url.URL, bearer *BearerAuthenticator, basic BasicAuth
 
 			authHdr := r.Header.Get("Authorization")
 			if authHdr == "" {
-				// Credential-less probe: never counted as an auth failure (§5).
-				writeUnauthorized(w, false)
+				// Credential-less probe: never counted as an auth failure (§6).
+				writeUnauthorized(w, r, false)
 				return
 			}
 
-			scheme, rest, hasSpace := strings.Cut(authHdr, " ")
-			if !hasSpace {
-				if limiter != nil {
-					if !limiter.Allow(clientIP, "") {
-						writeTooManyRequests(w)
-						return
-					}
-					limiter.RecordFailure(clientIP, "")
-				}
-				writeUnauthorized(w, false)
-				return
-			}
-
+			var (
+				method       string
+				keyID        string
+				isBearer     bool
+				authenticate func() (*authz.Principal, error)
+			)
+			scheme, rest, _ := strings.Cut(authHdr, " ")
 			switch strings.ToLower(scheme) {
 			case "bearer":
-				if limiter != nil && !limiter.Allow(clientIP, "") {
-					recordAuth("oidc_bearer", "rate_limited")
-					writeTooManyRequests(w)
-					return
-				}
+				method, isBearer = "oauth", true
 				token := strings.TrimSpace(rest)
-				if bearer == nil || token == "" {
-					if limiter != nil {
-						limiter.RecordFailure(clientIP, "")
-					}
-					recordAuth("oidc_bearer", "failure")
-					writeUnauthorized(w, true)
-					return
+				if parsed, err := ParseOAuthAccessToken(token); err == nil {
+					keyID = parsed.KeyID
 				}
-				principal, err := bearer.Authenticate(r.Context(), token)
-				if err != nil {
-					if errors.Is(err, ErrForbidden) {
-						recordAuth("oidc_bearer", "forbidden")
-						http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
-						return
-					}
-					if errors.Is(err, ErrOIDCNotReady) {
-						recordAuth("oidc_bearer", "failure")
-						http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
-						return
-					}
-					if limiter != nil {
-						limiter.RecordFailure(clientIP, "")
-					}
-					recordAuth("oidc_bearer", "failure")
-					audit.Warn(r.Context(), logger, audit.EventAuthFailure,
-						"auth_method", "oidc_bearer",
-						"client_ip", clientIP,
-						"request_id", server.RequestIDFromContext(r.Context()),
-					)
-					writeUnauthorized(w, true)
-					return
+				if creds != nil && token != "" {
+					authenticate = func() (*authz.Principal, error) { return creds.AuthenticateBearer(r.Context(), token) }
 				}
-				recordAuth("oidc_bearer", "success")
-				server.SetLogPrincipal(r.Context(), principal.UserID, principal.AuthMethod)
-				next.ServeHTTP(w, r.WithContext(authz.WithPrincipal(r.Context(), principal)))
-
 			case "basic":
+				method = "app_password"
 				user, pass, ok := r.BasicAuth()
-				var keyID string
 				if ok {
-					if parsed, parseErr := ParseAppPassword(pass); parseErr == nil {
+					if parsed, err := ParseAppPassword(pass); err == nil {
 						keyID = parsed.KeyID
 					}
 				}
-				if limiter != nil && !limiter.Allow(clientIP, keyID) {
-					recordAuth("app_password", "rate_limited")
-					writeTooManyRequests(w)
-					return
+				if creds != nil && ok {
+					authenticate = func() (*authz.Principal, error) { return creds.AuthenticateBasic(r.Context(), user, pass) }
 				}
-				if !ok || basic == nil {
-					if limiter != nil {
-						limiter.RecordFailure(clientIP, "")
-					}
-					recordAuth("app_password", "failure")
-					writeUnauthorized(w, false)
-					return
+			}
+
+			if limiter != nil && !limiter.Allow(clientIP, keyID) {
+				if method != "" {
+					recordAuth(method, "rate_limited")
 				}
-				principal, err := basic.AuthenticateBasic(r.Context(), user, pass)
-				if err != nil {
-					if errors.Is(err, ErrForbidden) {
-						recordAuth("app_password", "forbidden")
-						http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
-						return
-					}
-					if errors.Is(err, ErrIdentityStale) {
-						recordAuth("app_password", "stale")
-						audit.Warn(r.Context(), logger, audit.EventAuthStaleIdentity,
-							"auth_method", "app_password",
-							"key_id", keyID,
-							"client_ip", clientIP,
-							"request_id", server.RequestIDFromContext(r.Context()),
-						)
-						writeUnauthorized(w, false)
-						return
-					}
-					if limiter != nil {
-						limiter.RecordFailure(clientIP, keyID)
-					}
-					recordAuth("app_password", "failure")
-					audit.Warn(r.Context(), logger, audit.EventAuthFailure,
-						"auth_method", "app_password",
+				writeTooManyRequests(w)
+				return
+			}
+
+			var (
+				principal *authz.Principal
+				err       = ErrInvalidAppPassword
+			)
+			if authenticate != nil {
+				principal, err = authenticate()
+			}
+			if err != nil {
+				switch {
+				case errors.Is(err, ErrForbidden):
+					recordAuth(method, "forbidden")
+					http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
+				case errors.Is(err, ErrIdentityStale):
+					recordAuth(method, "stale")
+					audit.Warn(r.Context(), logger, audit.EventAuthStaleIdentity,
+						"auth_method", method,
 						"key_id", keyID,
 						"client_ip", clientIP,
 						"request_id", server.RequestIDFromContext(r.Context()),
 					)
-					writeUnauthorized(w, false)
-					return
-				}
-				recordAuth("app_password", "success")
-				server.SetLogPrincipal(r.Context(), principal.UserID, principal.AuthMethod)
-				next.ServeHTTP(w, r.WithContext(authz.WithPrincipal(r.Context(), principal)))
-
-			default:
-				if limiter != nil {
-					if !limiter.Allow(clientIP, "") {
-						writeTooManyRequests(w)
-						return
+					writeUnauthorized(w, r, isBearer)
+				default:
+					if limiter != nil {
+						limiter.RecordFailure(clientIP, keyID)
 					}
-					limiter.RecordFailure(clientIP, "")
+					if method != "" {
+						recordAuth(method, "failure")
+						audit.Warn(r.Context(), logger, audit.EventAuthFailure,
+							"auth_method", method,
+							"key_id", keyID,
+							"client_ip", clientIP,
+							"request_id", server.RequestIDFromContext(r.Context()),
+						)
+					}
+					writeUnauthorized(w, r, isBearer)
 				}
-				writeUnauthorized(w, false)
+				return
 			}
+			recordAuth(method, "success")
+			server.SetLogPrincipal(r.Context(), principal.UserID, principal.AuthMethod)
+			next.ServeHTTP(w, r.WithContext(authz.WithPrincipal(r.Context(), principal)))
 		})
 	}
 }

@@ -21,6 +21,7 @@ oidc:
 # required_group: dav-users
 # default_quota: 50GiB
 # metrics_listen: 127.0.0.1:9090
+# auto_migrate: false # set true for unattended single-node deploys (operator manages backups)
 # shares:
 #   - name: team
 #     quota: 500GiB

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/url"
 	"path/filepath"
@@ -27,12 +28,24 @@ const (
 	flushShutdownTimeout = 5 * time.Second
 )
 
-// Option configures a SQLiteStore.
+// Option configures a SQLiteStore or migration helper.
 type Option func(*sqliteOptions)
 
 type sqliteOptions struct {
 	flushInterval time.Duration
 	logger        *slog.Logger
+	openMode      OpenMode
+	migrationsFS  fs.FS
+	goMigrations  []*goose.Migration
+}
+
+func defaultSQLiteOptions() sqliteOptions {
+	return sqliteOptions{
+		flushInterval: DefaultFlushInterval,
+		logger:        slog.Default(),
+		openMode:      OpenModeBootstrap,
+		migrationsFS:  migrations.FS,
+	}
 }
 
 // WithFlushInterval overrides the background batched counter flush interval (primarily for tests).
@@ -49,12 +62,34 @@ func WithLogger(l *slog.Logger) Option {
 	}
 }
 
+// WithOpenMode sets the migration/validation mode used by OpenSQLite.
+func WithOpenMode(mode OpenMode) Option {
+	return func(o *sqliteOptions) {
+		o.openMode = mode
+	}
+}
+
+// WithMigrationsFS overrides the SQL migration filesystem (primarily for tests).
+func WithMigrationsFS(fsys fs.FS) Option {
+	return func(o *sqliteOptions) {
+		o.migrationsFS = fsys
+	}
+}
+
+// WithGoMigrations registers transactional Go data migrations alongside SQL migrations.
+func WithGoMigrations(ms ...*goose.Migration) Option {
+	return func(o *sqliteOptions) {
+		o.goMigrations = append(o.goMigrations, ms...)
+	}
+}
+
 // SQLiteStore implements Store backed by modernc.org/sqlite in WAL mode with
 // a single writer connection, a separate read pool, and coalesced batched counter flushes.
 type SQLiteStore struct {
-	writer *sql.DB
-	reader *sql.DB
-	logger *slog.Logger
+	writer       *sql.DB
+	reader       *sql.DB
+	logger       *slog.Logger
+	bootstrapped bool
 
 	counterMu  sync.Mutex
 	userSeen   map[string]int64
@@ -71,17 +106,19 @@ type SQLiteStore struct {
 
 var _ Store = (*SQLiteStore)(nil)
 
-// OpenSQLite opens (or creates) the SQLite database at dbPath, enables WAL mode and
-// required PRAGMAs, applies embedded goose migrations, opens a separate read pool,
-// and starts the background counter flusher.
+// Bootstrapped reports whether OpenSQLite created and initialized a brand-new database.
+func (s *SQLiteStore) Bootstrapped() bool {
+	return s.bootstrapped
+}
+
+// OpenSQLite opens (or bootstraps, depending on OpenMode) the SQLite database at dbPath,
+// enforces schema version checks before serving, opens a separate read pool, and starts
+// the background counter flusher.
 func OpenSQLite(ctx context.Context, dbPath string, opts ...Option) (*SQLiteStore, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, fmt.Errorf("%w: database path must not be empty", ErrInvalidInput)
 	}
-	cfg := sqliteOptions{
-		flushInterval: DefaultFlushInterval,
-		logger:        slog.Default(),
-	}
+	cfg := defaultSQLiteOptions()
 	for _, opt := range opts {
 		opt(&cfg)
 	}
@@ -94,41 +131,45 @@ func OpenSQLite(ctx context.Context, dbPath string, opts ...Option) (*SQLiteStor
 		return nil, fmt.Errorf("resolve db path %q: %w", dbPath, err)
 	}
 
-	writerDSN := sqliteDSN(absPath, false)
-	writer, err := sql.Open("sqlite", writerDSN)
+	status, err := InspectSchema(ctx, absPath, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("open sqlite writer %q: %w", absPath, err)
-	}
-	// Single-writer connection prevents SQLITE_BUSY write contention under concurrency (§4.4).
-	writer.SetMaxOpenConns(1)
-	writer.SetMaxIdleConns(1)
-	writer.SetConnMaxLifetime(0)
-
-	if err := writer.PingContext(ctx); err != nil {
-		_ = writer.Close()
-		return nil, fmt.Errorf("ping sqlite writer: %w", err)
+		return nil, err
 	}
 
-	// Verify WAL mode is active.
-	var journalMode string
-	if err := writer.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&journalMode); err != nil {
-		_ = writer.Close()
-		return nil, fmt.Errorf("enable WAL mode: %w", err)
-	}
-	if !strings.EqualFold(journalMode, "wal") {
-		_ = writer.Close()
-		return nil, fmt.Errorf("expected sqlite journal_mode=wal, got %q", journalMode)
+	bootstrapped := false
+	switch cfg.openMode {
+	case OpenModeStrict:
+		if !status.Exists {
+			return nil, fmt.Errorf("%w: %q", ErrDatabaseNotFound, absPath)
+		}
+		if err := requireExactSchema(status); err != nil {
+			return nil, err
+		}
+	case OpenModeBootstrap:
+		if status.Exists {
+			if err := requireExactSchema(status); err != nil {
+				return nil, err
+			}
+		} else {
+			rep, err := MigrateUp(ctx, absPath, opts...)
+			if err != nil {
+				return nil, err
+			}
+			bootstrapped = rep.Bootstrapped
+		}
+	case OpenModeMigrate:
+		rep, err := MigrateUp(ctx, absPath, opts...)
+		if err != nil {
+			return nil, err
+		}
+		bootstrapped = rep.Bootstrapped
+	default:
+		return nil, fmt.Errorf("%w: unknown open mode %d", ErrInvalidInput, cfg.openMode)
 	}
 
-	// Apply embedded SQL migrations using a concurrency-safe goose provider.
-	provider, err := goose.NewProvider(goose.DialectSQLite3, writer, migrations.FS)
+	writer, err := openWriterDB(ctx, absPath)
 	if err != nil {
-		_ = writer.Close()
-		return nil, fmt.Errorf("init migrations provider: %w", err)
-	}
-	if _, err := provider.Up(ctx); err != nil {
-		_ = writer.Close()
-		return nil, fmt.Errorf("apply migrations: %w", err)
+		return nil, err
 	}
 
 	readerDSN := sqliteDSN(absPath, true)
@@ -149,21 +190,35 @@ func OpenSQLite(ctx context.Context, dbPath string, opts ...Option) (*SQLiteStor
 	}
 
 	s := &SQLiteStore{
-		writer:     writer,
-		reader:     reader,
-		logger:     cfg.logger,
-		userSeen:   make(map[string]int64),
-		tokenUsed:  make(map[string]int64),
-		userBytes:  make(map[string]int64),
-		shareBytes: make(map[string]int64),
-		stopCh:     make(chan struct{}),
-		doneCh:     make(chan struct{}),
+		writer:       writer,
+		reader:       reader,
+		logger:       cfg.logger,
+		bootstrapped: bootstrapped,
+		userSeen:     make(map[string]int64),
+		tokenUsed:    make(map[string]int64),
+		userBytes:    make(map[string]int64),
+		shareBytes:   make(map[string]int64),
+		stopCh:       make(chan struct{}),
+		doneCh:       make(chan struct{}),
 	}
 
 	//nolint:gosec // background flusher outlives startup ctx and is stopped via stopCh/doneCh in Close
 	go s.flushLoop(cfg.flushInterval)
 
 	return s, nil
+}
+
+func requireExactSchema(status *SchemaStatus) error {
+	if status.IsNewerThanBinary() {
+		return newSchemaMismatchError(ErrSchemaNewerThanBinary, status)
+	}
+	if status.HasInconsistentHistory() {
+		return newSchemaMismatchError(ErrMigrationHistoryInvalid, status)
+	}
+	if status.CurrentVersion < status.TargetVersion {
+		return newSchemaMismatchError(ErrMigrationRequired, status)
+	}
+	return nil
 }
 
 func sqliteDSN(absPath string, readOnly bool) string {

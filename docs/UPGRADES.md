@@ -11,17 +11,17 @@ This document specifies how `davd` servers are versioned, upgraded, migrated, ba
 | Capability | Mechanism | Status |
 | --- | --- | --- |
 | **Graceful server drain** | `SIGTERM`/`SIGINT` drains in-flight requests (30 s), flushes coalesced counters, closes SQLite | Implemented |
-| **Single-instance guard** | Advisory exclusive lock (`<data_dir>/davd.lock` via `flock(2)`) | Planned |
-| **Fresh-install bootstrap** | First start on a brand-new `data_dir` (no `davd.db`) initializes the schema at target version | Planned *(currently coupled to auto-migrate)* |
-| **Explicit schema migrations (default)** | `davd admin migrate status` / `davd admin migrate up`; server refuses to start on pending migrations by default | Planned |
-| **Opt-in startup auto-migration** | `auto_migrate: true` in `config.yaml` (or `--auto-migrate`) for single-node GitOps/Compose deployments (operator-managed backups) | Planned |
-| **Forward-only schema guard** | Fail closed when `davd.db` schema version is newer than the running binary (`current > target`) | Planned |
-| **Non-mutating `davd admin`** | Admin commands never apply schema migrations implicitly; `backup` works regardless of schema version | Planned |
-| **Online metadata backup** | `davd admin backup <dest-dir>` (`VACUUM INTO` snapshot of `davd.db` + `davd.key` + `davd.format`) | Implemented *(db + key)* / Planned *(`davd.format`)* |
-| **Offline backup restore** | `davd admin restore <backup-dir>` (integrity check, WAL cleanup, atomic replace) | Planned |
+| **Single-instance guard** | Advisory exclusive lock (`<data_dir>/davd.lock` via `flock(2)`) | Implemented |
+| **Fresh-install bootstrap** | First start on a brand-new `data_dir` (no `davd.db`) initializes the schema at target version | Implemented |
+| **Explicit schema migrations (default)** | `davd admin migrate status` / `davd admin migrate up`; server refuses to start on pending migrations by default | Implemented |
+| **Opt-in startup auto-migration** | `auto_migrate: true` in `config.yaml` (or `--auto-migrate`) for single-node GitOps/Compose deployments (operator-managed backups) | Implemented |
+| **Forward-only schema guard** | Fail closed when `davd.db` schema version is newer than the running binary (`current > target`) | Implemented |
+| **Non-mutating `davd admin`** | Admin commands never apply schema migrations implicitly; `backup` works regardless of schema version | Implemented |
+| **Online metadata backup** | `davd admin backup <dest-dir>` (`VACUUM INTO` snapshot of `davd.db` + `davd.key` + `davd.format`) | Implemented |
+| **Offline backup restore** | `davd admin restore <backup-dir>` (integrity check, WAL cleanup, atomic replace) | Implemented |
 | **Quota & NFC reconciliation** | Startup + daily `storage.Reconcile`, plus on-demand `davd admin reconcile` | Implemented |
-| **Build & schema version CLI** | `davd version` reporting release version, commit, schema target, and storage format | Planned |
-| **Storage format version marker** | `<data_dir>/davd.format` tracking on-disk layout and xattr schema (`version: 1`) | Planned |
+| **Build & schema version CLI** | `davd version` reporting release version, commit, schema target, and storage format | Implemented |
+| **Storage format version marker** | `<data_dir>/davd.format` tracking on-disk layout and xattr schema (`version: 1`) | Implemented |
 
 ### Core Invariants
 
@@ -31,17 +31,10 @@ This document specifies how `davd` servers are versioned, upgraded, migrated, ba
 4. **Zero-loss data preservation**: User files, vaults, WebDAV dead properties (`user.davd.props`), canonical user IDs (`hex(SHA-256(issuer + "\x00" + sub))`), App Passwords, OAuth broker grants, encrypted IdP refresh tokens, and per-user quota overrides MUST be preserved across upgrades unless a major-version release note explicitly documents a breaking change.
 5. **Fail-closed configuration**: Configuration YAML is decoded strictly (`KnownFields(true)`). Unknown keys, invalid values, or missing secret files abort startup before touching `data_dir` or `davd.db`.
 
-### Implementation Status
+### Migration Notes
 
-The current build differs from this specification in the following ways:
-
-- **`OpenSQLite` auto-migrates unconditionally** (`internal/store/sqlite.go`): Both `davd` server startup and every `davd admin` subcommand currently call `provider.Up(ctx)` on open. This means starting a newer binary auto-migrates without operator confirmation, and running `davd admin backup` with a new binary mutates a live database while the old server is still running. `OpenSQLite` is to be split into explicit open modes (§4.2).
-- **No schema-newer-than-binary guard**: `OpenSQLite` does not currently compare `current` vs `target` before serving or abort when `current > target`.
-- **Down-migration SQL still present**: `migrations/00001_initial.sql` through `00003_oauth.sql` contain `-- +goose Down` blocks. Do **not** edit those shipped files (preserving §2.3 immutability); production builds never expose down migrations, and `00004+` MUST omit `-- +goose Down` (§4.1).
-- **No `auto_migrate` config toggle**: `config.yaml` does not yet expose `auto_migrate` (default `false`); `OpenSQLite` unconditionally migrates today.
-- **No `davd.lock` file lock**: Concurrent server instances or concurrent `migrate up` against a running server are not currently prevented at the OS level (§5.1).
-- **Missing CLI subcommands & build metadata**: `davd version`, `davd admin migrate status|up`, and `davd admin restore` are not yet implemented, and `Dockerfile` / `.github/workflows/release.yml` do not yet inject version/commit `-ldflags`.
-- **No `<data_dir>/davd.format` marker**: Storage layout version `1` is implicit today (§6.1).
+- Shipped `migrations/00001_initial.sql` through `00003_oauth.sql` retain their `-- +goose Down` blocks untouched to preserve immutability (§2.3); production CLI commands never expose down migrations, and `00004+` MUST omit `-- +goose Down` (§4.1).
+- Existing deployments upgrading from builds prior to this specification will not yet have `<data_dir>/davd.format`. Running `davd admin migrate up` (or starting with `auto_migrate: true`) writes `{"version":1}` atomically.
 
 ---
 
@@ -57,7 +50,7 @@ The current build differs from this specification in the following ways:
 | `X.Y` (e.g. `1.2`) | Moving tag for latest patch in minor `X.Y` | Safe for patch-only automated updates (no schema migrations) |
 | `latest` | Latest build from the default branch | **Avoid in production**; may introduce pending migrations that halt restart |
 
-The planned `davd version` command prints binary metadata without requiring a config file or `data_dir`:
+The `davd version` command prints binary metadata without requiring a config file or `data_dir`:
 
 ```text
 davd v1.2.0 (commit abcdef1, built 2026-12-05T18:00:00Z, go1.27.4)
@@ -90,7 +83,7 @@ storage_format: 1
 | --- | --- | --- | --- |
 | **SQLite database** | `<data_dir>/davd.db` (+ `-wal`, `-shm`) | SQLite 3 WAL mode; schema tracked in `goose_db_version` | **Yes** (standalone `VACUUM INTO` snapshot) |
 | **Master key** | `<data_dir>/davd.key` (mode `0600`) | 32 raw CSPRNG bytes; HKDF-SHA256 `davd-v1-*` subkeys | **Yes** (copied mode `0600`) |
-| **Storage format marker** | `<data_dir>/davd.format` *(Planned)* | JSON `{"version":1}` (mode `0600`) | **Yes** *(Planned)* |
+| **Storage format marker** | `<data_dir>/davd.format` | JSON `{"version":1}` (mode `0600`) | **Yes** |
 | **User homes & vaults** | `<data_dir>/users/<user_id>/...` | POSIX directories & regular files (NFC names), `user.davd.props` xattrs | **No** (operator filesystem backup) |
 | **Shared spaces** | `<data_dir>/shares/<share_name>/...` | POSIX directories & regular files (NFC names), `user.davd.props` xattrs | **No** (operator filesystem backup) |
 | **Configuration & OIDC secret** | `/etc/davd/config.yaml`, `oidc.client_secret_file` | Strict YAML + raw secret file | **No** (config / secrets management) |
@@ -259,8 +252,8 @@ sequenceDiagram
 ├── davd.db-wal          # Transient WAL file (while open)
 ├── davd.db-shm          # Transient WAL shared-memory index (while open)
 ├── davd.key             # 32-byte master key (mode 0600)
-├── davd.format          # Planned: {"version":1}
-├── davd.lock            # Planned: flock(2) exclusive server/migration lock
+├── davd.format          # {"version":1}
+├── davd.lock            # flock(2) exclusive server/migration lock
 ├── users/
 │   └── <canonical_id>/  # hex(SHA-256(issuer + "\x00" + sub))
 │       ├── .davd-tmp/   # Ephemeral atomic PUT staging
@@ -272,7 +265,7 @@ sequenceDiagram
 ```
 
 - **Dead properties (`user.davd.props`)**: Stored as a deterministic JSON envelope `{"p":[{"xml_name":{...},"lang":"...","inner_xml":"..."}]}` capped at `3072` bytes (`MaxDeadPropsSize`).
-- **Format versioning (`davd.format`, Planned)**:
+- **Format versioning (`davd.format`)**:
   - Records `{"version": 1}` (mode `0600`). If absent on an existing `data_dir` that already contains `davd.db` or `users/`, `davd` treats it as format `1` and writes `davd.format` atomically (temp file + `0600` + `fsync` + `rename` + parent dir `fsync`) during `davd admin migrate up`, `auto_migrate`, or fresh bootstrap.
   - If `davd.format` reports a version newer than the binary supports, `davd` fails closed (`exit 1`).
   - Backwards-compatible JSON additions to `user.davd.props` stay in format `1`. Any breaking filesystem layout or xattr change MUST increment `storage_format` and execute an explicit offline migration inside `davd admin migrate up` (or startup `auto_migrate`), running **after** SQLite migrations (§4.3) and never mutating user files lazily during request handling.
@@ -409,7 +402,7 @@ Because schema migrations are forward-only, starting the previous binary against
 
 1. **Stop `davd` cleanly** and ensure no process is accessing `data_dir`.
 2. **Restore the pre-upgrade backup**:
-   - **Planned CLI**:
+   - **CLI restore**:
      ```sh
      davd admin restore --config /etc/davd/config.yaml /backups/pre-<version>
      ```
@@ -417,7 +410,7 @@ Because schema migrations are forward-only, starting the previous binary against
      - If `<backup-dir>/davd.key` is present, validates it is 32 bytes and **always** restores it atomically alongside `davd.db` (mode `0600`), logging `key_changed: true|false` in the `admin_restore` audit event so the restored database and key never diverge.
      - If `<backup-dir>/davd.key` is absent while `<data_dir>/davd.key` exists, **fails closed** (`exit 1`) unless `--keep-existing-key` is passed explicitly—preventing silent invalidation of stored token HMACs and encrypted IdP refresh tokens.
      - Removes stale `davd.db-wal` and `davd.db-shm`, atomically installs `davd.db` (and `davd.format` if present) with mode `0600`, fsyncs `data_dir`, and emits audit event `admin_restore`.
-   - **Manual restore** (while `davd admin restore` is unimplemented):
+   - **Manual restore** (if restoring from outside the `davd` binary):
      ```sh
      # Ensure davd is stopped first!
      # CRITICAL: remove -wal and -shm so stale WAL frames are never replayed onto the restored DB.
@@ -441,16 +434,16 @@ All administrative upgrade and recovery actions emit structured slog entries tag
 
 | Event | Status | Attributes |
 | --- | --- | --- |
-| `admin_backup` | Implemented | `dest`, `key_backed_up`, `format_backed_up` *(Planned)* |
+| `admin_backup` | Implemented | `dest`, `key_backed_up`, `format_backed_up` |
 | `admin_reconcile` / `reconcile_completed` | Implemented | `users_scanned`, `shares_scanned`, `total_bytes`, `non_nfc_count` |
 | `admin_rotate_key` | Implemented | `data_dir` |
-| `admin_migrate_up` | Planned | `from_version`, `to_version`, `applied_count`, `from_storage_format`, `to_storage_format`, `duration_ms` |
-| `auto_migrate_up` | Planned | `from_version`, `to_version`, `applied_count`, `from_storage_format`, `to_storage_format`, `duration_ms` |
-| `admin_restore` | Planned | `source`, `restored_schema_version`, `key_restored`, `key_changed` |
+| `admin_migrate_up` | Implemented | `from_version`, `to_version`, `applied_count`, `from_storage_format`, `to_storage_format`, `duration_ms` |
+| `auto_migrate_up` | Implemented | `from_version`, `to_version`, `applied_count`, `from_storage_format`, `to_storage_format`, `duration_ms` |
+| `admin_restore` | Implemented | `source`, `restored_schema_version`, `key_restored`, `key_changed` |
 
 ### 8.2 Prometheus Metrics (`metrics_listen`)
 
-- `davd_build_info{version,schema_version,storage_format}` *(Planned)*: Constant gauge with value `1` exposing the running release and active schema/storage versions for upgrade verification and fleet alerting.
+- `davd_build_info{version,schema_version,storage_format}`: Constant gauge with value `1` exposing the running release and active schema/storage versions for upgrade verification and fleet alerting.
 
 ### 8.3 CLI Exit Codes
 
@@ -459,7 +452,7 @@ All administrative upgrade and recovery actions emit structured slog entries tag
 | `0` | Success (server exited cleanly, migration applied or already up to date, `migrate status --check` up to date) |
 | `1` | Operational error (invalid config, `davd.lock` held, schema mismatch `current != target`, SQL migration failure, integrity check failure, backup/restore error, healthcheck failure) |
 | `2` | Invalid CLI usage, unknown subcommand, or bad flags |
-| `3` | `davd admin migrate status --check`: pending migrations exist *(Planned)* |
+| `3` | `davd admin migrate status --check`: pending migrations exist |
 
 ---
 

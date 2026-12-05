@@ -17,7 +17,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/abraham/davd/internal/audit"
 	"github.com/abraham/davd/internal/auth"
+	"github.com/abraham/davd/internal/buildinfo"
 	"github.com/abraham/davd/internal/config"
 	"github.com/abraham/davd/internal/server"
 	"github.com/abraham/davd/internal/storage"
@@ -48,10 +50,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		switch args[0] {
 		case "healthcheck":
 			return runHealthcheck(ctx, args[1:], stderr)
+		case "version":
+			return runVersion(args[1:], stdout, stderr)
 		case "admin":
 			return runAdmin(ctx, args[1:], stdout, stderr)
 		default:
-			fmt.Fprintf(stderr, "unknown subcommand %q\nusage: davd [--config PATH] | davd healthcheck [--config PATH] | davd admin ...\n", args[0])
+			fmt.Fprintf(stderr, "unknown subcommand %q\nusage: davd [--config PATH] [--auto-migrate] | davd version | davd healthcheck [--config PATH] | davd admin ...\n", args[0])
 			return 2
 		}
 	}
@@ -62,6 +66,7 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	fs := flag.NewFlagSet("davd", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", config.DefaultConfigPath, "path to YAML configuration file")
+	autoMigrateFlag := fs.Bool("auto-migrate", false, "apply pending forward migrations on startup before serving")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -79,6 +84,32 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		logger.Error("failed to load configuration", "error", err)
+		return 1
+	}
+
+	// Acquire exclusive data_dir lock before localStore.Init() so a second server
+	// instance can never delete in-flight staged uploads in .davd-tmp.
+	dataLock, err := storage.AcquireDataDirLock(cfg.DataDir, "serve", buildinfo.Version)
+	if err != nil {
+		logger.Error("failed to acquire data directory lock", "data_dir", cfg.DataDir, "error", err)
+		return 1
+	}
+	defer func() {
+		if relErr := dataLock.Release(); relErr != nil {
+			logger.Warn("failed to release data directory lock", "error", relErr)
+		}
+	}()
+
+	fmtStatus, err := storage.InspectFormat(cfg.DataDir)
+	if err != nil {
+		logger.Error("failed to inspect storage format", "data_dir", cfg.DataDir, "error", err)
+		return 1
+	}
+	if fmtStatus.Version > fmtStatus.Target {
+		logger.Error("storage format is newer than this davd binary",
+			"storage_format", fmtStatus.Version,
+			"binary_storage_format", fmtStatus.Target,
+		)
 		return 1
 	}
 
@@ -102,10 +133,51 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	}
 
 	dbPath := filepath.Join(cfg.DataDir, "davd.db")
-	db, err := store.OpenSQLite(ctx, dbPath, store.WithLogger(logger))
-	if err != nil {
-		logger.Error("failed to open sqlite store", "path", dbPath, "error", err)
-		return 1
+	autoMigrate := cfg.AutoMigrate || *autoMigrateFlag
+
+	var db *store.SQLiteStore
+	if autoMigrate {
+		res, migErr := runUpgradeMigrations(ctx, cfg.DataDir, dbPath)
+		if migErr != nil {
+			logStoreOpenError(logger, dbPath, *configPath, migErr)
+			return 1
+		}
+		if !res.SQLiteReport.Bootstrapped && (res.SQLiteReport.AppliedCount > 0 || res.StorageChanged) {
+			audit.Log(ctx, logger, audit.EventAutoMigrateUp,
+				"from_version", res.SQLiteReport.FromVersion,
+				"to_version", res.SQLiteReport.ToVersion,
+				"applied_count", res.SQLiteReport.AppliedCount,
+				"from_storage_format", res.FromStorageFormat,
+				"to_storage_format", res.ToStorageFormat,
+				"duration_ms", res.SQLiteReport.Duration.Milliseconds(),
+			)
+		}
+		db, err = store.OpenSQLite(ctx, dbPath, store.WithOpenMode(store.OpenModeStrict), store.WithLogger(logger))
+		if err != nil {
+			logStoreOpenError(logger, dbPath, *configPath, err)
+			return 1
+		}
+	} else {
+		if fmtStatus.Exists && fmtStatus.Version < fmtStatus.Target {
+			logger.Error("storage format migration required",
+				"storage_format", fmtStatus.Version,
+				"binary_storage_format", fmtStatus.Target,
+				"remediation", fmt.Sprintf("stop davd, back up data_dir, then run 'davd admin migrate up --config %s'", *configPath),
+			)
+			return 1
+		}
+		db, err = store.OpenSQLite(ctx, dbPath, store.WithOpenMode(store.OpenModeBootstrap), store.WithLogger(logger))
+		if err != nil {
+			logStoreOpenError(logger, dbPath, *configPath, err)
+			return 1
+		}
+		if db.Bootstrapped() {
+			if err := storage.WriteFormat(cfg.DataDir, storage.CurrentFormatVersion); err != nil {
+				_ = db.Close()
+				logger.Error("failed to write storage format marker", "data_dir", cfg.DataDir, "error", err)
+				return 1
+			}
+		}
 	}
 	defer func() {
 		if closeErr := db.Close(); closeErr != nil {
@@ -277,6 +349,37 @@ func probeHealthz(ctx context.Context, listen string) error {
 		return fmt.Errorf("unexpected status %d from %s", resp.StatusCode, targetURL)
 	}
 	return nil
+}
+
+func logStoreOpenError(logger *slog.Logger, dbPath, configPath string, err error) {
+	if mismatch, ok := errors.AsType[*store.SchemaMismatchError](err); ok {
+		switch {
+		case errors.Is(err, store.ErrMigrationRequired):
+			logger.Error("database schema migration required",
+				"db_version", mismatch.CurrentVersion,
+				"binary_version", mismatch.TargetVersion,
+				"pending_migrations", mismatch.PendingMigrations,
+				"remediation", fmt.Sprintf("stop davd, back up data_dir, then run 'davd admin migrate up --config %s'", configPath),
+			)
+			return
+		case errors.Is(err, store.ErrSchemaNewerThanBinary):
+			logger.Error("database schema is newer than this davd binary",
+				"db_version", mismatch.CurrentVersion,
+				"binary_version", mismatch.TargetVersion,
+				"remediation", fmt.Sprintf("upgrade davd to a release supporting schema v%d, or restore a pre-upgrade backup for schema v%d", mismatch.CurrentVersion, mismatch.TargetVersion),
+			)
+			return
+		default:
+			logger.Error("database migration history is inconsistent",
+				"db_version", mismatch.CurrentVersion,
+				"binary_version", mismatch.TargetVersion,
+				"missing_versions", mismatch.MissingVersions,
+				"unknown_versions", mismatch.UnknownVersions,
+			)
+			return
+		}
+	}
+	logger.Error("failed to open sqlite store", "path", dbPath, "error", err)
 }
 
 func newLogger(w io.Writer) *slog.Logger {

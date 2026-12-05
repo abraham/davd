@@ -49,6 +49,7 @@ type Config struct {
 	RequiredGroup  string
 	DefaultQuota   int64 // 0 means unlimited
 	MetricsListen  string
+	AutoMigrate    bool
 	Shares         []ShareConfig
 }
 
@@ -90,6 +91,7 @@ type rawConfig struct {
 	RequiredGroup  *string          `yaml:"required_group"`
 	DefaultQuota   *string          `yaml:"default_quota"`
 	MetricsListen  string           `yaml:"metrics_listen"`
+	AutoMigrate    bool             `yaml:"auto_migrate"`
 	Shares         []rawShareConfig `yaml:"shares"`
 }
 
@@ -243,6 +245,7 @@ func validate(raw *rawConfig) (*Config, error) {
 		RequiredGroup:  requiredGroup,
 		DefaultQuota:   defaultQuota,
 		MetricsListen:  metricsListen,
+		AutoMigrate:    raw.AutoMigrate,
 		Shares:         shares,
 	}, nil
 }

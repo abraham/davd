@@ -53,13 +53,16 @@ Sign in at `https://<your-public-url>/_/account` to create vaults, mint vault-sc
 ## CLI & Operations
 
 ```sh
-davd --config /etc/davd/config.yaml
+davd --config /etc/davd/config.yaml [--auto-migrate]
+davd version                                     # build, schema, and storage format versions
 davd healthcheck [--config PATH]                 # probes /healthz (/readyz for readiness)
 davd admin users list|show|disable|enable|delete <user-id>
 davd admin tokens list [--user <user-id>] | revoke <key-id>
 davd admin quota set <user-id> <size|default>
 davd admin reconcile                             # heal quota drift & report non-NFC names
-davd admin backup <dest-dir>                     # online SQLite snapshot + davd.key
+davd admin migrate status [--check] | up         # inspect or apply forward schema migrations
+davd admin backup <dest-dir>                     # online SQLite snapshot + davd.key + davd.format
+davd admin restore [--keep-existing-key] <dir>   # offline integrity-checked backup restore
 davd admin rotate-key                            # replace davd.key (invalidates tokens/sessions)
 ```
 

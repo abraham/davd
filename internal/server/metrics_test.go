@@ -25,6 +25,11 @@ func TestMetricsIsolatedOnSeparateListenerAndBoundedCardinality(t *testing.T) {
 	}
 
 	metrics := server.NewMetrics(server.MetricsProviders{
+		BuildInfo: &server.BuildInfoMetadata{
+			Version:       "v1.2.3",
+			SchemaVersion: 3,
+			StorageFormat: 1,
+		},
 		ActiveLocks: func() int { return 7 },
 		JWKSReady:   func() bool { return true },
 		JWKSStats:   func() (int64, int64) { return 2, 19 },
@@ -88,6 +93,7 @@ func TestMetricsIsolatedOnSeparateListenerAndBoundedCardinality(t *testing.T) {
 	body := string(bodyBytes)
 
 	wantSubstrings := []string{
+		`davd_build_info{schema_version="3",storage_format="1",version="v1.2.3"} 1`,
 		`davd_http_requests_total{method="PUT",status="201"} 1`,
 		`davd_http_request_duration_seconds_count{method="PUT",status="201"} 1`,
 		`davd_bytes_uploaded_total 11`,

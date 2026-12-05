@@ -48,6 +48,10 @@ func runAdmin(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return runAdminReconcile(ctx, *configPath, rest[1:], stdout, stderr)
 	case "backup":
 		return runAdminBackup(ctx, *configPath, rest[1:], stdout, stderr)
+	case "restore":
+		return runAdminRestore(ctx, *configPath, rest[1:], stdout, stderr)
+	case "migrate":
+		return runAdminMigrate(ctx, *configPath, rest[1:], stdout, stderr)
 	case "rotate-key":
 		return runAdminRotateKey(ctx, *configPath, rest[1:], stdout, stderr)
 	default:
@@ -58,12 +62,14 @@ func runAdmin(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 }
 
 func printAdminUsage(w io.Writer) {
-	fmt.Fprintln(w, "usage: davd admin [--config PATH] <users|tokens|quota|reconcile|backup|rotate-key> ...")
+	fmt.Fprintln(w, "usage: davd admin [--config PATH] <users|tokens|quota|reconcile|backup|restore|migrate|rotate-key> ...")
 	fmt.Fprintln(w, "  users list|show <user-id>|disable <user-id>|enable <user-id>|delete <user-id>")
 	fmt.Fprintln(w, "  tokens list [--user <user-id>]|revoke <key-id>")
 	fmt.Fprintln(w, "  quota set <user-id> <size|default>")
 	fmt.Fprintln(w, "  reconcile")
 	fmt.Fprintln(w, "  backup <dest-dir>")
+	fmt.Fprintln(w, "  restore [--keep-existing-key] <backup-dir>")
+	fmt.Fprintln(w, "  migrate status [--check]|up")
 	fmt.Fprintln(w, "  rotate-key")
 }
 
@@ -72,7 +78,7 @@ func openAdminStore(ctx context.Context, configPath string) (*config.Config, *st
 	if err != nil {
 		return nil, nil, err
 	}
-	db, err := store.OpenSQLite(ctx, filepath.Join(cfg.DataDir, "davd.db"))
+	db, err := store.OpenSQLite(ctx, filepath.Join(cfg.DataDir, "davd.db"), store.WithOpenMode(store.OpenModeStrict))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -410,7 +416,7 @@ func runAdminReconcile(ctx context.Context, defaultCfg string, args []string, st
 	return 0
 }
 
-func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) (code int) {
+func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("davd admin backup", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", defaultCfg, "path to YAML configuration file")
@@ -427,12 +433,11 @@ func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdou
 	}
 	destDir := filepath.Clean(pos[0])
 
-	cfg, db, err := openAdminStore(ctx, *configPath)
+	cfg, err := config.Load(*configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "admin backup: %v\n", err)
 		return 1
 	}
-	defer closeAdminStore(db, stderr, &code)
 
 	if err := os.MkdirAll(destDir, 0o700); err != nil {
 		fmt.Fprintf(stderr, "create backup dir %q: %v\n", destDir, err)
@@ -444,7 +449,8 @@ func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdou
 		fmt.Fprintf(stderr, "backup destination %q already exists; choose a new directory\n", destDB)
 		return 1
 	}
-	if err := db.Backup(ctx, destDB); err != nil {
+	srcDB := filepath.Join(cfg.DataDir, "davd.db")
+	if err := store.BackupSQLiteRaw(ctx, srcDB, destDB); err != nil {
 		fmt.Fprintf(stderr, "backup sqlite db: %v\n", err)
 		return 1
 	}
@@ -466,14 +472,35 @@ func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdou
 		return 1
 	}
 
+	// Copy davd.format if present (mode 0600).
+	srcFormat := filepath.Join(cfg.DataDir, storage.FormatFilename)
+	formatBackedUp := false
+	//nolint:gosec // srcFormat is joined from validated cfg.DataDir and fixed FormatFilename
+	if fmtBytes, err := os.ReadFile(srcFormat); err == nil {
+		destFormat := filepath.Join(destDir, storage.FormatFilename)
+		//nolint:gosec // destDir is an explicit CLI backup destination argument
+		if err := os.WriteFile(destFormat, fmtBytes, 0o600); err != nil {
+			fmt.Fprintf(stderr, "copy storage format marker: %v\n", err)
+			return 1
+		}
+		formatBackedUp = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(stderr, "read storage format marker %q: %v\n", srcFormat, err)
+		return 1
+	}
+
 	auditLog := newLogger(stderr)
 	audit.Log(ctx, auditLog, audit.EventAdminBackup,
 		"dest", destDir,
 		"key_backed_up", keyBackedUp,
+		"format_backed_up", formatBackedUp,
 	)
 	fmt.Fprintf(stdout, "backup written to %s (davd.db", destDir)
 	if keyBackedUp {
 		fmt.Fprint(stdout, " + davd.key")
+	}
+	if formatBackedUp {
+		fmt.Fprint(stdout, " + davd.format")
 	}
 	fmt.Fprintln(stdout, ")")
 	return 0

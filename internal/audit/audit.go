@@ -43,6 +43,9 @@ const (
 	EventAdminReconcile            = "admin_reconcile"
 	EventAdminBackup               = "admin_backup"
 	EventAdminRotateKey            = "admin_rotate_key"
+	EventAdminMigrateUp            = "admin_migrate_up"
+	EventAutoMigrateUp             = "auto_migrate_up"
+	EventAdminRestore              = "admin_restore"
 )
 
 // Log emits a structured audit event tagged audit=true onto the same slog stream as access logs (§7).

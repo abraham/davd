@@ -10,6 +10,7 @@ import (
 
 	"github.com/abraham/davd/internal/auth"
 	"github.com/abraham/davd/internal/authz"
+	"github.com/abraham/davd/internal/buildinfo"
 	"github.com/abraham/davd/internal/config"
 	"github.com/abraham/davd/internal/dav"
 	"github.com/abraham/davd/internal/server"
@@ -65,7 +66,13 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 		metricsServer *server.MetricsServer
 	)
 	if cfg.MetricsListen != "" {
+		schemaVersion, _ := store.TargetSchemaVersion()
 		metrics = server.NewMetrics(server.MetricsProviders{
+			BuildInfo: &server.BuildInfoMetadata{
+				Version:       buildinfo.Version,
+				SchemaVersion: schemaVersion,
+				StorageFormat: storage.CurrentFormatVersion,
+			},
 			ActiveLocks: locks.ActiveLocks,
 			JWKSReady:   oidcSvc.IsReady,
 			JWKSStats: func() (int64, int64) {

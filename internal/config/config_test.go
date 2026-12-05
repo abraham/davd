@@ -68,9 +68,9 @@ oidc:
 	if cfg.OIDC.ClientSecret != "super-secret-value" {
 		t.Errorf("OIDC.ClientSecret = %q, want trimmed secret", cfg.OIDC.ClientSecret)
 	}
-	if cfg.RequiredGroup != "" || cfg.DefaultQuota != 0 || cfg.MetricsListen != "" || len(cfg.Shares) != 0 {
-		t.Errorf("unexpected optional defaults: group=%q quota=%d metrics=%q shares=%v",
-			cfg.RequiredGroup, cfg.DefaultQuota, cfg.MetricsListen, cfg.Shares)
+	if cfg.RequiredGroup != "" || cfg.DefaultQuota != 0 || cfg.MetricsListen != "" || cfg.AutoMigrate || len(cfg.Shares) != 0 {
+		t.Errorf("unexpected optional defaults: group=%q quota=%d metrics=%q auto_migrate=%t shares=%v",
+			cfg.RequiredGroup, cfg.DefaultQuota, cfg.MetricsListen, cfg.AutoMigrate, cfg.Shares)
 	}
 }
 
@@ -89,6 +89,7 @@ oidc:
 required_group: dav-users
 default_quota: 50GiB
 metrics_listen: 10.0.0.5:9090
+auto_migrate: true
 shares:
   - name: team
     quota: 500GiB
@@ -122,6 +123,9 @@ shares:
 	}
 	if cfg.MetricsListen != "10.0.0.5:9090" {
 		t.Errorf("MetricsListen = %q", cfg.MetricsListen)
+	}
+	if !cfg.AutoMigrate {
+		t.Errorf("AutoMigrate = false, want true")
 	}
 	if len(cfg.Shares) != 2 {
 		t.Fatalf("len(Shares) = %d, want 2", len(cfg.Shares))

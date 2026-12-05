@@ -12,12 +12,15 @@ COPY . .
 ARG TARGETOS
 ARG TARGETARCH
 ARG BUILD_TAGS=""
+ARG VERSION="dev"
+ARG COMMIT="unknown"
+ARG BUILD_DATE="unknown"
 
 RUN mkdir -p /out/data && \
     CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-amd64}" go build \
     -trimpath \
     -tags="${BUILD_TAGS}" \
-    -ldflags="-s -w" \
+    -ldflags="-s -w -X github.com/abraham/davd/internal/buildinfo.Version=${VERSION} -X github.com/abraham/davd/internal/buildinfo.Commit=${COMMIT} -X github.com/abraham/davd/internal/buildinfo.BuildDate=${BUILD_DATE}" \
     -o /out/davd \
     ./cmd/davd
 

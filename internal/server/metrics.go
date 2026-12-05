@@ -20,8 +20,16 @@ import (
 
 const topNQuotaAccounts = 10
 
+// BuildInfoMetadata carries constant version labels exposed via davd_build_info.
+type BuildInfoMetadata struct {
+	Version       string
+	SchemaVersion int64
+	StorageFormat int
+}
+
 // MetricsProviders supplies optional live state callbacks scraped on /metrics.
 type MetricsProviders struct {
+	BuildInfo    *BuildInfoMetadata
 	ActiveLocks  func() int
 	JWKSReady    func() bool
 	JWKSStats    func() (fetchErrors, rateLimitedRefetches int64)
@@ -133,6 +141,11 @@ type dynamicStatsCollector struct {
 }
 
 var (
+	descBuildInfo = prometheus.NewDesc(
+		"davd_build_info",
+		"Build, schema, and storage format metadata for the running davd instance.",
+		[]string{"version", "schema_version", "storage_format"}, nil,
+	)
 	descActiveLocks = prometheus.NewDesc(
 		"davd_active_locks",
 		"Current number of active WebDAV locks across all storage roots.",
@@ -191,6 +204,7 @@ var (
 )
 
 func (c *dynamicStatsCollector) Describe(ch chan<- *prometheus.Desc) {
+	ch <- descBuildInfo
 	ch <- descActiveLocks
 	ch <- descJWKSReady
 	ch <- descJWKSFetchErrors
@@ -205,6 +219,16 @@ func (c *dynamicStatsCollector) Describe(ch chan<- *prometheus.Desc) {
 }
 
 func (c *dynamicStatsCollector) Collect(ch chan<- prometheus.Metric) {
+	if c.p.BuildInfo != nil {
+		ch <- prometheus.MustNewConstMetric(
+			descBuildInfo,
+			prometheus.GaugeValue,
+			1,
+			c.p.BuildInfo.Version,
+			strconv.FormatInt(c.p.BuildInfo.SchemaVersion, 10),
+			strconv.Itoa(c.p.BuildInfo.StorageFormat),
+		)
+	}
 	if c.p.ActiveLocks != nil {
 		ch <- prometheus.MustNewConstMetric(descActiveLocks, prometheus.GaugeValue, float64(c.p.ActiveLocks()))
 	}

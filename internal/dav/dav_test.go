@@ -590,6 +590,87 @@ func TestTaggedIfListDoesNotBypassLocksOnRequestTargets(t *testing.T) {
 	}
 }
 
+func TestLocksProtectCollectionMembersAndMembership(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupDAVEnv(t)
+
+	lockBody := `<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+</D:lockinfo>`
+	req := func(user, method, target string, body string, extra ...string) int {
+		t.Helper()
+		hdrs := map[string]string{"X-Test-User": user, "X-Test-Share": "team"}
+		for i := 0; i+1 < len(extra); i += 2 {
+			hdrs[extra[i]] = extra[i+1]
+		}
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		return doReq(h, method, target, rd, hdrs).Code
+	}
+	lock := func(user, target, depth string) string {
+		t.Helper()
+		rec := doReq(h, "LOCK", target, strings.NewReader(lockBody), map[string]string{
+			"X-Test-User": user, "X-Test-Share": "team", "Depth": depth,
+		})
+		if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
+			t.Fatalf("%s LOCK %s = %d", user, target, rec.Code)
+		}
+		return rec.Header().Get("Lock-Token")
+	}
+	mustCode := func(got, want int, what string) {
+		t.Helper()
+		if got != want {
+			t.Errorf("%s = %d, want %d", what, got, want)
+		}
+	}
+
+	for _, p := range []string{"/dav/shared/team/dir", "/dav/shared/team/pdir", "/dav/shared/team/other"} {
+		mustCode(req("alice", "MKCOL", p, ""), http.StatusCreated, "MKCOL "+p)
+	}
+	mustCode(req("alice", http.MethodPut, "/dav/shared/team/dir/f.txt", "a"), http.StatusCreated, "PUT dir/f.txt")
+	mustCode(req("alice", http.MethodPut, "/dav/shared/team/pdir/existing.txt", "a"), http.StatusCreated, "PUT pdir/existing.txt")
+
+	// A lock on a member blocks DELETE/MOVE of its collection and overwriting it.
+	lock("alice", "/dav/shared/team/dir/f.txt", "0")
+	mustCode(req("bob", http.MethodDelete, "/dav/shared/team/dir", ""), http.StatusLocked, "Bob DELETE dir with locked member")
+	mustCode(req("bob", "MOVE", "/dav/shared/team/dir", "", "Destination", "/dav/shared/team/dir2"), http.StatusLocked, "Bob MOVE dir with locked member")
+	mustCode(req("bob", "COPY", "/dav/shared/team/other", "", "Destination", "/dav/shared/team/dir", "Overwrite", "T"), http.StatusLocked, "Bob COPY over dir with locked member")
+	mustCode(req("bob", "MOVE", "/dav/shared/team/other", "", "Destination", "/dav/shared/team/dir", "Overwrite", "T"), http.StatusLocked, "Bob MOVE over dir with locked member")
+
+	// Holding a lock on the collection itself does not cover another principal's member lock.
+	bobDir := lock("bob", "/dav/shared/team/dir", "0")
+	mustCode(req("bob", http.MethodDelete, "/dav/shared/team/dir", "", "If", "("+bobDir+")"), http.StatusLocked, "Bob DELETE dir with own collection token")
+	mustCode(req("alice", http.MethodGet, "/dav/shared/team/dir/f.txt", ""), http.StatusOK, "locked member survives")
+
+	// A depth-0 lock on a collection protects its membership, not its members' content.
+	aliceP := lock("alice", "/dav/shared/team/pdir", "0")
+	mustCode(req("bob", http.MethodPut, "/dav/shared/team/pdir/new.txt", "b"), http.StatusLocked, "Bob PUT new member")
+	mustCode(req("bob", "MKCOL", "/dav/shared/team/pdir/sub", ""), http.StatusLocked, "Bob MKCOL new member")
+	mustCode(req("bob", "LOCK", "/dav/shared/team/pdir/unmapped.txt", lockBody), http.StatusLocked, "Bob LOCK unmapped member")
+	mustCode(req("bob", http.MethodDelete, "/dav/shared/team/pdir/existing.txt", ""), http.StatusLocked, "Bob DELETE member")
+	mustCode(req("bob", "COPY", "/dav/shared/team/other", "", "Destination", "/dav/shared/team/pdir/copy"), http.StatusLocked, "Bob COPY into locked collection")
+	mustCode(req("bob", http.MethodPut, "/dav/shared/team/pdir/existing.txt", "b"), http.StatusNoContent, "Bob PUT existing member")
+
+	// The lock owner adds members by submitting the collection's token.
+	aliceTagged := "<https://dav.example.com/dav/shared/team/pdir> (" + aliceP + ")"
+	mustCode(req("alice", http.MethodPut, "/dav/shared/team/pdir/new.txt", "a"), http.StatusLocked, "Alice PUT new member without token")
+	mustCode(req("alice", http.MethodPut, "/dav/shared/team/pdir/new.txt", "a", "If", aliceTagged), http.StatusCreated, "Alice PUT new member with token")
+	mustCode(req("alice", http.MethodDelete, "/dav/shared/team/pdir/new.txt", "", "If", aliceTagged), http.StatusNoContent, "Alice DELETE member with token")
+
+	// Parent/child COPY and MOVE are still rejected with 403, not a temporary-lock 423.
+	mustCode(req("bob", "MKCOL", "/dav/shared/team/other/child", ""), http.StatusCreated, "MKCOL other/child")
+	mustCode(req("bob", "MOVE", "/dav/shared/team/other", "", "Destination", "/dav/shared/team/other/child/x"), http.StatusForbidden, "MOVE into own child")
+	mustCode(req("bob", "MOVE", "/dav/shared/team/other/child", "", "Destination", "/dav/shared/team/other", "Overwrite", "T"), http.StatusForbidden, "MOVE over own ancestor")
+	mustCode(req("bob", "COPY", "/dav/shared/team/other/child", "", "Destination", "/dav/shared/team/other", "Overwrite", "T"), http.StatusForbidden, "COPY over own ancestor")
+
+	// Unlocked collections are unaffected.
+	mustCode(req("bob", http.MethodDelete, "/dav/shared/team/other", ""), http.StatusNoContent, "Bob DELETE unlocked collection")
+}
+
 type sendfileSpyRecorder struct {
 	*httptest.ResponseRecorder
 	sawOSFileInReadFrom bool

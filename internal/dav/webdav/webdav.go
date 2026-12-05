@@ -114,11 +114,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Handler) lock(now time.Time, root string) (token string, status int, err error) {
+func (h *Handler) lock(now time.Time, root string, zeroDepth bool) (token string, status int, err error) {
 	token, err = h.LockSystem.Create(now, LockDetails{
 		Root:      root,
 		Duration:  infiniteTimeout,
-		ZeroDepth: true,
+		ZeroDepth: zeroDepth,
+		Temporary: true,
 	})
 	if err != nil {
 		if errors.Is(err, ErrLocked) {
@@ -133,6 +134,25 @@ func (h *Handler) lock(now time.Time, root string) (token string, status int, er
 }
 
 func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func(), status int, err error) {
+	scope := h.lockScopeFor(r, src, dst)
+	release, status, err = h.confirmTargetLocks(r, src, dst, scope)
+	if err != nil {
+		return nil, status, err
+	}
+	var submitted []string
+	if ih, ok := parseIfHeader(r.Header.Get("If")); ok {
+		submitted = ih.submittedTokens()
+	}
+	if status, err := h.checkLockScope(time.Now(), src, dst, scope, submitted); err != nil {
+		release()
+		return nil, status, err
+	}
+	return release, 0, nil
+}
+
+// confirmTargetLocks evaluates the If header and confirms locks on src and dst
+// themselves; checkLockScope then covers their members and parent collections.
+func (h *Handler) confirmTargetLocks(r *http.Request, src, dst string, scope lockScope) (release func(), status int, err error) {
 	hdr := r.Header.Get("If")
 	if hdr == "" {
 		// An empty If header means that the client hasn't previously created locks.
@@ -142,13 +162,13 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 		// locks are unlocked at the end of the HTTP request.
 		now, srcToken, dstToken := time.Now(), "", ""
 		if src != "" {
-			srcToken, status, err = h.lock(now, src)
+			srcToken, status, err = h.lock(now, src, !scope.srcMembers)
 			if err != nil {
 				return nil, status, err
 			}
 		}
 		if dst != "" {
-			dstToken, status, err = h.lock(now, dst)
+			dstToken, status, err = h.lock(now, dst, !scope.dstMembers)
 			if err != nil {
 				if srcToken != "" {
 					h.LockSystem.Unlock(now, srcToken)
@@ -212,7 +232,7 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 			if l.resourceTag != "" {
 				// A tagged list only proves the If header true for the tagged resource;
 				// it must never stand in for lock confirmation on src/dst.
-				release, status, err := h.confirmTaggedList(lsrc, src, dst, l.conditions, ih.submittedTokens())
+				release, status, err := h.confirmTaggedList(lsrc, src, dst, scope, l.conditions, ih.submittedTokens())
 				if errors.Is(err, ErrConfirmationFailed) {
 					continue
 				}
@@ -235,13 +255,13 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 		// verify the resources are not locked by acquiring temporary locks.
 		now, srcToken, dstToken := time.Now(), "", ""
 		if src != "" {
-			srcToken, _, err = h.lock(now, src)
+			srcToken, _, err = h.lock(now, src, !scope.srcMembers)
 			if err != nil {
 				continue
 			}
 		}
 		if dst != "" {
-			dstToken, _, err = h.lock(now, dst)
+			dstToken, _, err = h.lock(now, dst, !scope.dstMembers)
 			if err != nil {
 				if srcToken != "" {
 					h.LockSystem.Unlock(now, srcToken)
@@ -581,6 +601,16 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 	}
 	overwrite := overwriteHdr != "F"
 
+	// Reject before confirming locks: the depth-infinity temporary locks on src and
+	// dst would otherwise conflict with each other and report 423 instead of 403.
+	// Overwriting an ancestor of src would also delete src before it is copied.
+	if isChildPath(src, dst) {
+		return http.StatusForbidden, errDestinationChildOfSource
+	}
+	if overwrite && isChildPath(dst, src) {
+		return http.StatusForbidden, errSourceChildOfDestination
+	}
+
 	ctx := r.Context()
 
 	if r.Method == "COPY" {
@@ -687,6 +717,16 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 		reqPath, status, err := h.stripPrefix(r.URL.Path)
 		if err != nil {
 			return status, err
+		}
+		// Locking an unmapped URL creates a member of the parent collection (RFC 4918 §7.4).
+		if _, statErr := h.FileSystem.Stat(ctx, reqPath); statErr != nil {
+			var submitted []string
+			if ih, ok := parseIfHeader(r.Header.Get("If")); ok {
+				submitted = ih.submittedTokens()
+			}
+			if status, err := h.checkLockScope(now, reqPath, "", lockScope{srcParent: true}, submitted); err != nil {
+				return status, err
+			}
 		}
 		ld = LockDetails{
 			Root:      reqPath,

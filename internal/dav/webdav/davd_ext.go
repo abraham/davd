@@ -518,6 +518,8 @@ var errCopyEntryLimitExceeded = errors.New("webdav: copy entry limit exceeded")
 var errInvalidOverwrite = errors.New("webdav: invalid Overwrite header")
 var errDestinationChildOfSource = errors.New("webdav: destination is a child of source")
 
+var errSourceChildOfDestination = errors.New("webdav: overwritten destination contains source")
+
 type partialMoveError struct {
 	path   string
 	status int
@@ -554,7 +556,7 @@ func (ih ifHeader) submittedTokens() []string {
 // matches, separately confirms the request's real targets (RFC 4918 §7, §10.4). It
 // returns ErrConfirmationFailed only when the list itself does not match, so the
 // caller can try the next list; any other error is final.
-func (h *Handler) confirmTaggedList(tagged, src, dst string, conds []Condition, submitted []string) (func(), int, error) {
+func (h *Handler) confirmTaggedList(tagged, src, dst string, scope lockScope, conds []Condition, submitted []string) (func(), int, error) {
 	now := time.Now()
 	probe, err := h.LockSystem.Confirm(now, tagged, "", conds...)
 	if err != nil {
@@ -564,16 +566,17 @@ func (h *Handler) confirmTaggedList(tagged, src, dst string, conds []Condition, 
 		return nil, http.StatusInternalServerError, err
 	}
 	probe()
-	return h.confirmSubmittedLocks(now, src, dst, submitted)
+	return h.confirmSubmittedLocks(now, src, dst, scope, submitted)
 }
 
 // confirmSubmittedLocks requires each non-empty target to be either covered by one
 // of the caller's submitted lock tokens or not locked at all; otherwise it fails
 // with 423 Locked. The returned release func must be called when the request ends.
-func (h *Handler) confirmSubmittedLocks(now time.Time, src, dst string, submitted []string) (func(), int, error) {
+func (h *Handler) confirmSubmittedLocks(now time.Time, src, dst string, scope lockScope, submitted []string) (func(), int, error) {
 	var lockedNames, unlockedNames []string
+	var unlockedZeroDepth []bool
 	var conds []Condition
-	for _, name := range []string{src, dst} {
+	for i, name := range []string{src, dst} {
 		if name == "" {
 			continue
 		}
@@ -583,6 +586,11 @@ func (h *Handler) confirmSubmittedLocks(now time.Time, src, dst string, submitte
 		}
 		if tok == "" {
 			unlockedNames = append(unlockedNames, name)
+			members := scope.srcMembers
+			if i == 1 {
+				members = scope.dstMembers
+			}
+			unlockedZeroDepth = append(unlockedZeroDepth, !members)
 			continue
 		}
 		lockedNames = append(lockedNames, name)
@@ -613,8 +621,8 @@ func (h *Handler) confirmSubmittedLocks(now time.Time, src, dst string, submitte
 		}
 		release()
 	}
-	for _, name := range unlockedNames {
-		tok, status, err := h.lock(now, name)
+	for i, name := range unlockedNames {
+		tok, status, err := h.lock(now, name, unlockedZeroDepth[i])
 		if err != nil {
 			releaseAll()
 			return nil, status, err
@@ -638,4 +646,66 @@ func (h *Handler) coveringToken(now time.Time, name string, submitted []string) 
 		}
 	}
 	return "", nil
+}
+
+// LockScopeChecker is optionally implemented by a LockSystem to enforce the parts
+// of RFC 4918 lock protection that Confirm and temporary locks cannot express:
+// locks on members of a collection being deleted, moved, or overwritten (§9.6.1,
+// §9.9.2), and locks on a parent collection whose membership changes (§7.4).
+type LockScopeChecker interface {
+	// CheckScope returns ErrLocked if a non-temporary lock rooted strictly below
+	// name (when members is true), or rooted at name's parent collection (when
+	// parent is true), is not identified by one of the caller-owned submitted
+	// tokens.
+	CheckScope(now time.Time, name string, members, parent bool, submitted []string) error
+}
+
+// lockScope records which resources beyond src and dst themselves a request
+// affects.
+type lockScope struct {
+	srcMembers, srcParent bool
+	dstMembers, dstParent bool
+}
+
+func (h *Handler) lockScopeFor(r *http.Request, src, dst string) lockScope {
+	switch r.Method {
+	case "DELETE":
+		return lockScope{srcMembers: true, srcParent: true}
+	case "MOVE":
+		return lockScope{srcMembers: true, srcParent: true, dstMembers: true, dstParent: true}
+	case "COPY":
+		return lockScope{dstMembers: true, dstParent: true}
+	case "MKCOL":
+		return lockScope{srcParent: true}
+	case "PUT":
+		// Only creating a member changes the parent's membership.
+		_, err := h.FileSystem.Stat(r.Context(), src)
+		return lockScope{srcParent: err != nil}
+	}
+	return lockScope{}
+}
+
+func (h *Handler) checkLockScope(now time.Time, src, dst string, scope lockScope, submitted []string) (int, error) {
+	checker, ok := h.LockSystem.(LockScopeChecker)
+	if !ok {
+		return 0, nil
+	}
+	for _, t := range []struct {
+		name            string
+		members, parent bool
+	}{
+		{src, scope.srcMembers, scope.srcParent},
+		{dst, scope.dstMembers, scope.dstParent},
+	} {
+		if t.name == "" || (!t.members && !t.parent) {
+			continue
+		}
+		if err := checker.CheckScope(now, t.name, t.members, t.parent, submitted); err != nil {
+			if errors.Is(err, ErrLocked) {
+				return StatusLocked, err
+			}
+			return http.StatusInternalServerError, err
+		}
+	}
+	return 0, nil
 }

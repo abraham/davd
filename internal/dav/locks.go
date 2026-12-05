@@ -386,6 +386,37 @@ func (c *compositeLockSystem) Confirm(now time.Time, name0, name1 string, condit
 	}, nil
 }
 
+// CheckScope implements webdav.LockScopeChecker, exempting only tokens the
+// request's principal owns in the target's storage root.
+func (c *compositeLockSystem) CheckScope(now time.Time, name string, members, parent bool, submitted []string) error {
+	mt, rel, ok := c.resolve(name)
+	if !ok {
+		// Virtual collections hold no locks and are not lockable.
+		return nil
+	}
+	if rel == "/" {
+		// A mount root's parent is a virtual collection, which cannot be locked.
+		parent = false
+	}
+
+	c.mgr.mu.Lock()
+	c.mgr.reapExpiredLocked(now)
+	var raw []string
+	for _, tok := range submitted {
+		if rec, ok := c.mgr.tokens[tok]; ok && rec.principalID == c.principalID && rec.rootKey == mt.RootKey {
+			raw = append(raw, rec.rawToken)
+		}
+	}
+	store := c.mgr.getStoreLocked(mt.RootKey)
+	c.mgr.mu.Unlock()
+
+	checker, ok := store.(webdav.LockScopeChecker)
+	if !ok {
+		return nil
+	}
+	return checker.CheckScope(now, rel, members, parent, raw)
+}
+
 func cleanMountPath(p string) string {
 	if p == "" {
 		return "/"

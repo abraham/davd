@@ -43,4 +43,12 @@
 //     unlocked or covered by a caller-owned token submitted anywhere in the If
 //     header (423 otherwise). Upstream confirmed only the tagged resource, letting
 //     any lock holder modify resources locked by another principal.
+//  9. Member and membership lock protection (webdav.go, davd_ext.go, lock.go):
+//     temporary locks for DELETE, the MOVE source, and COPY/MOVE destinations
+//     have infinite depth and are marked LockDetails.Temporary. The optional
+//     LockScopeChecker rejects (423) requests that would delete or overwrite a
+//     member locked by someone else, or change the membership of a locked parent
+//     collection, unless the caller submitted that lock's token. Parent/child
+//     COPY/MOVE is rejected (403) before lock confirmation. Upstream used
+//     zero-depth temporary locks and ignored members and parent collections.
 package webdav

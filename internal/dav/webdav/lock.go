@@ -7,6 +7,7 @@ package webdav
 import (
 	"container/heap"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -111,6 +112,9 @@ type LockDetails struct {
 	ZeroDepth bool
 	// Shared is whether this is a shared write lock (false = exclusive).
 	Shared bool
+	// Temporary marks a request-scoped lock taken by the Handler to exclude
+	// conflicting operations for the duration of a single request.
+	Temporary bool
 }
 
 // NewMemLS returns a new in-memory LockSystem.
@@ -330,6 +334,39 @@ func (m *memLS) Unlock(now time.Time, token string) error {
 		return ErrLocked
 	}
 	m.remove(n)
+	return nil
+}
+
+// CheckScope implements LockScopeChecker.
+func (m *memLS) CheckScope(now time.Time, name string, members, parent bool, submitted []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.collectExpiredNodes(now)
+
+	name = slashClean(name)
+	parentName := ""
+	if parent && name != "/" {
+		parentName = name[:strings.LastIndex(name, "/")]
+		if parentName == "" {
+			parentName = "/"
+		}
+	}
+	memberPrefix := name + "/"
+	if name == "/" {
+		memberPrefix = "/"
+	}
+	for token, n := range m.byToken {
+		if n.details.Temporary || slices.Contains(submitted, token) {
+			continue
+		}
+		root := n.details.Root
+		if members && root != name && strings.HasPrefix(root, memberPrefix) {
+			return ErrLocked
+		}
+		if root == parentName {
+			return ErrLocked
+		}
+	}
 	return nil
 }
 

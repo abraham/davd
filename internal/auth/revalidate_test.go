@@ -490,3 +490,99 @@ func TestRevalidationDuringIdPOutageFailsClosedAfter24Hours(t *testing.T) {
 		t.Errorf("revalidation stats = %+v, want StaleUsers=1 and InvalidGrant=0", stats)
 	}
 }
+
+func TestRevalidationGroupSources(t *testing.T) {
+	t.Parallel()
+	priv, pub := genRSAKey(t, "reval-k1")
+	tests := []struct {
+		name         string
+		idTokenClaim any // groups claim in the refreshed ID token; nil means no ID token
+		userInfo     map[string]any
+		wantErr      bool
+		wantDisabled bool
+		wantGroups   []string
+	}{
+		{
+			name:         "groups only in refreshed ID token",
+			idTokenClaim: []string{"dav-users", "design"},
+			userInfo:     map[string]any{"sub": "carol"},
+			wantGroups:   []string{"dav-users", "design"},
+		},
+		{
+			name:       "no groups claim anywhere is not offboarding",
+			userInfo:   map[string]any{"sub": "carol"},
+			wantErr:    true,
+			wantGroups: []string{"dav-users"},
+		},
+		{
+			name:       "userinfo without sub is rejected",
+			userInfo:   map[string]any{"groups": []string{"dav-users"}},
+			wantErr:    true,
+			wantGroups: []string{"dav-users"},
+		},
+		{
+			name:         "required group removed in userinfo disables the user",
+			userInfo:     map[string]any{"sub": "carol", "groups": []string{"other"}},
+			wantDisabled: true,
+			wantGroups:   []string{"dav-users"},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			idp := newMockOIDCProvider(t)
+			idp.setKeys(pub)
+			tokenResp := map[string]any{"access_token": "at", "token_type": "Bearer", "expires_in": 300}
+			if tc.idTokenClaim != nil {
+				tokenResp["id_token"] = signJWT(t, jose.RS256, priv, "reval-k1", "JWT", map[string]any{
+					"iss": idp.srv.URL, "sub": "carol", "aud": "davd",
+					"exp": time.Now().Add(5 * time.Minute).Unix(), "iat": time.Now().Unix(),
+					"groups": tc.idTokenClaim,
+				})
+			}
+			idp.mu.Lock()
+			idp.tokenResp, idp.userInfoResp = tokenResp, tc.userInfo
+			idp.mu.Unlock()
+
+			logger := slog.New(slog.DiscardHandler)
+			oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), logger)
+			if err := oidcSvc.Init(ctx); err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			st := openTestStore(t)
+			mk, _, err := auth.LoadOrCreateMasterKey(t.TempDir())
+			if err != nil {
+				t.Fatalf("LoadOrCreateMasterKey: %v", err)
+			}
+			u, err := st.EnsureUser(ctx, store.UserIdentity{Issuer: idp.srv.URL, Subject: "carol"})
+			if err != nil {
+				t.Fatalf("EnsureUser: %v", err)
+			}
+			encRT, err := mk.EncryptRefreshToken("rt-carol")
+			if err != nil {
+				t.Fatalf("EncryptRefreshToken: %v", err)
+			}
+			if err := st.UpdateUserIdentity(ctx, u.ID, []string{"dav-users"}, time.Now(), encRT); err != nil {
+				t.Fatalf("UpdateUserIdentity: %v", err)
+			}
+			u, _ = st.GetUser(ctx, u.ID)
+
+			revalidator := auth.NewRevalidator(auth.RevalidatorConfig{
+				OIDC: oidcSvc, Store: st, MasterKey: mk, ClientID: "davd", ClientSecret: "secret",
+				RequiredGroup: "dav-users", HTTPClient: idp.srv.Client(), Logger: logger,
+			})
+			err = revalidator.RevalidateUser(ctx, u)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("RevalidateUser err = %v, wantErr %v", err, tc.wantErr)
+			}
+			got, _ := st.GetUser(ctx, u.ID)
+			if got.Disabled != tc.wantDisabled {
+				t.Errorf("disabled = %v, want %v", got.Disabled, tc.wantDisabled)
+			}
+			if !slices.Equal(got.GroupsSnapshot, tc.wantGroups) {
+				t.Errorf("groups snapshot = %v, want %v", got.GroupsSnapshot, tc.wantGroups)
+			}
+		})
+	}
+}

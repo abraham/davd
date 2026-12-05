@@ -48,6 +48,9 @@ const (
 	flashLifetime = 5 * time.Minute
 	// maxPortalFormBytes caps POST form bodies submitted to the browser portal.
 	maxPortalFormBytes = 64 << 10 // 64 KiB
+	// maxLoginReturnBytes bounds the return path stored in the login state cookie so the
+	// encrypted cookie stays under the 4096-byte browser/securecookie limit.
+	maxLoginReturnBytes = 1600
 )
 
 var oidcBrowserScopes = []string{oidc.ScopeOpenID, "profile", "email", oidc.ScopeOfflineAccess}
@@ -283,7 +286,7 @@ func (p *PortalHandler) handleLogin(w http.ResponseWriter, r *http.Request) {
 	verifier := oauth2.GenerateVerifier()
 
 	returnTo := "/_/account"
-	if rt := r.URL.Query().Get("return"); isSafePortalReturn(rt) {
+	if rt := r.URL.Query().Get("return"); len(rt) <= maxLoginReturnBytes && isSafePortalReturn(rt) {
 		returnTo = rt
 	}
 
@@ -795,17 +798,13 @@ func (p *PortalHandler) handleVault(w http.ResponseWriter, r *http.Request) {
 	}
 	defer func() { _ = homeFS.Close() }()
 
-	fi, err := homeFS.Stat(r.Context(), name)
+	exists, err := hasVaultEntry(r.Context(), homeFS, name)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, storage.ErrSymlink) {
-			http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
-			return
-		}
-		p.logger.ErrorContext(r.Context(), "stat vault failed", "user_id", u.ID, "vault", name, "error", err)
+		p.logger.ErrorContext(r.Context(), "look up vault failed", "user_id", u.ID, "vault", name, "error", err)
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
-	if !fi.IsDir() {
+	if !exists {
 		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 		return
 	}
@@ -894,14 +893,14 @@ func (p *PortalHandler) handleMintVaultToken(w http.ResponseWriter, r *http.Requ
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
-	fi, statErr := homeFS.Stat(r.Context(), name)
+	exists, err := hasVaultEntry(r.Context(), homeFS, name)
 	_ = homeFS.Close()
-	if statErr != nil || !fi.IsDir() {
-		if statErr == nil || errors.Is(statErr, os.ErrNotExist) || errors.Is(statErr, storage.ErrSymlink) {
-			http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
-			return
-		}
+	if err != nil {
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		return
+	}
+	if !exists {
+		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 		return
 	}
 
@@ -949,61 +948,21 @@ func (p *PortalHandler) handleDeleteVault(w http.ResponseWriter, r *http.Request
 	}
 	defer func() { _ = homeFS.Close() }()
 
-	fi, err := homeFS.Stat(r.Context(), name)
+	exists, err := hasVaultEntry(r.Context(), homeFS, name)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, storage.ErrSymlink) {
-			http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
-			return
-		}
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
 	}
-	if !fi.IsDir() {
+	if !exists {
 		http.Error(w, http.StatusText(http.StatusNotFound), http.StatusNotFound)
 		return
 	}
 
-	tokens, err := p.store.ListUserAppTokens(r.Context(), sess.UserID)
+	revokedCount, err := p.revokeVaultAccess(r.Context(), sess.UserID, name)
 	if err != nil {
-		p.logger.ErrorContext(r.Context(), "list tokens before vault deletion failed", "user_id", sess.UserID, "vault", name, "error", err)
-		p.redirectToWithError(w, r, vaultHref(name), "Failed to delete vault")
-		return
-	}
-	// Outstanding authorization codes for this vault must not mint grants after deletion.
-	if err := p.store.DeleteOAuthCodesForScope(r.Context(), sess.UserID, "/home/"+name); err != nil {
-		p.logger.ErrorContext(r.Context(), "delete vault oauth codes failed", "user_id", sess.UserID, "vault", name, "error", err)
+		p.logger.ErrorContext(r.Context(), "revoke vault access failed", "user_id", sess.UserID, "vault", name, "error", err)
 		p.redirectToWithError(w, r, vaultHref(name), "Failed to revoke vault access")
 		return
-	}
-	revokedCount := 0
-	revokedGrants := make(map[string]bool)
-	for _, tok := range tokens {
-		if _, ok := tokenVaultSubPath(tok.PathPrefix, name); !ok {
-			continue
-		}
-		// Revoke OAuth grants by grant_id, which also catches successors from a concurrent refresh.
-		if tok.GrantID != "" {
-			if revokedGrants[tok.GrantID] {
-				continue
-			}
-			revokedGrants[tok.GrantID] = true
-			if err := p.revokeGrant(r.Context(), sess.UserID, tok.GrantID, "vault_delete"); err != nil {
-				p.logger.ErrorContext(r.Context(), "revoke vault grant failed", "user_id", sess.UserID, "vault", name, "grant_id", tok.GrantID, "error", err)
-				p.redirectToWithError(w, r, vaultHref(name), "Failed to revoke vault access")
-				return
-			}
-			revokedCount++
-			continue
-		}
-		if tok.RevokedAt != nil {
-			continue
-		}
-		if err := p.appPasswords.Revoke(r.Context(), tok.KeyID); err != nil {
-			p.logger.ErrorContext(r.Context(), "revoke vault token failed", "user_id", sess.UserID, "vault", name, "key_id", tok.KeyID, "error", err)
-			p.redirectToWithError(w, r, vaultHref(name), "Failed to revoke vault app passwords")
-			return
-		}
-		revokedCount++
 	}
 
 	var removeFS storage.UserFS = homeFS
@@ -1016,13 +975,33 @@ func (p *PortalHandler) handleDeleteVault(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// A mint or code exchange that confirmed the vault existed before it was removed may have
+	// committed after the first sweep; sweep again now that the vault can no longer be found.
+	lateCount, err := p.revokeVaultAccess(r.Context(), sess.UserID, name)
+	if err != nil {
+		p.logger.ErrorContext(r.Context(), "revoke vault access after deletion failed", "user_id", sess.UserID, "vault", name, "error", err)
+		p.redirectToWithError(w, r, "/_/account", "The vault was deleted, but revoking its access failed. Delete any remaining app passwords for it.")
+		return
+	}
+
 	audit.Log(r.Context(), p.logger, audit.EventVaultDeleted,
 		"user_id", sess.UserID,
 		"vault", name,
-		"tokens_revoked", revokedCount,
+		"tokens_revoked", revokedCount+lateCount,
 	)
 
 	http.Redirect(w, r, "/_/account", http.StatusSeeOther)
+}
+
+// revokeVaultAccess discards the vault's outstanding authorization codes and revokes every
+// credential of userID scoped to it (§2.5, §5.1), returning how many tokens were revoked.
+func (p *PortalHandler) revokeVaultAccess(ctx context.Context, userID, vault string) (int, error) {
+	keys, err := p.store.RevokeVaultAccess(ctx, userID, "/home/"+vault, p.now().UTC())
+	if err != nil {
+		return 0, err
+	}
+	p.appPasswords.InvalidateTokens(keys)
+	return len(keys), nil
 }
 
 func (p *PortalHandler) handleMintToken(w http.ResponseWriter, r *http.Request) {
@@ -1177,14 +1156,23 @@ func (p *PortalHandler) vaultExists(ctx context.Context, userID, name string) (b
 		return false, err
 	}
 	defer func() { _ = homeFS.Close() }()
-	fi, err := homeFS.Stat(ctx, name)
+	return hasVaultEntry(ctx, homeFS, name)
+}
+
+// hasVaultEntry reports whether the home contains a directory entry named exactly name.
+// Stat alone is not enough: on case- or normalization-insensitive filesystems it also finds
+// differently spelled names, while credentials bind to the exact path_prefix string (§5.1).
+func hasVaultEntry(ctx context.Context, homeFS *storage.LocalFS, name string) (bool, error) {
+	dir, err := homeFS.OpenRead(ctx, ".")
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, storage.ErrSymlink) {
-			return false, nil
-		}
 		return false, err
 	}
-	return fi.IsDir(), nil
+	entries, err := dir.ReadDir(-1)
+	_ = dir.Close()
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(entries, func(e os.DirEntry) bool { return e.IsDir() && e.Name() == name }), nil
 }
 
 func (p *PortalHandler) handleRevokeToken(w http.ResponseWriter, r *http.Request) {
@@ -1504,6 +1492,11 @@ func buildGrantRows(tokens []*store.AppToken, vault string, now time.Time) []ui.
 		if tok.CreatedAt.Before(a.granted) {
 			a.granted = tok.CreatedAt
 		}
+		// Access tokens may be narrowed to read-only on refresh; the grant itself is writable
+		// if any of its tokens is.
+		if !tok.ReadOnly {
+			a.row.ReadOnly = false
+		}
 		if tok.LastUsedAt != nil && (a.lastUsed == nil || tok.LastUsedAt.After(*a.lastUsed)) {
 			a.lastUsed = tok.LastUsedAt
 		}
@@ -1647,8 +1640,8 @@ func (p *PortalHandler) fetchCallbackUserInfo(ctx context.Context, accessToken, 
 	if err := json.Unmarshal(body, &uiResp); err != nil {
 		return nil, "", "", err
 	}
-	if uiResp.Subject != "" && uiResp.Subject != expectedSub {
-		return nil, "", "", errors.New("userinfo sub mismatch")
+	if uiResp.Subject != expectedSub {
+		return nil, "", "", errors.New("userinfo sub missing or mismatched")
 	}
 	return uiResp.Groups, firstNonEmpty(uiResp.Name, uiResp.PreferredUsername, uiResp.Email), uiResp.Email, nil
 }

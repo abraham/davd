@@ -36,6 +36,7 @@ type mockOIDCProvider struct {
 	mu            sync.RWMutex
 	keys          []jose.JSONWebKey
 	userInfoResp  map[string]any
+	tokenResp     map[string]any
 	jwksFetches   atomic.Int64
 	userInfoCalls atomic.Int64
 	badJWKSURL    string
@@ -72,6 +73,14 @@ func newMockOIDCProvider(tb testing.TB) *mockOIDCProvider {
 		m.userInfoCalls.Add(1)
 		m.mu.RLock()
 		resp := m.userInfoResp
+		m.mu.RUnlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(resp)
+	})
+
+	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
+		m.mu.RLock()
+		resp := m.tokenResp
 		m.mu.RUnlock()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)

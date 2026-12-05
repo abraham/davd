@@ -74,6 +74,11 @@ type authorizeError struct {
 
 func (e *authorizeError) Error() string { return e.code + ": " + e.description }
 
+// authorizeReturnPath is the step-up login return target that replays an authorization request.
+func authorizeReturnPath(params url.Values) string {
+	return "/_/oauth/authorize?" + params.Encode()
+}
+
 func pageError(desc string) *authorizeError {
 	return &authorizeError{code: "invalid_request", description: desc}
 }
@@ -117,6 +122,9 @@ func (p *PortalHandler) parseAuthorizeRequest(ctx context.Context, vals url.Valu
 			}
 			return req, redirectError("invalid_request", "duplicate "+k+" parameter")
 		}
+	}
+	if len(authorizeReturnPath(req.params)) > maxLoginReturnBytes {
+		return req, redirectError("invalid_request", "the authorization request is too large")
 	}
 	if req.state == "" {
 		return req, redirectError("invalid_request", "state is required (at most 512 bytes)")
@@ -308,8 +316,7 @@ func (p *PortalHandler) handleOAuthAuthorize(w http.ResponseWriter, r *http.Requ
 	sess, ok := p.currentSession(r)
 	if !ok || !sessionIsFresh(sess, now) {
 		// Step-up via GET so the cross-origin IdP redirect is not a form submission (§4.3).
-		returnTo := "/_/oauth/authorize?" + req.params.Encode()
-		http.Redirect(w, r, "/_/login?stepup=1&return="+url.QueryEscape(returnTo), http.StatusFound)
+		http.Redirect(w, r, "/_/login?stepup=1&return="+url.QueryEscape(authorizeReturnPath(req.params)), http.StatusFound)
 		return
 	}
 	u, ok := p.requireActiveUser(w, r, sess)
@@ -399,7 +406,7 @@ func (p *PortalHandler) handleOAuthAuthorizeDecision(w http.ResponseWriter, r *h
 	if !ok || !sessionIsFresh(sess, now) {
 		p.renderOAuthError(w, r, http.StatusUnauthorized, ui.OAuthErrorData{
 			Message:    "Your sign-in is no longer fresh. Confirm your login to continue.",
-			ActionHref: "/_/login?stepup=1&return=" + url.QueryEscape("/_/oauth/authorize?"+req.params.Encode()),
+			ActionHref: "/_/login?stepup=1&return=" + url.QueryEscape(authorizeReturnPath(req.params)),
 			ActionText: "Confirm login",
 		})
 		return
@@ -692,13 +699,19 @@ func (p *PortalHandler) exchangeRefreshToken(ctx context.Context, client *store.
 	if old.ClientID != client.ClientID || old.RevokedAt != nil || now.After(old.ExpiresAt) {
 		return nil, invalidGrant("refresh_token is revoked, expired, or was issued to a different client")
 	}
+	// dav:write implies dav:read, so a refresh may narrow a write grant to read-only access
+	// tokens (RFC 6749 §6). The rotated refresh token keeps the original grant's scope.
+	accessReadOnly := old.ReadOnly
 	if raw := form.Get("scope"); raw != "" {
-		granted := strings.Fields(grantedScope(old.ReadOnly, true))
-		for s := range strings.FieldsSeq(raw) {
-			if !slices.Contains(granted, s) {
-				return nil, &oauthTokenError{code: "invalid_scope", desc: "scope exceeds the original grant"}
-			}
+		allowed := []string{ScopeDAVRead, ScopeOfflineAccess}
+		if !old.ReadOnly {
+			allowed = append(allowed, ScopeDAVWrite)
 		}
+		write, _, ok := parseScope(raw)
+		if !ok || slices.ContainsFunc(strings.Fields(raw), func(s string) bool { return !slices.Contains(allowed, s) }) {
+			return nil, &oauthTokenError{code: "invalid_scope", desc: "scope must name exactly one of dav:read or dav:write within the original grant"}
+		}
+		accessReadOnly = !write
 	}
 	if raw, ok := form["resource"]; ok {
 		vault, err := parseResource(p.publicURL, raw[0])
@@ -731,6 +744,7 @@ func (p *PortalHandler) exchangeRefreshToken(ctx context.Context, client *store.
 	if err != nil {
 		return nil, &oauthTokenError{internal: err}
 	}
+	accessTok.ReadOnly = accessReadOnly
 	revoked, err := p.store.RotateRefreshToken(ctx, old.KeyID, now, OAuthRefreshRetryGrace, accessTok, refreshTok)
 	p.appPasswords.InvalidateTokens(revoked)
 	if errors.Is(err, store.ErrRefreshTokenReused) {

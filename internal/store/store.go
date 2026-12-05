@@ -148,8 +148,10 @@ type Store interface {
 	// in the same transaction, so a concurrent replay can never miss them. A code that was
 	// already redeemed is returned together with ErrCodeRedeemed and nothing is inserted.
 	RedeemOAuthCode(ctx context.Context, codeHash []byte, now time.Time, tokens ...*AppToken) (*OAuthCode, error)
-	// DeleteOAuthCodesForScope removes a user's outstanding codes for pathPrefix (vault deletion).
-	DeleteOAuthCodesForScope(ctx context.Context, userID, pathPrefix string) error
+	// RevokeVaultAccess deletes userID's outstanding authorization codes for vaultPrefix
+	// (/home/<vault>) and revokes every credential of userID scoped to vaultPrefix or below
+	// (app passwords and OAuth tokens) in one transaction, returning the revoked key IDs.
+	RevokeVaultAccess(ctx context.Context, userID, vaultPrefix string, revokedAt time.Time) ([]string, error)
 	// CreateOAuthTokens inserts the tokens of a new grant atomically and records client use.
 	CreateOAuthTokens(ctx context.Context, tokens ...*AppToken) error
 	// OAuthGrantStartedAt returns when the grant's first token was issued.

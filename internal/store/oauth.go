@@ -128,12 +128,30 @@ func (s *SQLiteStore) GetOAuthCode(ctx context.Context, codeHash []byte) (*OAuth
 	return getOAuthCode(ctx, s.writer, codeHash)
 }
 
-// DeleteOAuthCodesForScope removes a user's codes for pathPrefix so they cannot be exchanged.
-func (s *SQLiteStore) DeleteOAuthCodesForScope(ctx context.Context, userID, pathPrefix string) error {
-	if _, err := s.writer.ExecContext(ctx, `DELETE FROM oauth_codes WHERE user_id = ? AND path_prefix = ?`, userID, pathPrefix); err != nil {
-		return fmt.Errorf("delete oauth codes: %w", err)
+// RevokeVaultAccess deletes a user's codes for vaultPrefix and revokes every credential of
+// that user scoped to vaultPrefix or a path below it, atomically. Grant families share one
+// path_prefix, so whole OAuth grants (including concurrently rotated tokens) are covered.
+func (s *SQLiteStore) RevokeVaultAccess(ctx context.Context, userID, vaultPrefix string, revokedAt time.Time) ([]string, error) {
+	if userID == "" || vaultPrefix == "" {
+		return nil, fmt.Errorf("%w: user_id and vault prefix are required", ErrInvalidInput)
 	}
-	return nil
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin revoke vault access: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM oauth_codes WHERE user_id = ? AND path_prefix = ?`, userID, vaultPrefix); err != nil {
+		return nil, fmt.Errorf("delete vault oauth codes: %w", err)
+	}
+	keys, err := revokeTokens(ctx, tx, revokeByVault, revokedAt.UTC().Unix(), userID, vaultPrefix, vaultPrefix+"/", vaultPrefix+"0")
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit revoke vault access: %w", err)
+	}
+	return keys, nil
 }
 
 // RedeemOAuthCode atomically burns an authorization code and inserts the grant's tokens.
@@ -262,7 +280,7 @@ func (s *SQLiteStore) RotateRefreshToken(ctx context.Context, oldKeyID string, n
 		}
 		withinGrace := now.Sub(time.Unix(usedAt.Int64, 0)) <= grace
 		if !withinGrace || successorRefreshes != 1 || usedSuccessors != 0 {
-			revoked, err = revokeTokens(ctx, tx, revokeByGrant, grantID, nowUnix)
+			revoked, err = revokeTokens(ctx, tx, revokeByGrant, nowUnix, grantID)
 			if err != nil {
 				return nil, err
 			}
@@ -272,7 +290,7 @@ func (s *SQLiteStore) RotateRefreshToken(ctx context.Context, oldKeyID string, n
 			return revoked, ErrRefreshTokenReused
 		}
 		// Retry grace: the client never received the first rotation's tokens.
-		revoked, err = revokeTokens(ctx, tx, revokeByParent, oldKeyID, nowUnix)
+		revoked, err = revokeTokens(ctx, tx, revokeByParent, nowUnix, oldKeyID)
 		if err != nil {
 			return nil, err
 		}
@@ -302,7 +320,7 @@ func (s *SQLiteStore) RevokeOAuthGrant(ctx context.Context, grantID string, revo
 		return nil, fmt.Errorf("begin revoke oauth grant: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	revoked, err := revokeTokens(ctx, tx, revokeByGrant, grantID, revokedAt.UTC().Unix())
+	revoked, err := revokeTokens(ctx, tx, revokeByGrant, revokedAt.UTC().Unix(), grantID)
 	if err != nil {
 		return nil, err
 	}
@@ -315,11 +333,16 @@ func (s *SQLiteStore) RevokeOAuthGrant(ctx context.Context, grantID string, revo
 const (
 	revokeByGrant  = `UPDATE app_tokens SET revoked_at = ? WHERE grant_id = ? AND revoked_at IS NULL RETURNING key_id`
 	revokeByParent = `UPDATE app_tokens SET revoked_at = ? WHERE parent_key_id = ? AND revoked_at IS NULL RETURNING key_id`
+	// Paths below a vault are exactly those in [prefix+"/", prefix+"0"), since '0' follows '/'.
+	revokeByVault = `UPDATE app_tokens SET revoked_at = ?
+		WHERE user_id = ? AND revoked_at IS NULL
+		  AND (path_prefix = ? OR (path_prefix >= ? AND path_prefix < ?))
+		RETURNING key_id`
 )
 
 // revokeTokens runs one of the revokeBy* statements and returns the revoked key IDs.
-func revokeTokens(ctx context.Context, tx *sql.Tx, query string, arg any, revokedAt int64) ([]string, error) {
-	rows, err := tx.QueryContext(ctx, query, revokedAt, arg)
+func revokeTokens(ctx context.Context, tx *sql.Tx, query string, revokedAt int64, args ...any) ([]string, error) {
+	rows, err := tx.QueryContext(ctx, query, append([]any{revokedAt}, args...)...)
 	if err != nil {
 		return nil, fmt.Errorf("revoke tokens: %w", err)
 	}

@@ -890,6 +890,66 @@ func TestPropfindReportsLockDiscovery(t *testing.T) {
 	}
 }
 
+func TestUntaggedIfListsConfirmOnlyLockedTargets(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupDAVEnv(t)
+
+	lockBody := `<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+</D:lockinfo>`
+	req := func(user, method, target, body string, extra ...string) int {
+		t.Helper()
+		hdrs := map[string]string{"X-Test-User": user, "X-Test-Share": "team"}
+		for i := 0; i+1 < len(extra); i += 2 {
+			hdrs[extra[i]] = extra[i+1]
+		}
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		return doReq(h, method, target, rd, hdrs).Code
+	}
+	lock := func(user, target string) string {
+		t.Helper()
+		rec := doReq(h, "LOCK", target, strings.NewReader(lockBody), map[string]string{
+			"X-Test-User": user, "X-Test-Share": "team", "Depth": "0",
+		})
+		if rec.Code != http.StatusOK && rec.Code != http.StatusCreated {
+			t.Fatalf("%s LOCK %s = %d", user, target, rec.Code)
+		}
+		return rec.Header().Get("Lock-Token")
+	}
+	mustCode := func(got, want int, what string) {
+		t.Helper()
+		if got != want {
+			t.Errorf("%s = %d, want %d", what, got, want)
+		}
+	}
+
+	// MOVE of a locked source to an unlocked destination needs only the source token.
+	src := lock("alice", "/dav/shared/team/src.txt")
+	mustCode(req("alice", "MOVE", "/dav/shared/team/src.txt", "", "Destination", "/dav/shared/team/dst.txt", "If", "("+src+")"), http.StatusCreated, "MOVE with source token only")
+
+	// Both tokens in one untagged list still work when both ends are locked.
+	a := lock("alice", "/dav/shared/team/a.txt")
+	b := lock("alice", "/dav/shared/team/b.txt")
+	mustCode(req("alice", "MOVE", "/dav/shared/team/a.txt", "", "Destination", "/dav/shared/team/b.txt", "If", "("+a+" "+b+")"), http.StatusNoContent, "MOVE with both tokens in one list")
+
+	// COPY onto a locked destination with an untagged destination token.
+	mustCode(req("alice", http.MethodPut, "/dav/shared/team/c.txt", "c"), http.StatusCreated, "PUT c.txt")
+	mustCode(req("alice", "COPY", "/dav/shared/team/c.txt", "", "Destination", "/dav/shared/team/b.txt", "If", "("+b+")"), http.StatusNoContent, "COPY onto locked destination")
+
+	// Untagged tokens that cover neither target still fail the If header.
+	mustCode(req("alice", http.MethodPut, "/dav/shared/team/c.txt", "x", "If", "("+b+")"), http.StatusPreconditionFailed, "PUT with unrelated token")
+
+	// Another principal's lock is still enforced on the target the token does not cover.
+	bob := lock("bob", "/dav/shared/team/bob.txt")
+	mustCode(req("bob", "MOVE", "/dav/shared/team/bob.txt", "", "Destination", "/dav/shared/team/b.txt", "If", "("+bob+")"), http.StatusLocked, "Bob MOVE onto Alice's locked file")
+	mustCode(req("bob", http.MethodPut, "/dav/shared/team/b.txt", "x", "If", "("+b+")"), http.StatusPreconditionFailed, "Bob PUT with Alice's token")
+}
+
 type sendfileSpyRecorder struct {
 	*httptest.ResponseRecorder
 	sawOSFileInReadFrom bool

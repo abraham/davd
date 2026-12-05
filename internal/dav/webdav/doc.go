@@ -70,4 +70,9 @@
 //  13. MKCOL body rejection (webdav.go, davd_ext.go): any request body, including
 //     a chunked body of unknown length, returns 415 (RFC 4918 §9.3). Upstream
 //     checked only Content-Length > 0.
+//  14. Untagged If-list confirmation (webdav.go, davd_ext.go): untagged lists are
+//     evaluated against src, dst, or both, and then each target is confirmed
+//     separately (a submitted token if one covers it, otherwise a temporary lock).
+//     Upstream required a submitted token covering every target, so a MOVE of a
+//     locked source to an unlocked destination failed with 412.
 package webdav

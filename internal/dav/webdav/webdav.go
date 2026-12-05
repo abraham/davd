@@ -235,24 +235,14 @@ func (h *Handler) confirmTargetLocks(r *http.Request, src, dst string, scope loc
 		}
 
 		if hasPositiveToken {
-			if l.resourceTag != "" {
-				// A tagged list only proves the If header true for the tagged resource;
-				// it must never stand in for lock confirmation on src/dst.
-				release, status, err := h.confirmTaggedList(lsrc, src, dst, scope, l.conditions, ih.submittedTokens())
-				if errors.Is(err, ErrConfirmationFailed) {
-					continue
-				}
-				if err != nil {
-					return nil, status, err
-				}
-				return release, 0, nil
-			}
-			release, err = h.LockSystem.Confirm(time.Now(), lsrc, dst, l.conditions...)
-			if err == ErrConfirmationFailed {
+			// A matching list only proves the If header true; it must never stand in
+			// for lock confirmation on src/dst, which confirmIfList does separately.
+			release, status, err := h.confirmIfList(l.resourceTag != "", lsrc, src, dst, scope, l.conditions, ih.submittedTokens())
+			if errors.Is(err, ErrConfirmationFailed) {
 				continue
 			}
 			if err != nil {
-				return nil, http.StatusInternalServerError, err
+				return nil, status, err
 			}
 			return release, 0, nil
 		}

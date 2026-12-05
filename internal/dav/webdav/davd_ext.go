@@ -576,20 +576,37 @@ func (ih ifHeader) submittedTokens() []string {
 	return tokens
 }
 
-// confirmTaggedList evaluates a tagged If list against its own resource and, when it
-// matches, separately confirms the request's real targets (RFC 4918 §7, §10.4). It
-// returns ErrConfirmationFailed only when the list itself does not match, so the
-// caller can try the next list; any other error is final.
-func (h *Handler) confirmTaggedList(tagged, src, dst string, scope lockScope, conds []Condition, submitted []string) (func(), int, error) {
+// confirmIfList evaluates an If list's token conditions and, when it matches,
+// separately confirms the request's real targets (RFC 4918 §7, §10.4). A tagged
+// list is evaluated against its tagged resource. An untagged list applies to the
+// request: it matches when its tokens cover src, dst, or src and dst together, so
+// a source token alone suffices for a MOVE to an unlocked destination. It returns
+// ErrConfirmationFailed only when the list itself does not match, so the caller
+// can try the next list; any other error is final.
+func (h *Handler) confirmIfList(tagged bool, listResource, src, dst string, scope lockScope, conds []Condition, submitted []string) (func(), int, error) {
 	now := time.Now()
-	probe, err := h.LockSystem.Confirm(now, tagged, "", conds...)
-	if err != nil {
-		if errors.Is(err, ErrConfirmationFailed) {
-			return nil, 0, err
-		}
-		return nil, http.StatusInternalServerError, err
+	candidates := [][2]string{{listResource, ""}}
+	if !tagged {
+		candidates = [][2]string{{src, dst}, {src, ""}, {dst, ""}}
 	}
-	probe()
+	matched := false
+	for _, c := range candidates {
+		if c[0] == "" && c[1] == "" {
+			continue
+		}
+		probe, err := h.LockSystem.Confirm(now, c[0], c[1], conds...)
+		if err == nil {
+			probe()
+			matched = true
+			break
+		}
+		if !errors.Is(err, ErrConfirmationFailed) {
+			return nil, http.StatusInternalServerError, err
+		}
+	}
+	if !matched {
+		return nil, 0, ErrConfirmationFailed
+	}
 	return h.confirmSubmittedLocks(now, src, dst, scope, submitted)
 }
 

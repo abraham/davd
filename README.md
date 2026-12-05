@@ -48,7 +48,7 @@ Configure your OIDC client with redirect URI `https://<your-public-url>/_/callba
 
 ## Connecting Clients
 
-Sign in at `https://<your-public-url>/_/account` to mint a scoped App Password (30, 90, or 365 days; optional read-only and folder prefix) and connect to `https://<your-public-url>/dav/home/` (or `/dav/` to browse both `home/` and `shared/`). The portal displays copy-paste snippets for macOS Finder, Windows Explorer, Linux, and `rclone`.
+Sign in at `https://<your-public-url>/_/account` to create vaults, mint scoped App Passwords (30, 90, or 365 days; optional read-only), and copy connection snippets for macOS Finder, Windows Explorer, Linux, and `rclone`. See [docs/AUTH.md](./docs/AUTH.md) for the full authentication specification, including the planned vault-scoped OAuth 2.0 flow for apps.
 
 ## CLI & Operations
 

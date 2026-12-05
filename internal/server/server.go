@@ -198,6 +198,11 @@ func New(cfg *config.Config, logger *slog.Logger, opts ...Option) *Server {
 			if ipLimiter != nil {
 				r.Use(ipLimiter)
 			}
+			redirectRoot := func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, "/_/account", http.StatusFound)
+			}
+			r.Get("/", redirectRoot)
+			r.Head("/", redirectRoot)
 			r.Mount("/_", s.accountHandler)
 		})
 	}

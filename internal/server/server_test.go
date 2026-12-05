@@ -535,3 +535,56 @@ func TestRouterPassesAllWebDAVMethodsToMount(t *testing.T) {
 		}
 	}
 }
+
+func TestRootRedirectsToAccountPortal(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
+	logger := slog.New(slog.DiscardHandler)
+
+	srv := server.New(cfg, logger,
+		server.WithAccountHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		})),
+	)
+
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		req := httptest.NewRequest(method, "/", nil)
+		req.RemoteAddr = "127.0.0.1:12345"
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/_/account" {
+			t.Errorf("%s / = (%d, %q), want (302, /_/account)", method, rec.Code, rec.Header().Get("Location"))
+		}
+	}
+
+	// Plaintext requests are still rejected by RequireHTTPS.
+	plainReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	plainReq.RemoteAddr = "127.0.0.1:12345"
+	plainRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(plainRec, plainReq)
+	if plainRec.Code != http.StatusForbidden {
+		t.Errorf("plaintext GET / = %d, want 403", plainRec.Code)
+	}
+
+	// Non-GET/HEAD methods are not redirected.
+	propReq := httptest.NewRequest("PROPFIND", "/", nil)
+	propReq.RemoteAddr = "127.0.0.1:12345"
+	propReq.Header.Set("X-Forwarded-Proto", "https")
+	propRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(propRec, propReq)
+	if propRec.Code != http.StatusMethodNotAllowed {
+		t.Errorf("PROPFIND / = %d, want 405", propRec.Code)
+	}
+
+	// Without an account handler mounted, root is 404.
+	noPortalSrv := server.New(cfg, logger)
+	noPortalReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	noPortalReq.RemoteAddr = "127.0.0.1:12345"
+	noPortalReq.Header.Set("X-Forwarded-Proto", "https")
+	noPortalRec := httptest.NewRecorder()
+	noPortalSrv.Handler().ServeHTTP(noPortalRec, noPortalReq)
+	if noPortalRec.Code != http.StatusNotFound {
+		t.Errorf("GET / without account handler = %d, want 404", noPortalRec.Code)
+	}
+}

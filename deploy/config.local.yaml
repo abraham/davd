@@ -1,0 +1,17 @@
+# Local development config (see .vscode/launch.json). Paths are relative to the
+# repository root. Caddy (deploy/Caddyfile.local) terminates TLS on
+# https://localhost:8443 -> davd on 127.0.0.1:8080 and
+# https://localhost:8444 -> the mock IdP (cmd/davd-devidp) on 127.0.0.1:8081.
+public_url: https://localhost:8443
+listen: 127.0.0.1:8080
+data_dir: .devdata/data
+trusted_proxies:
+  - 127.0.0.1/32
+# The davdtest build never contacts the issuer; the davddev build signs in
+# through davd-devidp.
+oidc:
+  issuer: https://localhost:8444
+  client_id: davd-dev
+  client_secret_file: deploy/oidc-secret.dev
+log_level: debug
+log_format: text

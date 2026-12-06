@@ -10,7 +10,7 @@ This document specifies `davd`'s testing philosophy, CI quality gates, build-tag
 
 | Layer | Mechanism | Status |
 | --- | --- | --- |
-| **Static analysis & supply-chain** | `gh actions-lock --verify`, `gofmt`, `go mod tidy -diff`/`go mod verify`, `go vet` (default + `davdtest`), `golangci-lint` v2, `govulncheck` | Implemented |
+| **Static analysis & supply-chain** | `gh actions-lock --verify`, `gofmt`, `go mod tidy -diff`/`go mod verify`, `go vet` (default + `davdtest` + `davddev`), `golangci-lint` v2, `govulncheck` | Implemented |
 | **Unit & race suite** | `go test -race -shuffle=on -count=1 ./...` + `-tags davdtest ./cmd/davd/...` on amd64 and native arm64, with `goleak` | Implemented |
 | **Linux syscall assertions** | `strace -f -c` verifying zero-copy `sendfile` and batched `PROPFIND` (`DAVD_REQUIRE_STRACE=1`) | Implemented |
 | **Performance & memory flatness** | 10k-entry `PROPFIND` latency & peak-heap test, concurrent streaming heap check (asserted in the non-race `perf` job), Go benchmarks compared with `benchstat` | Implemented (`benchstat` comparison is a manual PR step) |
@@ -40,7 +40,7 @@ Every pull request, push to `main`, and merge-group run executes six parallel jo
 
 ```text
 push / PR / merge_group
-  ├── lint        (actions-lock, gofmt, go mod tidy/verify, go vet, golangci-lint v2 [default + davdtest], govulncheck)
+  ├── lint        (actions-lock, gofmt, go mod tidy/verify, go vet, golangci-lint v2 [default + davdtest + davddev], govulncheck)
   ├── test        (strace install, go test -race -shuffle=on, davdtest tests, static amd64/arm64 build + stub-absence check)
   ├── test-arm64  (same race/shuffle suite on a native ubuntu-24.04-arm runner)
   ├── perf        (non-race timing & heap assertions, §4.2)
@@ -63,7 +63,7 @@ Supported test platforms: Linux (`ubuntu-latest` amd64 and `ubuntu-24.04-arm` ar
   - Security & resource lifecycle: `gosec`, `bidichk`, `bodyclose`, `noctx`, `containedctx`, `fatcontext`, `sqlclosecheck`, `rowserrcheck`.
   - Quality, logging & testing hygiene: `gocritic`, `revive`, `misspell`, `predeclared`, `sloglint`, `loggercheck`, `nolintlint` (`require-explanation`, `require-specific`), `thelper`, `usetesting`, `modernize`, `intrange`, `usestdlibvars`.
   - Excluded from linting/formatting: `.agents/` and vendored `internal/dav/webdav/` (which preserves upstream style to keep diffs minimal).
-  - Run twice: once for the default production build and once with `--build-tags=davdtest ./cmd/davd/...`.
+  - Run three times: once for the default production build, once with `--build-tags=davdtest ./cmd/davd/...`, and once with `--build-tags=davddev ./cmd/davd/...`.
 - **Vulnerability scanning**: `govulncheck ./...` runs against the pinned `go.mod` toolchain; vendored `internal/dav/webdav/` is covered separately by `.github/workflows/upstream-webdav-diff.yml` (see [WEBDAV.md](./WEBDAV.md) §8.1).
 - **Module hygiene**: `go mod tidy -diff` and `go mod verify` fail the job if `go.mod`/`go.sum` are untidy or module contents do not match `go.sum`.
 - **Test-file lint exclusions**: `errcheck`, `gosec`, `noctx`, and `bodyclose` are disabled for `_test.go`. The cleanup and leak rules in §8.1 are therefore enforced by review and `goleak`, not by the linter.
@@ -81,22 +81,24 @@ scripts/check-no-davdtest.sh /tmp/davd /tmp/davd-arm64
 ```
 
 - **Native arm64 tests (`test-arm64`)**: The same two `go test` invocations (with `strace` required) run on a native `ubuntu-24.04-arm` runner, so xattr, `sendfile`, and atomics behavior is tested on both shipped architectures.
-- **Stub-absence check**: `scripts/check-no-davdtest.sh` fails if a binary's recorded build settings (`go version -m`) carry the `davdtest` tag or the binary contains the stub marker `davdtest_basic`. The build-info check catches the tag even if the stub's strings change; the marker grep is a belt-and-braces check. The same script runs on the release artifacts (§3).
+- **Stub-absence check**: `scripts/check-no-davdtest.sh` fails if a binary's recorded build settings (`go version -m`) carry the `davdtest` or `davddev` tag, or the binary contains the stub marker `davdtest_basic` or the dev extra-CA marker `davddev_extra_ca`. The build-info check catches the tag even if the stub's strings change; the marker grep is a belt-and-braces check. The same script runs on the release artifacts (§3).
 
 ---
 
-## 3. Build-Tag Isolation (`davdtest`)
+## 3. Build-Tag Isolation (`davdtest`, `davddev`)
 
 To allow `litmus` and local reverse-proxy integration tests to run without an external OIDC provider, `cmd/davd/` splits runtime wiring across two mutually exclusive files:
 
 | File | Build Tag | Auth Behavior | Allowed In |
 | --- | --- | --- | --- |
 | `cmd/davd/dav_prod.go` | `//go:build !davdtest` | Full OIDC portal, OAuth broker, App Passwords, revalidator, quotas, metrics | Production binaries, Docker releases, default `go build`/`go test` |
-| `cmd/davd/dav_dev.go` | `//go:build davdtest` | Stub HTTP Basic Auth (`username == password`, non-empty); logs loud `WARN` on startup | `deploy/docker-compose.dev.yml`, `litmus` CI job, `davdtest` unit tests |
+| `cmd/davd/dav_dev.go` | `//go:build davdtest` | Stub HTTP Basic Auth (`username == password`, non-empty); logs loud `WARN` on startup | `deploy/docker-compose.dev.yml`, `litmus` CI job, `davdtest` unit tests, the VS Code **davd dev server (davdtest)** configuration |
+| `cmd/davd/outbound_davddev.go` | `//go:build davddev && !davdtest` | Full production auth; additionally trusts the PEM roots in `DAVD_DEV_EXTRA_CA_FILE` for OIDC requests (logs a loud `WARN`) so the local Caddy CA works without touching the OS trust store | The VS Code **davd dev server (portal)** configuration, with the mock IdP `cmd/davd-devidp` |
 
-Rules for `davdtest`:
+Rules for `davdtest` and `davddev`:
 - MUST still run behind `RequireHTTPS`, `TrustedProxy`, `os.Root` confinement, vault-root lifecycle protection, and full WebDAV hardening (it replaces only credential verification).
-- `Dockerfile` defaults to `ARG BUILD_TAGS=""`; `.github/workflows/release.yml` MUST NEVER pass `BUILD_TAGS=davdtest`.
+- `Dockerfile` defaults to `ARG BUILD_TAGS=""`; `.github/workflows/release.yml` MUST NEVER pass `BUILD_TAGS=davdtest` or `davddev`.
+- `cmd/davd-devidp` (package `internal/devidp`) is a mock OIDC provider that signs in any identity without a password. It is never built into images or releases and refuses non-loopback listen addresses.
 - **Shipped-binary guard**: Because release images are built through the `Dockerfile` (not the CI `go build`), `release.yml` first builds every platform to a local directory, runs `scripts/check-no-davdtest.sh` on each platform's `/davd`, and only then builds and pushes. The push reuses the builder cache, so the published layers contain the verified binaries. A Dockerfile-internal check alone is insufficient because the dev stack intentionally builds with `BUILD_TAGS=davdtest`.
 
 ---

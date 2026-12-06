@@ -41,6 +41,7 @@ jobs:
         run: |
           go vet ./...
           go vet -tags davdtest ./...
+          go vet -tags davddev ./...
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@v9.3.0
         with:
@@ -50,6 +51,11 @@ jobs:
         with:
           version: v2.15.0
           args: --build-tags=davdtest ./cmd/davd/...
+      - name: Run golangci-lint (davddev)
+        uses: golangci/golangci-lint-action@v9.3.0
+        with:
+          version: v2.15.0
+          args: --build-tags=davddev ./cmd/davd/...
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 
@@ -76,7 +82,7 @@ jobs:
         run: |
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/davd ./cmd/davd
           GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/davd-arm64 ./cmd/davd
-      - name: Verify release builds exclude the davdtest stub
+      - name: Verify release builds exclude davdtest/davddev code
         run: scripts/check-no-davdtest.sh /tmp/davd /tmp/davd-arm64
 
   test-arm64:

@@ -140,12 +140,15 @@ func Middleware(publicURL *url.URL, creds CredentialAuthenticator, logger *slog.
 				}
 			}
 
-			if name := limiter.Check(clientIP, keyID); name != "" {
+			rateLimited := func(name string) {
 				server.SetRateLimited(r.Context(), name)
 				if method != "" {
 					recordAuth(method, "rate_limited")
 				}
 				writeTooManyRequests(w)
+			}
+			if name := limiter.Check(clientIP, ""); name != "" {
+				rateLimited(name)
 				return
 			}
 
@@ -169,6 +172,13 @@ func Middleware(publicURL *url.URL, creds CredentialAuthenticator, logger *slog.
 					)
 					writeUnauthorized(w, r, isBearer)
 				default:
+					// The key_id limit is checked only after a wrong secret: a 256-bit secret
+					// cannot be brute-forced, so failures sent by someone who merely knows the
+					// non-secret key_id must never lock out the valid credential.
+					if name := limiter.Check("", keyID); name != "" {
+						rateLimited(name)
+						return
+					}
 					if limiter != nil {
 						limiter.RecordFailure(clientIP, keyID)
 					}

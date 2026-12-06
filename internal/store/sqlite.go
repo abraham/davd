@@ -670,6 +670,21 @@ func (s *SQLiteStore) RevokeAllUserAppTokens(ctx context.Context, userID string,
 	return nil
 }
 
+// UpdateAppTokenSecretHash replaces keyID's digest with newHash only while it still equals
+// oldHash, so concurrent re-keying of the same credential is a harmless no-op.
+func (s *SQLiteStore) UpdateAppTokenSecretHash(ctx context.Context, keyID string, oldHash, newHash []byte) error {
+	if len(newHash) == 0 {
+		return fmt.Errorf("%w: new secret hash is empty", ErrInvalidInput)
+	}
+	_, err := s.writer.ExecContext(ctx, `
+		UPDATE app_tokens SET secret_hash = ? WHERE key_id = ? AND secret_hash = ?
+	`, newHash, keyID, oldHash)
+	if err != nil {
+		return fmt.Errorf("update app token secret hash: %w", err)
+	}
+	return nil
+}
+
 // EnsureShare ensures a share accounting row exists for name.
 func (s *SQLiteStore) EnsureShare(ctx context.Context, name string) (*ShareAccounting, error) {
 	if strings.TrimSpace(name) == "" {

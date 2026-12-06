@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -84,7 +85,7 @@ func printAdminUsage(w io.Writer) {
 	fmt.Fprintln(w, "  backup <dest-dir>")
 	fmt.Fprintln(w, "  restore [--keep-existing-key] <backup-dir>")
 	fmt.Fprintln(w, "  migrate status [--check]|up")
-	fmt.Fprintln(w, "  rotate-key")
+	fmt.Fprintln(w, "  rotate-key [--keep-previous | --drop-previous [--force]]")
 }
 
 func openAdminStore(ctx context.Context, configPath string) (*config.Config, *store.SQLiteStore, error) {
@@ -349,14 +350,17 @@ func runAdminRotateKey(ctx context.Context, defaultCfg string, args []string, st
 	fs := flag.NewFlagSet("davd admin rotate-key", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", defaultCfg, "path to YAML configuration file")
+	keepPrevious := fs.Bool("keep-previous", false, "routine rotation: retain the current key as "+auth.PreviousMasterKeyFilename+" so existing credentials keep working until re-keyed")
+	dropPrevious := fs.Bool("drop-previous", false, "finish a routine rotation: delete "+auth.PreviousMasterKeyFilename+" without generating a new key")
+	force := fs.Bool("force", false, "with --drop-previous: delete the previous key even if credentials still depend on it")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return 0
 		}
 		return 2
 	}
-	if fs.NArg() != 0 {
-		fmt.Fprintln(stderr, "usage: davd admin rotate-key [--config PATH]")
+	if fs.NArg() != 0 || (*keepPrevious && *dropPrevious) || (*force && !*dropPrevious) {
+		fmt.Fprintln(stderr, "usage: davd admin rotate-key [--config PATH] [--keep-previous | --drop-previous [--force]]")
 		return 2
 	}
 
@@ -365,8 +369,8 @@ func runAdminRotateKey(ctx context.Context, defaultCfg string, args []string, st
 		fmt.Fprintf(stderr, "rotate-key: %v\n", err)
 		return 1
 	}
-	// A running server keeps the old key in memory and would keep accepting credentials
-	// derived from it until restart, so rotation is offline-only (OBSERVABILITY.md §6.2).
+	// A running server keeps its keys in memory and would keep accepting credentials
+	// derived from them until restart, so every mode is offline-only (OBSERVABILITY.md §6.2).
 	lock, err := storage.AcquireDataDirLock(cfg.DataDir, "admin rotate-key", buildinfo.Version)
 	if err != nil {
 		fmt.Fprintf(stderr, "rotate-key: %v (stop the server first)\n", err)
@@ -378,29 +382,122 @@ func runAdminRotateKey(ctx context.Context, defaultCfg string, args []string, st
 		}
 	}()
 
+	if *dropPrevious {
+		return dropPreviousMasterKey(ctx, cfg, *force, stdout, stderr)
+	}
+
 	oldFP, err := auth.MasterKeyFingerprint(cfg.DataDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "rotate-key: %v\n", err)
 		return 1
 	}
-	if _, err := auth.RotateMasterKey(cfg.DataDir); err != nil {
-		fmt.Fprintf(stderr, "rotate-key: %v\n", err)
+	if *keepPrevious && oldFP == "" {
+		fmt.Fprintf(stderr, "rotate-key: --keep-previous needs an existing %s\n", auth.MasterKeyFilename)
 		return 1
 	}
-	newFP, err := auth.MasterKeyFingerprint(cfg.DataDir)
+	mk, err := auth.RotateMasterKey(cfg.DataDir, *keepPrevious)
 	if err != nil {
 		fmt.Fprintf(stderr, "rotate-key: %v\n", err)
 		return 1
 	}
 
-	auditLog := adminLogger(ctx, stderr)
-	audit.Log(ctx, auditLog, audit.EventAdminRotateKey,
+	mode := "invalidate_all"
+	if *keepPrevious {
+		mode = "keep_previous"
+	}
+	audit.Log(ctx, adminLogger(ctx, stderr), audit.EventAdminRotateKey,
 		"data_dir", cfg.DataDir,
+		"mode", mode,
 		"old_key_fingerprint", oldFP,
-		"new_key_fingerprint", newFP,
+		"new_key_fingerprint", mk.Fingerprint(),
 	)
-	fmt.Fprintln(stdout, "master key rotated")
+	if *keepPrevious {
+		fmt.Fprintf(stdout, "master key rotated; previous key retained as %s\n", auth.PreviousMasterKeyFilename)
+		fmt.Fprintln(stdout, "start davd so credentials are re-keyed on use, then stop it and run: davd admin rotate-key --drop-previous")
+		return 0
+	}
+	fmt.Fprintln(stdout, "master key rotated; all sessions, app passwords, OAuth grants, and stored IdP refresh tokens are invalid once davd starts")
 	return 0
+}
+
+// dropPreviousMasterKey finishes a routine rotation. It refuses (unless force) while any
+// live credential or stored IdP refresh token still depends on the previous key.
+func dropPreviousMasterKey(ctx context.Context, cfg *config.Config, force bool, stdout, stderr io.Writer) (code int) {
+	prevFP, err := auth.PreviousMasterKeyFingerprint(cfg.DataDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "rotate-key: %v\n", err)
+		return 1
+	}
+	if prevFP == "" {
+		fmt.Fprintln(stdout, "no previous master key is retained; nothing to drop")
+		return 0
+	}
+	activeFP, err := auth.MasterKeyFingerprint(cfg.DataDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "rotate-key: %v\n", err)
+		return 1
+	}
+
+	db, err := store.OpenSQLite(ctx, filepath.Join(cfg.DataDir, "davd.db"), store.WithOpenMode(store.OpenModeStrict))
+	if err != nil {
+		fmt.Fprintf(stderr, "rotate-key: %v\n", err)
+		return 1
+	}
+	defer closeAdminStore(db, stderr, &code)
+	staleTokens, staleRefresh, err := countCredentialsNotOnKey(ctx, db, activeFP, time.Now().UTC())
+	if err != nil {
+		fmt.Fprintf(stderr, "rotate-key: %v\n", err)
+		return 1
+	}
+	if (staleTokens > 0 || staleRefresh > 0) && !force {
+		fmt.Fprintf(stderr, "rotate-key: %d live credential(s) and %d stored IdP refresh token(s) still depend on the previous key; "+
+			"credentials are re-keyed when next used and refresh tokens at the next hourly revalidation. "+
+			"Re-run later, or with --force to invalidate them\n", staleTokens, staleRefresh)
+		return 1
+	}
+	if _, err := auth.DropPreviousMasterKey(cfg.DataDir); err != nil {
+		fmt.Fprintf(stderr, "rotate-key: %v\n", err)
+		return 1
+	}
+
+	audit.Log(ctx, adminLogger(ctx, stderr), audit.EventAdminRotateKey,
+		"data_dir", cfg.DataDir,
+		"mode", "drop_previous",
+		"old_key_fingerprint", prevFP,
+		"new_key_fingerprint", activeFP,
+		"stale_credentials", staleTokens,
+		"stale_refresh_tokens", staleRefresh,
+	)
+	fmt.Fprintf(stdout, "previous master key dropped (%d credential(s) and %d refresh token(s) invalidated)\n", staleTokens, staleRefresh)
+	return 0
+}
+
+// countCredentialsNotOnKey counts unrevoked, unexpired credentials whose digest is not
+// tagged with activeFP, and stored IdP refresh tokens not sealed as a v2 envelope under
+// activeFP. Only users with live credentials count: hourly revalidation re-encrypts
+// exactly those, and nothing else reads a refresh token (minting or approving a grant
+// requires a fresh login, which stores a new one).
+func countCredentialsNotOnKey(ctx context.Context, db store.Store, activeFP string, now time.Time) (tokens, refreshTokens int, err error) {
+	toks, err := db.ListAppTokens(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, t := range toks {
+		if t.RevokedAt == nil && now.Before(t.ExpiresAt) && hex.EncodeToString(auth.SecretHashKeyID(t.SecretHash)) != activeFP {
+			tokens++
+		}
+	}
+	users, err := db.ListUsersWithActiveAppTokens(ctx, now)
+	if err != nil {
+		return 0, 0, err
+	}
+	for _, u := range users {
+		if u.DeletedAt == nil && !u.Disabled && len(u.RefreshTokenEnc) > 0 &&
+			hex.EncodeToString(auth.RefreshTokenKeyID(u.RefreshTokenEnc)) != activeFP {
+			refreshTokens++
+		}
+	}
+	return tokens, refreshTokens, nil
 }
 
 func runAdminQuota(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) (code int) {
@@ -590,6 +687,23 @@ func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdou
 		return 1
 	}
 
+	// Copy davd.key.previous if a routine rotation is in progress (mode 0600).
+	srcPrevKey := filepath.Join(cfg.DataDir, auth.PreviousMasterKeyFilename)
+	prevKeyBackedUp := false
+	//nolint:gosec // srcPrevKey is joined from validated cfg.DataDir and fixed PreviousMasterKeyFilename
+	if keyBytes, err := os.ReadFile(srcPrevKey); err == nil {
+		destKey := filepath.Join(destDir, auth.PreviousMasterKeyFilename)
+		//nolint:gosec // destDir is an explicit CLI backup destination argument
+		if err := os.WriteFile(destKey, keyBytes, 0o600); err != nil {
+			fmt.Fprintf(stderr, "copy previous master key: %v\n", err)
+			return 1
+		}
+		prevKeyBackedUp = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(stderr, "read previous master key %q: %v\n", srcPrevKey, err)
+		return 1
+	}
+
 	// Copy davd.format if present (mode 0600).
 	srcFormat := filepath.Join(cfg.DataDir, storage.FormatFilename)
 	formatBackedUp := false
@@ -611,11 +725,15 @@ func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdou
 	audit.Log(ctx, auditLog, audit.EventAdminBackup,
 		"dest", destDir,
 		"key_backed_up", keyBackedUp,
+		"previous_key_backed_up", prevKeyBackedUp,
 		"format_backed_up", formatBackedUp,
 	)
 	fmt.Fprintf(stdout, "backup written to %s (davd.db", destDir)
 	if keyBackedUp {
 		fmt.Fprint(stdout, " + davd.key")
+	}
+	if prevKeyBackedUp {
+		fmt.Fprint(stdout, " + "+auth.PreviousMasterKeyFilename)
 	}
 	if formatBackedUp {
 		fmt.Fprint(stdout, " + davd.format")

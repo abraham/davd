@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -325,5 +326,105 @@ func TestBackupRestoreDrillAndUserDeleteRestore(t *testing.T) {
 	enabledUser, _ := restoredDB.GetUser(ctx, u.ID)
 	if enabledUser.Disabled || enabledUser.DeletedAt != nil {
 		t.Errorf("expected user restored (enabled + deleted_at nil), got %+v", enabledUser)
+	}
+}
+
+func TestAdminRoutineKeyRotationKeepAndDropPrevious(t *testing.T) {
+	t.Parallel()
+	cfgPath := writeMinimalConfig(t, "127.0.0.1:18080")
+	dataDir := filepath.Join(filepath.Dir(cfgPath), "data")
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	mk, _, err := auth.LoadOrCreateMasterKey(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origKey, _ := os.ReadFile(filepath.Join(dataDir, auth.MasterKeyFilename))
+	db, err := store.OpenSQLite(ctx, filepath.Join(dataDir, "davd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := db.EnsureUser(ctx, store.UserIdentity{Issuer: "https://auth.example.com/", Subject: "sub-rotate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.UpdateUserIdentity(ctx, u.ID, nil, time.Now().UTC(), nil); err != nil {
+		t.Fatal(err)
+	}
+	svc := auth.NewAppPasswordService(db, mk, "")
+	used, _, err := svc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "used", ExpiryDays: 30, PathPrefix: "/home/docs"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: "idle", ExpiryDays: 30, PathPrefix: "/home/docs"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	admin := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := run(ctx, append([]string{"admin", "--config", cfgPath, "rotate-key"}, args...), &out, &errBuf)
+		return code, out.String(), errBuf.String()
+	}
+	prevPath := filepath.Join(dataDir, auth.PreviousMasterKeyFilename)
+
+	if code, _, _ := admin("--force"); code != 2 {
+		t.Fatalf("--force without --drop-previous exit=%d, want 2", code)
+	}
+	if code, _, stderr := admin("--keep-previous"); code != 0 {
+		t.Fatalf("--keep-previous exit=%d stderr=%s", code, stderr)
+	}
+	if prev, _ := os.ReadFile(prevPath); !bytes.Equal(prev, origKey) {
+		t.Fatal("--keep-previous did not retain the old key as davd.key.previous")
+	}
+	if code, _, _ := admin("--keep-previous"); code != 1 {
+		t.Fatalf("second --keep-previous exit=%d, want 1 while a previous key is retained", code)
+	}
+
+	backupDir := filepath.Join(t.TempDir(), "snap")
+	var out, errBuf bytes.Buffer
+	if code := run(ctx, []string{"admin", "--config", cfgPath, "backup", backupDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("backup exit=%d stderr=%s", code, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(backupDir, auth.PreviousMasterKeyFilename)); err != nil {
+		t.Fatalf("backup is missing %s: %v", auth.PreviousMasterKeyFilename, err)
+	}
+
+	// Simulate the restarted server: the used credential re-keys, the idle one does not.
+	ring, _, err := auth.LoadOrCreateMasterKey(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err = store.OpenSQLite(ctx, filepath.Join(dataDir, "davd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := auth.NewAppPasswordService(db, ring, "").AuthenticateBasic(ctx, "", used); err != nil {
+		t.Fatalf("credential after --keep-previous: %v", err)
+	}
+	_ = db.Close()
+
+	code, _, stderr := admin("--drop-previous")
+	if code != 1 || !strings.Contains(stderr, "1 live credential(s)") {
+		t.Fatalf("--drop-previous with an idle credential exit=%d stderr=%s, want refusal naming 1 credential", code, stderr)
+	}
+	code, _, stderr = admin("--drop-previous", "--force")
+	if code != 0 || !strings.Contains(stderr, `"mode":"drop_previous"`) || !strings.Contains(stderr, `"stale_credentials":1`) {
+		t.Fatalf("--drop-previous --force exit=%d stderr=%s", code, stderr)
+	}
+	if _, err := os.Stat(prevPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("davd.key.previous after drop: %v", err)
+	}
+
+	// Restoring the mid-rotation backup brings the previous key back with davd.key.
+	out.Reset()
+	errBuf.Reset()
+	if code := run(ctx, []string{"admin", "--config", cfgPath, "restore", backupDir}, &out, &errBuf); code != 0 {
+		t.Fatalf("restore exit=%d stderr=%s", code, errBuf.String())
+	}
+	if prev, _ := os.ReadFile(prevPath); !bytes.Equal(prev, origKey) {
+		t.Fatal("restore did not reinstall davd.key.previous from the backup")
 	}
 }

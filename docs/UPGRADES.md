@@ -17,7 +17,7 @@ This document specifies how `davd` servers are versioned, upgraded, migrated, ba
 | **Opt-in startup auto-migration** | `auto_migrate: true` in `config.yaml` (or `--auto-migrate`) for single-node GitOps/Compose deployments (operator-managed backups) | Implemented |
 | **Forward-only schema guard** | Fail closed when `davd.db` schema version is newer than the running binary (`current > target`) | Implemented |
 | **Non-mutating `davd admin`** | Admin commands never apply schema migrations implicitly; `backup` works regardless of schema version | Implemented |
-| **Online metadata backup** | `davd admin backup <dest-dir>` (`VACUUM INTO` snapshot of `davd.db` + `davd.key` + `davd.format`) | Implemented |
+| **Online metadata backup** | `davd admin backup <dest-dir>` (`VACUUM INTO` snapshot of `davd.db` + `davd.key` (+ `davd.key.previous`) + `davd.format`) | Implemented |
 | **Offline backup restore** | `davd admin restore <backup-dir>` (integrity check, WAL cleanup, atomic replace) | Implemented |
 | **Quota & NFC reconciliation** | Startup + daily `storage.Reconcile`, plus offline `davd admin reconcile` (server stopped) | Implemented |
 | **Build & schema version CLI** | `davd version` reporting release version, commit, schema target, and storage format | Implemented |
@@ -83,6 +83,7 @@ storage_format: 1
 | --- | --- | --- | --- |
 | **SQLite database** | `<data_dir>/davd.db` (+ `-wal`, `-shm`) | SQLite 3 WAL mode; schema tracked in `goose_db_version` | **Yes** (standalone `VACUUM INTO` snapshot) |
 | **Master key** | `<data_dir>/davd.key` (mode `0600`) | 32 raw CSPRNG bytes; HKDF-SHA256 `davd-v1-*` subkeys | **Yes** (copied mode `0600`) |
+| **Previous master key** | `<data_dir>/davd.key.previous` (mode `0600`), only during a routine rotation | Same format as `davd.key`; decrypt/verify only ([SECURITY.md](./SECURITY.md) §6.6) | **Yes** (copied mode `0600`) |
 | **Storage format marker** | `<data_dir>/davd.format` | JSON `{"version":1}` (mode `0600`) | **Yes** |
 | **User homes & vaults** | `<data_dir>/users/<user_id>/...` | POSIX directories & regular files (NFC names), `user.davd.props` xattrs | **No** (operator filesystem backup) |
 | **Shared spaces** | `<data_dir>/shares/<share_name>/...` | POSIX directories & regular files (NFC names), `user.davd.props` xattrs | **No** (operator filesystem backup) |
@@ -252,6 +253,7 @@ sequenceDiagram
 ├── davd.db-wal          # Transient WAL file (while open)
 ├── davd.db-shm          # Transient WAL shared-memory index (while open)
 ├── davd.key             # 32-byte master key (mode 0600)
+├── davd.key.previous    # Retained previous key during a routine rotation only (mode 0600)
 ├── davd.format          # {"version":1}
 ├── davd.lock            # flock(2) exclusive server/migration lock
 ├── users/
@@ -282,9 +284,10 @@ sequenceDiagram
   - Upgrades MUST keep `davd.key` intact.
   - Existing HKDF labels and encryption/MAC formats MUST NOT be changed in minor releases without dual-read fallback (decrypt/verify with both old and new parameters, re-encrypt on write).
   - Credential formats (`davd_`, `davd_oa_`, `davd_or_` base62 + CRC32) remain stable across minor versions.
+  - **Key-ID formats**: Credential digests are stored as `0x02 || key_id || HMAC` and IdP refresh tokens as v2 envelopes (`"dv2\x00" || key_id || nonce || ciphertext`, `user_id` as AAD) ([SECURITY.md](./SECURITY.md) §3.1). Untagged digests and legacy ciphertexts are still accepted and are rewritten on use (credentials) or at the next hourly revalidation (refresh tokens). Releases before these formats cannot read them, so they shipped together with schema migration `00005`: rolling back across that release requires restoring the pre-upgrade backup (§2.2), and an older binary fails closed on the newer schema instead of silently rejecting credentials.
   - Policy tightening on newly minted credentials (such as requiring vault-scoped `path_prefix` on new App Passwords in [AUTH.md](./AUTH.md)) MUST continue honoring previously minted unexpired credentials unless a security advisory explicitly requires forced revocation.
 - **Key rotation (`davd admin rotate-key`)**:
-  - Rotating `davd.key` is a security/incident-response action, **not** part of routine upgrades. It atomically replaces `davd.key` and invalidates all portal sessions, App Passwords, OAuth broker tokens, and stored IdP refresh tokens. Because `davd` loads `davd.key` once at startup, `davd admin rotate-key` acquires `davd.lock` and therefore only runs while the server is stopped (stop `davd`, rotate, start `davd`), so no window exists in which the old key is still accepted.
+  - Key rotation is **not** part of routine upgrades. Plain `rotate-key` is the incident-response action: it deletes any retained previous key, atomically replaces `davd.key`, and invalidates all portal sessions, App Passwords, OAuth broker tokens, and stored IdP refresh tokens. `--keep-previous` / `--drop-previous` perform a routine rotation that keeps existing credentials working ([SECURITY.md](./SECURITY.md) §6.6). Because `davd` loads its keys once at startup, every mode acquires `davd.lock` and therefore only runs while the server is stopped (stop `davd`, rotate, start `davd`), so the keys on disk always match what the server accepts.
 
 ### 6.3 Configuration Evolution (`/etc/davd/config.yaml`)
 
@@ -407,7 +410,7 @@ Because schema migrations are forward-only, starting the previous binary against
      davd admin restore --config /etc/davd/config.yaml /backups/pre-<version>
      ```
      `davd admin restore` acquires `davd.lock`, runs `PRAGMA integrity_check` on `<backup-dir>/davd.db`, and enforces cryptographic pairing with `davd.key`:
-     - If `<backup-dir>/davd.key` is present, validates it is 32 bytes and **always** restores it atomically alongside `davd.db` (mode `0600`), logging `key_changed: true|false` in the `admin_restore` audit event so the restored database and key never diverge.
+     - If `<backup-dir>/davd.key` is present, validates it is 32 bytes and **always** restores it atomically alongside `davd.db` (mode `0600`), logging `key_changed: true|false` in the `admin_restore` audit event so the restored database and key never diverge. The backup's `davd.key.previous` is restored with it when present; otherwise any `davd.key.previous` in `data_dir` is removed (`previous_key_restored: true|false`).
      - If `<backup-dir>/davd.key` is absent while `<data_dir>/davd.key` exists, **fails closed** (`exit 1`) unless `--keep-existing-key` is passed explicitly—preventing silent invalidation of stored token HMACs and encrypted IdP refresh tokens.
      - Removes stale `davd.db-wal` and `davd.db-shm`, atomically installs `davd.db` (and `davd.format` if present) with mode `0600`, fsyncs `data_dir`, and emits audit event `admin_restore`.
    - **Manual restore** (if restoring from outside the `davd` binary):
@@ -417,6 +420,12 @@ Because schema migrations are forward-only, starting the previous binary against
      rm -f /var/lib/davd/davd.db /var/lib/davd/davd.db-wal /var/lib/davd/davd.db-shm
      install -o davd -g davd -m 0600 /backups/pre-<version>/davd.db /var/lib/davd/davd.db
      install -o davd -g davd -m 0600 /backups/pre-<version>/davd.key /var/lib/davd/davd.key
+     # Restore davd.key.previous only if the backup has one; otherwise remove any stale copy.
+     if [ -f /backups/pre-<version>/davd.key.previous ]; then
+       install -o davd -g davd -m 0600 /backups/pre-<version>/davd.key.previous /var/lib/davd/davd.key.previous
+     else
+       rm -f /var/lib/davd/davd.key.previous
+     fi
      ```
 3. Restore the previous `config.yaml` and previous `davd` binary / container image.
 4. Start the previous `davd` release and verify `/healthz` and `/readyz`.
@@ -434,12 +443,12 @@ All administrative upgrade and recovery actions emit structured slog entries tag
 
 | Event | Status | Attributes |
 | --- | --- | --- |
-| `admin_backup` | Implemented | `dest`, `key_backed_up`, `format_backed_up` |
+| `admin_backup` | Implemented | `dest`, `key_backed_up`, `previous_key_backed_up`, `format_backed_up` |
 | `admin_reconcile` / `reconcile_completed` | Implemented | `users_scanned`, `shares_scanned`, `total_bytes`, `non_nfc_count` |
-| `admin_rotate_key` | Implemented | `data_dir` |
+| `admin_rotate_key` | Implemented | `data_dir`, `mode`, `old_key_fingerprint`, `new_key_fingerprint` (+ `stale_credentials`, `stale_refresh_tokens` for `drop_previous`) |
 | `admin_migrate_up` | Implemented | `from_version`, `to_version`, `applied_count`, `from_storage_format`, `to_storage_format`, `duration_ms` |
 | `auto_migrate_up` | Implemented | `from_version`, `to_version`, `applied_count`, `from_storage_format`, `to_storage_format`, `duration_ms` |
-| `admin_restore` | Implemented | `source`, `restored_schema_version`, `key_restored`, `key_changed` |
+| `admin_restore` | Implemented | `source`, `restored_schema_version`, `key_restored`, `key_changed`, `previous_key_restored` |
 
 ### 8.2 Prometheus Metrics (`metrics_listen`)
 

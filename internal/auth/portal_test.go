@@ -1445,3 +1445,54 @@ func TestPortalLoginAuditEventsUseCanonicalUserID(t *testing.T) {
 		t.Errorf("login_group_denied = %v, want user_id %s", d, wantUserID)
 	}
 }
+
+func TestPortalCookiesSurviveRoutineKeyRotation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	pubURL, _ := url.Parse("https://dav.example.com")
+	st, err := store.OpenSQLite(t.Context(), filepath.Join(dir, "davd.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	newPortal := func() *PortalHandler {
+		t.Helper()
+		mk, _, err := LoadOrCreateMasterKey(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logger := slog.New(slog.DiscardHandler)
+		p, err := NewPortalHandler(PortalConfig{
+			PublicURL: pubURL, OIDC: NewOIDCService("https://auth.example.com/", nil, logger), Store: st,
+			MasterKey: mk, ClientID: "davd", ClientSecret: "secret", Logger: logger,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	readSession := func(p *PortalHandler, value string) error {
+		req := httptest.NewRequest(http.MethodGet, "/_/account", nil)
+		req.AddCookie(&http.Cookie{Name: sessionCookieName, Value: value})
+		var sess sessionCookie
+		return p.readEncryptedCookie(req, sessionCookieName, &sess)
+	}
+
+	now := time.Now()
+	issued, err := newPortal().cookies.Encode(sessionCookieName, sessionCookie{UserID: "u1", ExpiresAt: now.Add(time.Hour).Unix()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RotateMasterKey(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := readSession(newPortal(), issued); err != nil {
+		t.Fatalf("session cookie issued before routine rotation: %v", err)
+	}
+	if _, err := DropPreviousMasterKey(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := readSession(newPortal(), issued); err == nil {
+		t.Fatal("session cookie under dropped key still decodes")
+	}
+}

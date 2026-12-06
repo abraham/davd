@@ -1,7 +1,10 @@
 package auth_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"log/slog"
@@ -362,5 +365,92 @@ func TestAuthEpochWatcherAppliesOutOfProcessRevocations(t *testing.T) {
 	watcher.Poll(ctx)
 	if _, err := svc.AuthenticateBasic(ctx, "u", plainB); !errors.Is(err, auth.ErrForbidden) {
 		t.Errorf("disabled user's token after poll = %v, want ErrForbidden", err)
+	}
+}
+
+func TestCredentialsAreRekeyedAcrossRoutineKeyRotation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dir := t.TempDir()
+	st := openTestStore(t)
+	oldKey, _, err := auth.LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := st.EnsureUser(ctx, store.UserIdentity{Issuer: "https://auth.example.com/", Subject: "sub-rekey"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateUserIdentity(ctx, u.ID, nil, time.Now(), nil); err != nil {
+		t.Fatal(err)
+	}
+	mint := func(svc *auth.AppPasswordService, name string) (string, *store.AppToken) {
+		t.Helper()
+		plain, tok, err := svc.Mint(ctx, auth.MintAppPasswordRequest{UserID: u.ID, Name: name, ExpiryDays: 30, PathPrefix: "/home/docs"})
+		if err != nil {
+			t.Fatalf("Mint %s: %v", name, err)
+		}
+		return plain, tok
+	}
+	storedKeyID := func(keyID string) []byte {
+		t.Helper()
+		tok, err := st.GetAppToken(ctx, keyID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return auth.SecretHashKeyID(tok.SecretHash)
+	}
+
+	oldSvc := auth.NewAppPasswordService(st, oldKey, "")
+	tagged, taggedTok := mint(oldSvc, "tagged")
+	unused, unusedTok := mint(oldSvc, "unused")
+	legacy, legacyTok := mint(oldSvc, "legacy")
+	if !bytes.Equal(storedKeyID(taggedTok.KeyID), oldKey.ID()) {
+		t.Fatal("new credential digest is not tagged with the active key ID")
+	}
+	// Downgrade one digest to the pre-key-ID format: a bare 32-byte HMAC-SHA256.
+	parsed, err := auth.ParseAppPassword(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac := hmac.New(sha256.New, oldKey.AppPasswordPepper)
+	mac.Write([]byte(parsed.KeyID + ":" + parsed.Secret))
+	if err := st.UpdateAppTokenSecretHash(ctx, legacyTok.KeyID, legacyTok.SecretHash, mac.Sum(nil)); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := auth.RotateMasterKey(dir, true); err != nil {
+		t.Fatal(err)
+	}
+	ring, _, err := auth.LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := auth.NewAppPasswordService(st, ring, "")
+	for _, c := range []struct{ name, plain, keyID string }{{"tagged", tagged, taggedTok.KeyID}, {"legacy", legacy, legacyTok.KeyID}} {
+		if _, err := svc.AuthenticateBasic(ctx, "", c.plain); err != nil {
+			t.Fatalf("%s credential after routine rotation: %v", c.name, err)
+		}
+		if !bytes.Equal(storedKeyID(c.keyID), ring.ID()) {
+			t.Fatalf("%s credential was not re-keyed to the active key on use", c.name)
+		}
+	}
+	if !bytes.Equal(storedKeyID(unusedTok.KeyID), oldKey.ID()) {
+		t.Fatal("unused credential changed without being presented")
+	}
+
+	if _, err := auth.DropPreviousMasterKey(dir); err != nil {
+		t.Fatal(err)
+	}
+	ring, _, err = auth.LoadOrCreateMasterKey(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc = auth.NewAppPasswordService(st, ring, "")
+	if _, err := svc.AuthenticateBasic(ctx, "", tagged); err != nil {
+		t.Fatalf("re-keyed credential after dropping previous key: %v", err)
+	}
+	if _, err := svc.AuthenticateBasic(ctx, "", unused); !errors.Is(err, auth.ErrInvalidAppPassword) {
+		t.Fatalf("credential never re-keyed after dropping previous key = %v, want ErrInvalidAppPassword", err)
 	}
 }

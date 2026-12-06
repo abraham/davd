@@ -40,9 +40,25 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 		transport.TLSClientConfig.MinVersion = tls.VersionTLS12
 	}
 	return &http.Client{
-		Timeout:   timeout,
-		Transport: transport,
+		Timeout:       timeout,
+		Transport:     transport,
+		CheckRedirect: refuseInsecureRedirect,
 	}
+}
+
+// maxOutboundRedirects matches net/http's default redirect limit.
+const maxOutboundRedirects = 10
+
+// refuseInsecureRedirect stops an IdP redirect from downgrading to plain HTTP, which would
+// expose the client secret, authorization codes, and refresh tokens in cleartext.
+func refuseInsecureRedirect(req *http.Request, via []*http.Request) error {
+	if req.URL.Scheme != "https" {
+		return fmt.Errorf("refusing redirect to non-https URL %q", req.URL.Redacted())
+	}
+	if len(via) >= maxOutboundRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxOutboundRedirects)
+	}
+	return nil
 }
 
 // ErrOIDCNotReady is returned if a bearer request arrives before initial OIDC discovery completes.
@@ -82,6 +98,8 @@ func NewOIDCService(issuer string, httpClient *http.Client, logger *slog.Logger,
 }
 
 type discoveryClaims struct {
+	AuthURL     string `json:"authorization_endpoint"`
+	TokenURL    string `json:"token_endpoint"`
 	JWKSURL     string `json:"jwks_uri"`
 	UserInfoURL string `json:"userinfo_endpoint"`
 }
@@ -101,8 +119,14 @@ func (s *OIDCService) Init(ctx context.Context) error {
 	if err := provider.Claims(&disc); err != nil {
 		return fmt.Errorf("decode discovery claims: %w", err)
 	}
-	if err := requireHTTPSURL("jwks_uri", disc.JWKSURL); err != nil {
-		return err
+	for _, ep := range []struct{ field, url string }{
+		{"authorization_endpoint", disc.AuthURL},
+		{"token_endpoint", disc.TokenURL},
+		{"jwks_uri", disc.JWKSURL},
+	} {
+		if err := requireHTTPSURL(ep.field, ep.url); err != nil {
+			return err
+		}
 	}
 	if disc.UserInfoURL != "" {
 		if err := requireHTTPSURL("userinfo_endpoint", disc.UserInfoURL); err != nil {

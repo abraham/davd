@@ -144,6 +144,12 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if generated {
 		logger.Info("generated new master key", "path", filepath.Join(cfg.DataDir, auth.MasterKeyFilename))
 	}
+	if masterKey.Previous != nil {
+		logger.Warn("previous master key retained for a routine rotation; finish it with 'davd admin rotate-key --drop-previous'",
+			"key_fingerprint", masterKey.Fingerprint(),
+			"previous_key_fingerprint", masterKey.Previous.Fingerprint(),
+		)
+	}
 
 	dbPath := filepath.Join(cfg.DataDir, "davd.db")
 	autoMigrate := cfg.AutoMigrate || *autoMigrateFlag

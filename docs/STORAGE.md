@@ -47,6 +47,7 @@ This document specifies `davd`'s local POSIX storage engine (`internal/storage`)
 ├── davd.db                           mode 0600 — SQLite WAL database
 ├── davd.db-wal / davd.db-shm         Transient SQLite WAL sidecars (while open)
 ├── davd.key                          mode 0600 — 32-byte random master key (HKDF root)
+├── davd.key.previous                 mode 0600 — retained previous key, only during a routine rotation
 ├── davd.format                       mode 0600 — {"version":1}\n storage format marker
 ├── davd.lock                         mode 0600 — advisory flock(2) with holder JSON metadata
 ├── users/                            mode 0700

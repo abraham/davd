@@ -62,15 +62,18 @@ func TestAuthFailureRateLimitingDoesNotCountProbesOrLockOtherTokens(t *testing.T
 		}
 	}
 
-	// 2. 3 failures for key_id A from different IPs hit key_id A's limit (429),
-	//    but key_id B on the SAME account continues working!
+	// 2. 3 failures for key_id A from different IPs hit key_id A's limit: further wrong
+	//    secrets for A get 429, but the valid secret for A and key_id B keep working.
 	for i := range 3 {
 		if code := send("203.0.113."+string(rune('2'+i)), wrongSecretA); code != http.StatusUnauthorized {
 			t.Fatalf("failure #%d for key_id A = %d, want 401", i, code)
 		}
 	}
-	if code := send("203.0.113.99", tokA); code != http.StatusTooManyRequests {
-		t.Fatalf("key_id A after 3 failures = %d, want 429", code)
+	if code := send("203.0.113.98", wrongSecretA); code != http.StatusTooManyRequests {
+		t.Fatalf("wrong secret for key_id A after 3 failures = %d, want 429", code)
+	}
+	if code := send("203.0.113.99", tokA); code != http.StatusOK {
+		t.Fatalf("valid secret for key_id A after 3 failures = %d, want 200 (must not be locked out by a non-secret key_id)", code)
 	}
 	if code := send("203.0.113.99", tokB); code != http.StatusOK {
 		t.Fatalf("key_id B on same account = %d, want 200 (must not be locked out!)", code)

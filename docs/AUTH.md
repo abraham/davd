@@ -273,7 +273,7 @@ Clients are identified **only** through RFC 7591 Dynamic Client Registration. OA
   - Users with active OAuth broker grants are included in the hourly background IdP revalidation job (§3.4) and subject to the same **24-hour fail-closed staleness window** and immediate offboarding on `invalid_grant` or `required_group` removal.
   - Active grants appear on the vault's detail page (`/_/vaults/<name>`) alongside App Passwords with client name (labeled unverified), granted date, last used date, access level, and a **Revoke** button that revokes the whole grant family.
   - **Deleting a vault** (`POST /_/vaults/{name}/delete`) discards its outstanding authorization codes and revokes every credential of the user scoped to that vault or below (App Passwords and whole OAuth grant families, which share one `path_prefix`, so tokens from a concurrent refresh are included) in one transaction, both **before and again after** removing the directory. The second sweep catches an App Password mint or code exchange that confirmed the vault existed and committed while it was being deleted. Code exchange also re-checks that the vault still exists.
-  - Rotating `davd.key` invalidates all broker tokens cleanly.
+  - Rotating `davd.key` with plain `davd admin rotate-key` invalidates all broker tokens cleanly; a routine `--keep-previous` rotation keeps them valid and re-keys them on use ([SECURITY.md](./SECURITY.md) §3.1).
 
 ---
 
@@ -291,9 +291,9 @@ davd_<key_id>_<secret><checksum>
   - Prefix: literal `davd`
   - `key_id`: 12 base62 characters (identifies the token record and owning user)
   - `secret`: 43 base62 characters (> 256 bits of CSPRNG entropy)
-  - `checksum`: 6 base62 characters (CRC32 IEEE of `key_id + "_" + secret`)
+  - `checksum`: 6 base62 characters (CRC32 IEEE of `<prefix> + "_" + key_id + "_" + secret`)
 - Displayed **once** at creation time in an encrypted one-time flash cookie.
-- Stored in SQLite as an `HMAC-SHA256` digest keyed by an HKDF-SHA256 pepper derived from `<data_dir>/davd.key`.
+- Stored in SQLite as an `HMAC-SHA256` digest keyed by an HKDF-SHA256 pepper derived from `<data_dir>/davd.key`, prefixed with the producing master key's ID so a retained previous key can still verify it during a routine rotation ([SECURITY.md](./SECURITY.md) §3.1).
 
 ### 3.2 Basic Auth Verification
 
@@ -315,8 +315,8 @@ Every App Password carries:
 
 Because App Passwords do not present a fresh IdP token on each request, `davd` ties them to the user's live IdP status:
 
-- On every interactive portal login, `davd` persists the user's `groups` snapshot and encrypts the IdP `refresh_token` at rest with AES-256-GCM (keyed via HKDF from `davd.key`).
-- Every **1 hour**, a background worker refreshes each user who has active App Passwords or OAuth grants using `grant_type=refresh_token`, updating `groups_snapshot`, `identity_validated_at`, and any rotated refresh token. Groups come from the same sources as at login: the `groups` claim of the refreshed ID token (verified for signature, `iss`, `aud`, `exp`, and an unchanged `sub`, per OIDC Core §12.2) if the IdP returns one, otherwise `userinfo` (whose `sub` MUST be present and match).
+- On every interactive portal login, `davd` persists the user's `groups` snapshot and encrypts the IdP `refresh_token` at rest with AES-256-GCM (keyed via HKDF from `davd.key`, with the user ID bound as additional authenticated data; [SECURITY.md](./SECURITY.md) §3.1).
+- Every **1 hour**, a background worker refreshes each user who has active App Passwords or OAuth grants using `grant_type=refresh_token`, updating `groups_snapshot`, `identity_validated_at`, and any rotated refresh token (an unrotated token is re-encrypted if it is still a legacy ciphertext or sealed under a previous master key). Groups come from the same sources as at login: the `groups` claim of the refreshed ID token (verified for signature, `iss`, `aud`, `exp`, and an unchanged `sub`, per OIDC Core §12.2) if the IdP returns one, otherwise `userinfo` (whose `sub` MUST be present and match).
 - **Missing groups are not removal**: If neither source carries a `groups` claim, membership cannot be confirmed, so the attempt counts as a failed revalidation (no offboarding) and the fail-closed staleness window below applies. The exception is a user with no `required_group` configured and an empty `groups_snapshot`, who has nothing to confirm.
 - **Immediate offboarding**: If the refresh fails with `invalid_grant` (user disabled or deleted at the IdP) or `access_denied` (IdP refuses the user, e.g. Pocket ID after removal from the client's allowed groups), or the user is removed from `required_group`, `davd` disables the user and immediately invalidates all caches so App Passwords stop working.
 - **Fail-closed staleness**: If `identity_validated_at` is older than **24 hours** (e.g., prolonged IdP outage or IdP not issuing refresh tokens), App Passwords for that user are rejected with `401 Unauthorized` until the next successful revalidation or interactive login.
@@ -446,7 +446,7 @@ Renaming a vault is out of scope; users create a new vault and move its contents
 | Limit | Threshold | Window | Response |
 | --- | --- | --- | --- |
 | Failed auth attempts per client IP | 20 failures | 1 minute | `429 Too Many Requests`, `Retry-After: 60` |
-| Failed auth attempts per App Password `key_id` | 10 failures | 1 minute | `429 Too Many Requests`, `Retry-After: 60` |
+| Failed auth attempts per App Password `key_id` | 10 failures | 1 minute | `429 Too Many Requests`, `Retry-After: 60`, for wrong secrets only: the valid secret is still accepted, so knowing a `key_id` cannot lock out its credential |
 | Total requests per client IP (`/dav`, `/_`) | 600 requests | 1 minute | `429 Too Many Requests` |
 | Total authenticated requests per principal (`/dav`) | 600 requests | 1 minute | `429 Too Many Requests` |
 | `POST /_/oauth/register` per client IP | 10 registrations | 1 hour | `429 Too Many Requests` |

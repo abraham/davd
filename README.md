@@ -71,9 +71,11 @@ davd admin tokens list [--user <user-id>] | revoke <key-id> | revoke-grant <gran
 davd admin quota set <user-id> <size|default>
 davd admin reconcile                             # heal quota drift & report non-NFC names (server stopped)
 davd admin migrate status [--check] | up         # inspect or apply forward schema migrations
-davd admin backup <dest-dir>                     # online SQLite snapshot + davd.key + davd.format
+davd admin backup <dest-dir>                     # online SQLite snapshot + davd.key (+ previous) + davd.format
 davd admin restore [--keep-existing-key] <dir>   # offline integrity-checked backup restore
 davd admin rotate-key                            # replace davd.key (server stopped; invalidates tokens/sessions)
+davd admin rotate-key --keep-previous            # routine rotation: keep old key until credentials re-key
+davd admin rotate-key --drop-previous [--force]  # finish a routine rotation
 ```
 
 See [docs/UPGRADES.md](./docs/UPGRADES.md) for server upgrades, schema migrations, and backup/restore; [docs/STORAGE.md](./docs/STORAGE.md) for the storage engine, confinement, and quotas; [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md) for deployment, reverse-proxy trust, and configuration; [docs/OBSERVABILITY.md](./docs/OBSERVABILITY.md) for logging, audit events, Prometheus metrics, and operational CLI behavior; and [docs/SECURITY.md](./docs/SECURITY.md) for the security architecture, cryptographic design, threat model, and incident response playbooks.

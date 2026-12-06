@@ -140,6 +140,9 @@ type Store interface {
 	ListUserAppTokens(ctx context.Context, userID string) ([]*AppToken, error)
 	RevokeAppToken(ctx context.Context, keyID string, revokedAt time.Time) error
 	RevokeAllUserAppTokens(ctx context.Context, userID string, revokedAt time.Time) error
+	// UpdateAppTokenSecretHash replaces keyID's digest with newHash only if it still equals
+	// oldHash (re-keying a credential verified under a legacy or previous master key).
+	UpdateAppTokenSecretHash(ctx context.Context, keyID string, oldHash, newHash []byte) error
 
 	// OAuth broker
 	CreateOAuthClient(ctx context.Context, c *OAuthClient) error

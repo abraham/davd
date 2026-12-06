@@ -356,6 +356,9 @@ loop:
 
 	if dpfs, ok := fs.(DeadPropsFileSystem); ok {
 		ret, err := dpfs.PatchDeadProps(ctx, name, patches)
+		if errors.Is(err, ErrInsufficientStorage) {
+			return insufficientStoragePropstats(patches), nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -374,6 +377,9 @@ loop:
 	defer f.Close()
 	if dph, ok := f.(DeadPropsHolder); ok {
 		ret, err := dph.Patch(patches)
+		if errors.Is(err, ErrInsufficientStorage) {
+			return insufficientStoragePropstats(patches), nil
+		}
 		if err != nil {
 			return nil, err
 		}

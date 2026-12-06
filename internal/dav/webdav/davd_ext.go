@@ -1053,3 +1053,21 @@ func (h *Handler) allowedMethods(ctx context.Context, reqPath string) string {
 	add(writable && !isDir, "PUT")
 	return strings.Join(methods, ", ")
 }
+
+// insufficientStoragePropstats reports an atomic PROPPATCH that could not be
+// stored: each property being set gets 507 and every other property 424
+// (RFC 4918 §9.2.1), instead of a bare top-level 507.
+func insufficientStoragePropstats(patches []Proppatch) []Propstat {
+	pstat507 := Propstat{Status: StatusInsufficientStorage}
+	pstat424 := Propstat{Status: StatusFailedDependency}
+	for _, patch := range patches {
+		for _, p := range patch.Props {
+			if patch.Remove {
+				pstat424.Props = append(pstat424.Props, Property{XMLName: p.XMLName})
+			} else {
+				pstat507.Props = append(pstat507.Props, Property{XMLName: p.XMLName})
+			}
+		}
+	}
+	return makePropstats(pstat507, pstat424)
+}

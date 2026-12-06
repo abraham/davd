@@ -299,7 +299,7 @@ All XML response bodies (`207` multistatus, `LOCK` responses, and `<D:error>` bo
 2. Reads up to `1 MiB` of `<D:propertyupdate>` XML (`413` if exceeded, `400` if malformed).
 3. Rejects attempts to modify protected live properties. Each offending property gets a `403 Forbidden` propstat carrying `<D:cannot-modify-protected-property/>`, and every other property in the request gets `424 Failed Dependency`. Nothing is written.
 4. Applies dead-property sets and removals atomically via `DeadPropsFileSystem.PatchDeadProps` (stored in the `user.davd.props` xattr).
-5. If the result would exceed the `3 KiB` per-resource xattr cap, nothing is written. The response is a `207` in which the `set` properties get a `507 Insufficient Storage` propstat and every other property gets `424 Failed Dependency` (RFC 4918 §9.2.1). The cap MUST NOT be reported as a bare top-level `507` (gap G13).
+5. If the result would exceed the `3 KiB` per-resource xattr cap, nothing is written. The response is a `207` in which the `set` properties get a `507 Insufficient Storage` propstat and every other property gets `424 Failed Dependency` (RFC 4918 §9.2.1). The cap is never reported as a bare top-level `507`.
 6. Returns `207 Multi-Status` describing the resulting propstats.
 
 ---
@@ -485,7 +485,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 21-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 22-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
 - **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, 14, and 16 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
@@ -513,6 +513,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 19. Methods the engine does not implement return `501 Not Implemented` instead of `405` (RFC 9110 §9.1; §3.2).
 20. Permission-aware `Allow` and `DAV:supportedlock` via the optional `AccessReporter`: read-only, virtual, and out-of-scope targets omit mutating methods and lock entries, and mount, vault, and `path_prefix` roots omit `DELETE`/`MOVE` (§3.3, §4.1).
 21. `207 Multi-Status` for partial `DELETE` and `COPY` failures: `DELETE` retries a failed collection removal member by member (never after a policy refusal), and `COPY` reports the failed member when the destination was modified and cannot be rolled back (§3.6, §3.7).
+22. `PROPPATCH` exceeding the dead-property cap answers `207` with `507` for the set properties and `424` for the rest, instead of a top-level `507` (§3.8).
 
 ---
 
@@ -547,7 +548,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G13 | Low | `PROPPATCH` cap overflow returns `207` with `507`/`424` propstats (§3.8) | Top-level `507` |
 | G15 | Low | Per-principal lock cap returns `503` + `Retry-After` (§5.2) | `423 Locked` |
 | G16 | Low | `COPY` recursion cap returns `507` (§3.7) | `500` |
 | G17 | Low | `Destination` with userinfo, query, or fragment returns `400` (§3.7) | Userinfo returns `502`; query and fragment are silently dropped |

@@ -104,4 +104,8 @@
 //     answers 207 listing the members that remain (never after a policy refusal).
 //     A COPY that modified an existing destination, or could not clean up a new
 //     one, answers 207 naming the failed member. Upstream returned one status.
+//  22. PROPPATCH storage overflow (prop.go, davd_ext.go): when dead properties
+//     cannot be stored (ErrInsufficientStorage), PROPPATCH answers 207 with 507
+//     for the set properties and 424 for the rest (RFC 4918 §9.2.1). Upstream
+//     surfaced the error as a top-level status.
 package webdav

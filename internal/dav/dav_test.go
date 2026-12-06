@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -404,14 +405,26 @@ func TestProppatchDeadPropsAnd507Limit(t *testing.T) {
 		t.Fatalf("PROPFIND dead prop = (%d, %s)", rec.Code, rec.Body.String())
 	}
 
-	// Overflowing 3 KiB dead properties returns 507.
+	// Overflowing 3 KiB dead properties fails atomically: 207 with 507 for the set
+	// property and 424 for the rest (RFC 4918 §9.2.1), and nothing is applied.
 	hugePatch := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
-<D:propertyupdate xmlns:D="DAV:" xmlns:Z="http://example.com/ns/">
+<D:propertyupdate xmlns:D="DAV:" xmlns:Z="http://example.com/ns/" xmlns:W="urn:schemas-microsoft-com:">
   <D:set><D:prop><Z:big>%s</Z:big></D:prop></D:set>
+  <D:remove><D:prop><W:Win32LastModifiedTime/></D:prop></D:remove>
 </D:propertyupdate>`, strings.Repeat("A", 3500))
 	rec = doReq(h, "PROPPATCH", "/dav/home/doc.txt", strings.NewReader(hugePatch), nil)
-	if rec.Code != 507 {
-		t.Errorf("oversized PROPPATCH status = %d, want 507", rec.Code)
+	if rec.Code != http.StatusMultiStatus {
+		t.Fatalf("oversized PROPPATCH status = %d, want 207", rec.Code)
+	}
+	body := rec.Body.String()
+	big507 := regexp.MustCompile(`(?s)<D:propstat><D:prop><big xmlns="http://example.com/ns/"></big></D:prop><D:status>HTTP/1.1 507 `)
+	win424 := regexp.MustCompile(`(?s)<D:propstat><D:prop><Win32LastModifiedTime xmlns="urn:schemas-microsoft-com:"></Win32LastModifiedTime></D:prop><D:status>HTTP/1.1 424 `)
+	if !big507.MatchString(body) || !win424.MatchString(body) {
+		t.Errorf("oversized PROPPATCH propstats want 507 for the set and 424 for the remove: %s", body)
+	}
+	rec = doReq(h, "PROPFIND", "/dav/home/doc.txt", strings.NewReader(pfXML), map[string]string{"Depth": "0"})
+	if !strings.Contains(rec.Body.String(), "Mon, 01 Jun 2026 12:00:00 GMT") {
+		t.Errorf("failed PROPPATCH partially applied: %s", rec.Body.String())
 	}
 }
 

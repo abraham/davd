@@ -23,10 +23,11 @@ Include the `davd version` output, the affected endpoint or component, reproduct
 | Security Control | Mechanism | Status |
 | --- | --- | --- |
 | **Auto-generated master key + HKDF subkeys** | 256-bit `<data_dir>/davd.key` (`0600`) → 4 domain-separated HKDF-SHA256 subkeys | Implemented |
-| **Refresh-token encryption at rest** | AES-256-GCM with 96-bit random nonce under `RefreshTokenKey` | Partial (binding `user_id` as GCM AAD planned for next key-envelope revision) |
+| **Master-key IDs & routine rotation** | Credential digests and refresh-token envelopes carry the producing key's ID; `rotate-key --keep-previous` retains the old key as `davd.key.previous` until credentials are re-keyed | Implemented |
+| **Refresh-token encryption at rest** | AES-256-GCM v2 envelope (key ID + 96-bit random nonce) under `RefreshTokenKey`, with `user_id` bound as AAD | Implemented |
 | **IdP isolation on `/dav/*`** | Only `davd`-issued scoped credentials accepted on `/dav/*`; IdP tokens rejected | Implemented |
 | **Asymmetric JWS allowlist + JWKS rate limit** | `RS*`/`ES*`/`EdDSA` only, 1-signature check, 1 MiB body cap, `1/min` unknown-`kid` cooldown | Implemented |
-| **Outbound IdP HTTPS enforcement** | TLS 1.2+, HTTPS-only `issuer`/`jwks_uri`/`userinfo_endpoint` | Partial (HTTPS check on `authorization_endpoint`/`token_endpoint` and `CheckRedirect` downgrade refusal planned; §3.3) |
+| **Outbound IdP HTTPS enforcement** | TLS 1.2+, HTTPS-only `issuer` and discovered `authorization_endpoint`/`token_endpoint`/`jwks_uri`/`userinfo_endpoint`, redirects off HTTPS refused | Implemented |
 | **Per-request `os.Root` + `O_NOFOLLOW`** | Syscall-level confinement, symlink invisibility & refusal, `.davd-tmp` isolation | Implemented |
 | **Same-origin browser isolation** | `/dav` `CSP: sandbox; default-src 'none'` + `nosniff` + `attachment`; `/_` `__Host-` cookies + `http.CrossOriginProtection` | Implemented |
 | **DoS & abuse controls** | `ReadHeaderTimeout`, `BodyInactivityTimeout`, `64 KiB` `MaxHeaderBytes`, `1 MiB` XML cap, `Depth: infinity` `403`, `100k` `COPY` cap, `256` locks, IP/principal/key rate limits, `32`-request per-principal concurrency cap, `1%` disk floor | Implemented |
@@ -39,8 +40,8 @@ Include the `davd version` output, the affected endpoint or component, reproduct
 1. **Trusted TLS reverse proxy**: The reverse proxy configured in `trusted_proxies` faithfully terminates TLS, strips/overwrites untrusted client `X-Forwarded-For`/`X-Forwarded-Proto` headers, and is the sole network path from clients to `davd`.
 2. **Exclusive local POSIX `data_dir`**: No untrusted local process writes into `data_dir` (POSIX `os.Root` cannot defend against out-of-band hard links or kernel bind mounts placed inside `data_dir`).
 3. **Trusted OIDC Identity Provider**: The configured `oidc.issuer` accurately authenticates users, enforces MFA/SSO policy, returns truthful `sub`, `groups`, and step-up `auth_time` claims, and refuses refresh (`invalid_grant` or `access_denied`) on user offboarding or group removal.
-4. **Host & backup confidentiality**: Host root access or unencrypted access to `<data_dir>/davd.key`, `davd.db`, `users/`, `shares/`, or `oidc.client_secret_file` compromises the instance; operators protect host permissions (`0600`/`0700`) and encrypt backups at rest. A `davd admin backup` bundle deliberately contains both `davd.db` and `davd.key` (so they can never be restored out of sync), so the whole bundle is as sensitive as the live host.
-5. **Trusted local administrators**: `davd admin` has no authentication of its own. Anyone who can read the configuration and read/write `data_dir` can disable users, revoke or mint credentials, restore backups, and rotate the key, so such access MUST be limited to administrators.
+4. **Host & backup confidentiality**: Host root access or unencrypted access to `<data_dir>/davd.key`, `davd.db`, `users/`, `shares/`, or `oidc.client_secret_file` compromises the instance; operators protect host permissions (`0600`/`0700`) and encrypt backups at rest. A `davd admin backup` bundle deliberately contains `davd.db` together with `davd.key` (and `davd.key.previous` during a routine rotation) so they can never be restored out of sync, which makes the whole bundle as sensitive as the live host.
+5. **Trusted local administrators**: `davd admin` has no authentication of its own. Anyone who can read the configuration and read/write `data_dir` can disable users, revoke credentials, restore backups, and rotate the key (and, holding `davd.key`, forge any credential or cookie), so such access MUST be limited to administrators.
 
 ### 1.3 Threat Actors & Non-Goals
 
@@ -75,7 +76,7 @@ Include the `davd version` output, the affected endpoint or component, reproduct
         ▼
 ┌──────────────────────────────────────────────────────────────────────┐
 │ Boundary 2: HTTP & Auth Middleware                                   │
-│  TrustedProxy (CIDR + right-to-left XFF, strip proxy auth headers)   │
+│  TrustedProxy (CIDR + right-to-left XFF, strip proxy identity hdrs)  │
 │  RequireHTTPS (403 before credentials) • IP/Principal/Key rate limit │
 │  Portal: __Host- encrypted cookies, http.CrossOriginProtection, CSP  │
 │  DAV: CRC32 + HKDF-HMAC-SHA256 verification, 24h staleness gate      │
@@ -107,7 +108,7 @@ Include the `davd version` output, the affected endpoint or component, reproduct
 | Asset | Confidentiality | Integrity | Availability |
 | --- | --- | --- | --- |
 | User files & dead properties (`users/`, `shares/`) | Strict tenant & vault/share isolation | Atomic writes, `fsync`, lock coordination | Quotas + `1%` free-space floor |
-| Master key (`davd.key`) & `oidc.client_secret_file` | `0600`, never logged (`LogValue` redacted) | Atomic install, `rotate-key` recovery | Included with `davd.db` in `davd admin backup` bundles, which MUST be encrypted at rest (§1.2) |
+| Master key (`davd.key`, `davd.key.previous`) & `oidc.client_secret_file` | `0600`, never logged (`LogValue` redacted) | Atomic install (file + directory `fsync`), `rotate-key` recovery | Included with `davd.db` in `davd admin backup` bundles, which MUST be encrypted at rest (§1.2) |
 | User credentials (`app_tokens.secret_hash`, cookies, `refresh_token_enc`) | Pepper-keyed HMAC / AES-256-GCM / `__Host-` cookies (8 h absolute session lifetime) | Constant-time checks, rotation + reuse revocation | `auth_epoch` `≤ 1 s` revocation |
 | SQLite database (`davd.db`) | `0600` local file, WAL mode | `davd.lock`, `PRAGMA foreign_keys=ON`, forward-only migrations | `1%` disk floor, `VACUUM INTO` backups |
 
@@ -123,18 +124,23 @@ On first start, `davd` generates a **256-bit (32-byte)** random master key from 
 | --- | --- | --- |
 | `CookieHashKey` | `davd-v1-cookie-hash` | `gorilla/securecookie` HMAC-SHA256 authentication of `__Host-davd-*` cookies |
 | `CookieBlockKey` | `davd-v1-cookie-block` | `gorilla/securecookie` AES-256 encryption of `__Host-davd-*` cookies |
-| `AppPasswordPepper` | `davd-v1-app-password-pepper` | `HMAC-SHA256` key for `app_tokens.secret_hash` (App Passwords, OAuth access & refresh tokens) |
+| `AppPasswordPepper` | `davd-v1-app-password-pepper` | `HMAC-SHA256` key for `app_tokens.secret_hash` (App Passwords, OAuth access & refresh tokens) and `oauth_codes.code_hash` |
 | `RefreshTokenKey` | `davd-v1-refresh-token-enc` | `AES-256-GCM` encryption of `users.refresh_token_enc` (96-bit CSPRNG nonce per write) |
 
-- **Non-secret fingerprint**: `MasterKeyFingerprint` computes the first 16 hex chars of `SHA-256("davd-key-fingerprint\x00" || raw_key)` for audit diagnostics without exposing key material.
-- **Target AAD hardening** (planned): The next key-envelope revision (`v2` ciphertext prefix) SHOULD pass canonical `user_id` as AES-256-GCM Additional Authenticated Data (AAD) when encrypting `users.refresh_token_enc`, cryptographically binding each ciphertext to its owning user row against DB-level row swaps.
-- **Target key versioning** (planned): The same `v2` envelope SHOULD carry a master-key identifier so a rotated-out key can be retained for decryption only while ciphertexts are re-encrypted, allowing routine rotation without invalidating every credential.
-- **Rotation semantics**: `davd admin rotate-key` is offline-only: it acquires `davd.lock` and refuses to run while the server is up, because a running server would keep accepting credentials derived from the old in-memory key. It atomically replaces `davd.key`; once `davd` starts with the new key, all active sessions, App Passwords, OAuth broker grants, and stored IdP refresh tokens are invalid (files and user accounts remain intact). With no key versioning yet, rotation is an all-or-nothing compromise response, not a routine maintenance task.
+- **Key ID & fingerprint**: A key's non-secret identifier is the first 8 bytes of `SHA-256("davd-key-fingerprint\x00" || raw_key)`; its 16-hex-character form (`MasterKeyFingerprint`) appears in audit events without exposing key material.
+- **Key-tagged credential digests**: `app_tokens.secret_hash` is `0x02 || key_id(8) || HMAC-SHA256(pepper, key_id ":" secret)`, so verification picks the pepper of the key that produced the digest. Untagged 32-byte digests written before key IDs existed are verified against the active key and then the previous key. A credential verified under the previous key or an untagged digest is re-hashed under the active key on that request (compare-and-swap on the old digest). Authorization codes keep an untagged digest under the active key only, because they are looked up by digest and expire after 60 s.
+- **Refresh-token envelope (v2)**: `users.refresh_token_enc` is `"dv2\x00" || key_id(8) || nonce(12) || AES-256-GCM(token)`, with AAD `"davd-refresh-token-v2\x00" || "dv2\x00" || key_id || user_id`. Binding `user_id` means a ciphertext copied to another user's row fails to decrypt. Legacy ciphertexts (`nonce || AES-256-GCM(token)`, no AAD) are still decrypted, and hourly revalidation re-encrypts any legacy or previous-key ciphertext as a v2 envelope under the active key even when the IdP does not rotate the refresh token.
+- **Retained previous key**: `<data_dir>/davd.key.previous` (`0600`) exists only during a routine rotation (§6.6). While present it is loaded as a decrypt/verify-only key: cookies and refresh tokens are always produced under the active key, cookies issued under the previous key stay readable, and credentials re-key on use.
+- **Durable key installs**: Every key write (first start, `rotate-key`, `restore`) goes to a temporary file that is written, `fsync`ed, and renamed into place, followed by an `fsync` of `data_dir`; deleting `davd.key.previous` is also followed by a directory `fsync`. Any failure (including the directory `fsync`) aborts startup or the admin command. `restore` deletes the stale previous key, then installs `davd.key`, then the backup's previous key, so an interrupted restore can never pair a previous key with an unrelated `davd.key`.
+- **Rotation semantics**: `davd admin rotate-key` is offline-only in every mode: it acquires `davd.lock` and refuses to run while the server is up, because a running server keeps its keys in memory.
+  - `rotate-key` (compromise response, §6.3) deletes any `davd.key.previous` **before** atomically replacing `davd.key`, so a crash can never leave a compromised key accepted. Once `davd` starts, all sessions, App Passwords, OAuth broker grants, and stored IdP refresh tokens are invalid (files and user accounts remain intact).
+  - `rotate-key --keep-previous` (routine rotation, §6.6) first copies the current key to `davd.key.previous`, then installs a new `davd.key`. It refuses while a different previous key is still retained.
+  - `rotate-key --drop-previous` deletes `davd.key.previous` without generating a new key. It refuses while any unrevoked, unexpired credential, or the stored refresh token of any user who has one, still depends on that key, unless `--force` is passed. Refresh tokens of users without live credentials are not counted: nothing reads them, because minting a credential or approving a grant requires a fresh login that stores a new one.
 
 ### 3.2 Credential Entropy, Hashing & Constant-Time Verification
 
-- **Format**: `<prefix>_<12-char base62 key_id>_<43-char base62 secret><6-char base62 CRC32>`, where `<prefix>` is `davd` (App Password), `davd_oa` (OAuth access token), or `davd_or` (OAuth refresh token).
-- **Entropy**: `62^43 > 2^256` (**256 bits** of `crypto/rand` entropy per secret).
+- **Format**: `<prefix>_<12-char base62 key_id>_<43-char base62 secret><6-char base62 CRC32>`, where `<prefix>` is `davd` (App Password), `davd_oa` (OAuth access token), or `davd_or` (OAuth refresh token). The CRC32 covers `<prefix>_<key_id>_<secret>`.
+- **Entropy**: Each secret is 32 bytes from `crypto/rand`, encoded as a zero-padded 43-character base62 number (`62^43 > 2^256`, so the encoding is lossless): exactly **256 bits** of entropy per secret.
 - **Why keyed `HMAC-SHA256` instead of Argon2id**: Passwords are never human-chosen; 256-bit CSPRNG secrets are infeasible to offline brute-force even with a fast MAC, while `HMAC-SHA256` prevents CPU-exhaustion DoS during high-QPS WebDAV bursts (thousands of `PROPFIND`/`GET`/`PUT` calls per minute).
 - **Pre-DB rejection & constant-time comparison**: Malformed prefixes/lengths and invalid CRC32 checksums are rejected before touching SQLite or the cache; these checks depend only on public token structure, not secret material. Secret digests are verified exclusively via `crypto/subtle.ConstantTimeCompare`.
 - **Secret scanning**: Distinct prefixes (`davd_`, `davd_oa_`, `davd_or_`) + embedded CRC32 checksum allow automated secret scanners (such as GitHub Secret Scanning) to detect leaked credentials with near-zero false positives.
@@ -145,7 +151,7 @@ On first start, `davd` generates a **256-bit (32-byte)** random master key from 
 - **PKCE**: Mandatory `S256` (SHA-256) on both upstream OIDC browser logins and `davd`'s own OAuth 2.0 broker (`plain` is rejected).
 - **Canonical user IDs**: `hex(SHA-256(issuer + "\x00" + sub))` — immutable, collision-resistant, path-safe, immune to email/username reassignment.
 - **Outbound TLS**: `auth.NewHTTPClient` enforces `tls.VersionTLS12` minimum with system root CAs (`SSL_CERT_FILE`/`SSL_CERT_DIR` for internal IdP CAs; `InsecureSkipVerify` is never supported).
-- **Outbound URL & redirect hardening**: Discovery `jwks_uri` and `userinfo_endpoint` MUST be `https://` (implemented). Discovery `authorization_endpoint` and `token_endpoint` MUST also be `https://`, and the outbound client's `CheckRedirect` MUST refuse any `https` → `http` downgrade on token, `userinfo`, and JWKS calls, since a downgraded token call would expose the client secret and authorization codes (planned; §1.1).
+- **Outbound URL & redirect hardening**: `oidc.issuer` and the discovered `authorization_endpoint`, `token_endpoint`, `jwks_uri`, and `userinfo_endpoint` MUST be `https://` URLs; discovery fails (and login stays unavailable) otherwise. The outbound client's `CheckRedirect` refuses any redirect to a non-`https` URL and stops after 10 redirects, since a downgraded token call would expose the client secret, authorization codes, and refresh tokens.
 
 ---
 
@@ -155,10 +161,10 @@ Each row lists the controls that are implemented today. The last column states t
 
 | Category | Threat | Primary Controls | Residual Risk / Reference |
 | --- | --- | --- | --- |
-| **Spoofing** | Reverse-proxy bypass or `X-Forwarded-For`/`Proto` spoofing | Loopback/Unix default bind; CIDR-checked `trusted_proxies`; right-to-left XFF parsing failing closed on malformed tokens; `RequireHTTPS` (`403`) before auth; proxy auth headers stripped unconditionally | Misconfigured wide CIDR (`0.0.0.0/0`) defeats trust boundary ([DEPLOYMENT.md](./DEPLOYMENT.md) §3) |
+| **Spoofing** | Reverse-proxy bypass or `X-Forwarded-For`/`Proto` spoofing | Loopback/Unix default bind; CIDR-checked `trusted_proxies`; right-to-left XFF parsing failing closed on malformed tokens; `RequireHTTPS` (`403`) before auth; proxy identity headers (`Remote-User`, `X-Forwarded-User`, `X-Auth-Request-*`, …) stripped unconditionally | Misconfigured wide CIDR (`0.0.0.0/0`) defeats trust boundary ([DEPLOYMENT.md](./DEPLOYMENT.md) §3) |
 | **Spoofing** | OIDC token forgery, `alg: none`, HS256 confusion, or IdP token replay on `/dav` | IdP tokens never accepted on `/dav/*`; asymmetric JWS allowlist; strict `iss`/`aud`/`exp`/`nonce` checks; step-up `auth_time` required (`max_age=600`) | Depends on IdP honoring `max_age` & signing integrity ([AUTH.md](./AUTH.md) §4.1, §7) |
-| **Spoofing** | Brute-force / credential stuffing on `/dav` Basic/Bearer or `/_/oauth/token` | 256-bit CSPRNG secrets; CRC32 pre-DB check; per-IP (`20/min`) and per-`key_id` (`10/min`) auth-failure limits; credential-less `401` probes excluded; no whole-account lockout | Shared NAT IP may hit per-IP limit under attack. The per-`key_id` limit also blocks the *valid* secret: anyone who knows a credential's `key_id` (non-secret; embedded in the token and logged) can keep that one credential answering `429` by sending `10` bad secrets per minute. Other credentials and the account are unaffected ([AUTH.md](./AUTH.md) §6) |
-| **Spoofing** | Stolen portal session cookie | `__Host-` `Secure; HttpOnly; SameSite=Lax` cookie, encrypted and authenticated under HKDF subkeys; `8 h` absolute lifetime; disabled/deleted users rejected on authenticated portal requests; minting credentials or approving OAuth grants additionally requires step-up `auth_time ≤ 10 min` | Logout only clears the cookie in the browser; a copied cookie stays valid until its `8 h` expiry unless the user is disabled/deleted or `davd.key` is rotated ([AUTH.md](./AUTH.md) §4.3) |
+| **Spoofing** | Brute-force / credential stuffing on `/dav` Basic/Bearer or `/_/oauth/token` | 256-bit CSPRNG secrets; CRC32 pre-DB check; per-IP (`20/min`) and per-`key_id` (`10/min`) auth-failure limits; credential-less `401` probes excluded; no whole-account lockout. The per-`key_id` limit is checked only after a wrong secret, so failures sent by someone who knows the non-secret `key_id` never lock out the valid credential | Shared NAT IP may hit per-IP limit under attack ([AUTH.md](./AUTH.md) §6) |
+| **Spoofing** | Stolen portal session cookie | `__Host-` `Secure; HttpOnly; SameSite=Lax` cookie, encrypted and authenticated under HKDF subkeys; `8 h` absolute lifetime; disabled/deleted users rejected on authenticated portal requests; minting credentials or approving OAuth grants additionally requires step-up `auth_time ≤ 10 min` | Logout only clears the cookie in the browser; a copied cookie stays valid until its `8 h` expiry unless the user is disabled/deleted or `davd.key` is rotated without `--keep-previous` ([AUTH.md](./AUTH.md) §4.3) |
 | **Spoofing** | Consent phishing by a malicious self-registered OAuth client (spoofed `client_name`) | Consent page labels the client **"unverified app"** and shows the redirect target and signed-in account; every grant is scoped to a single vault, can be downgraded to read-only, requires step-up `auth_time ≤ 10 min`, and is listed with a **Revoke** button on the vault page | A user who approves a malicious app grants it that vault until revoked or the grant expires ([AUTH.md](./AUTH.md) §2.3–§2.5) |
 | **Spoofing** | Account takeover via IdP email/username reassignment | Users & storage roots keyed exclusively by immutable `SHA-256(issuer + "\x00" + sub)` | Changing `oidc.issuer` orphans existing accounts ([UPGRADES.md](./UPGRADES.md) §6.3) |
 | **Tampering** | Path traversal (`../`), NUL injection, symlink TOCTOU escape, `.davd-tmp` access | Per-request `os.Root`; component-wise `openat(O_NOFOLLOW)`; `filteredDir` `fstatat(AT_SYMLINK_NOFOLLOW)` (incl. `DT_UNKNOWN`); NFC path normalization; `.davd-tmp` blocked everywhere | Out-of-band hard links / bind mounts require exclusive `data_dir` ([STORAGE.md](./STORAGE.md) §2.3) |
@@ -182,10 +188,10 @@ Each row lists the controls that are implemented today. The last column states t
 ## 5. Supply-Chain, Build & Dependency Security
 
 1. **Minimal dependency surface**: Prefer Go standard library (`os.Root`, `crypto/hkdf`, `http.CrossOriginProtection`, `log/slog`) and small, audited libraries; avoid broad frameworks.
-2. **Exact Go toolchain & vulnerability scanning**: `go.mod` pins the latest Go patch release via `toolchain`; CI installs Go from `go.mod` and runs `govulncheck ./...` on every PR and push. Patch Go promptly when stdlib CVEs ship.
+2. **Exact Go toolchain & vulnerability scanning**: `go.mod` pins an exact Go patch release via `toolchain`, kept on the latest patch; CI installs Go from `go.mod` and runs `govulncheck ./...` on every pull request, merge-queue run, and push to `main`. Patch Go promptly when stdlib CVEs ship.
 3. **Pinned CI actions & dependency updates**: All GitHub Actions are pinned via `gh actions-lock --verify`; Dependabot monitors Go modules, GitHub Actions, and Docker base images.
 4. **Vendored fork CVE monitoring**: `.github/workflows/upstream-webdav-diff.yml` diffs `internal/dav/webdav` against `golang.org/x/net` weekly and files/updates a tracking issue whenever upstream commits land (compensating for `govulncheck` not scanning vendored copies).
-5. **Static analysis & fuzzing**: `gosec`, `bidichk`, `bodyclose`, `sqlclosecheck`, `rowserrcheck`, and `nolintlint` run in CI alongside 20-second fuzz runs across all untrusted parsers (see [TESTING.md](./TESTING.md) §5).
+5. **Static analysis & fuzzing**: `gosec`, `bidichk`, `bodyclose`, `sqlclosecheck`, `rowserrcheck`, and `nolintlint` run in CI alongside a 20-second run of every Go fuzz target, which cover the untrusted-input parsers listed in [TESTING.md](./TESTING.md) §5.
 6. **Release provenance & test-stub exclusion**: Release images are built multi-arch (`linux/amd64`, `linux/arm64`) with `CGO_ENABLED=0 -trimpath`, published with SBOM and SLSA provenance (`provenance: mode=max`), and MUST NEVER include `-tags davdtest` (enforced by `scripts/check-no-davdtest.sh` against the CI build and the shipped release binaries).
 
 ---
@@ -194,12 +200,12 @@ Each row lists the controls that are implemented today. The last column states t
 
 ### 6.1 Suspected Single App Password or OAuth App Compromise
 
-1. Identify the credential via `davd admin tokens list --user <user-id>` (or ask the user to revoke it on the vault page in `/_/account`).
+1. Identify the credential via `davd admin tokens list --user <user-id>` (or ask the user to revoke it on the vault's page, `/_/vaults/<name>`, which lists its App Passwords and Connected Apps).
 2. Revoke immediately:
    - App Password: `davd admin tokens revoke <key-id>`
    - OAuth grant: revoke via portal **Connected Apps → Revoke** or `davd admin tokens revoke-grant <grant-id>` (invalidates the entire access + refresh token family).
 
-   The running server picks up the revocation through `auth_epoch` within **1 second**, without waiting for its 60-second credential cache to expire.
+   The running server polls `auth_epoch` every second and drops cached credentials when it changes, so the revocation normally takes effect within **1 second**. If polling fails, the server logs a warning and the 60-second credential cache TTL bounds the delay instead.
 3. Review `audit=true` logs and access logs for `key_id` / `user_id` / `client_ip` to assess affected files.
 
 ### 6.2 Urgent Account Compromise or Employee Offboarding
@@ -208,7 +214,7 @@ Each row lists the controls that are implemented today. The last column states t
    ```sh
    davd admin users disable --config /etc/davd/config.yaml <user-id>
    ```
-   *(Waiting for IdP offboarding alone takes up to 1 hour in the normal case; running `users disable` cuts access within 1 second.)*
+   *(Waiting for IdP offboarding alone takes up to 1 hour in the normal case. After `users disable`, portal requests are refused immediately because each one re-reads the user, and `/dav` credentials stop working within about 1 second through `auth_epoch`, or at most 60 seconds if `auth_epoch` polling is failing.)*
 2. To schedule full data removal (30-day retention) and revoke all tokens at once:
    ```sh
    davd admin users delete --config /etc/davd/config.yaml <user-id>
@@ -216,7 +222,7 @@ Each row lists the controls that are implemented today. The last column states t
 
 ### 6.3 Master Key (`davd.key`) Compromise or Database Exfiltration
 
-If `<data_dir>/davd.key` or `davd.db` is exposed:
+If `<data_dir>/davd.key`, `davd.key.previous`, or `davd.db` is exposed:
 
 1. Stop `davd`, rotate the master key, then start `davd` again. Rotation is offline-only and refuses to run while the server holds `davd.lock` (§3.1):
    ```sh
@@ -224,7 +230,7 @@ If `<data_dir>/davd.key` or `davd.db` is exposed:
    davd admin rotate-key --config /etc/davd/config.yaml
    # 2. Start the server so it loads the new key
    ```
-   Once `davd` starts with the new key, **every** browser session, App Password, OAuth broker token, and encrypted IdP refresh token is invalid. User files and accounts are unaffected.
+   Do **not** pass `--keep-previous` here: plain `rotate-key` also deletes any retained `davd.key.previous`. Once `davd` starts with the new key, **every** browser session, App Password, OAuth broker token, and encrypted IdP refresh token is invalid. User files and accounts are unaffected.
 2. Rotate `oidc.client_secret_file` at the OIDC IdP (if host/secrets access is suspected) and revoke active IdP offline sessions for affected users if both `davd.key` and `davd.db` were exfiltrated together (which would allow offline decryption of `users.refresh_token_enc`).
 3. Audit recent `oauth_token_issued`, `token_minted`, and `admin_*` logs.
 
@@ -235,3 +241,20 @@ Restoring a pre-upgrade SQLite backup ([UPGRADES.md](./UPGRADES.md) §7.3) rever
 ### 6.5 Security Patch Release Policy
 
 - Security fixes SHOULD ship as **patch releases (`vX.Y.Z`)** with zero SQLite schema migrations and zero breaking config changes so operators can deploy them immediately with a drop-in binary/image swap and zero-risk rollback (see [UPGRADES.md](./UPGRADES.md) §2.2).
+
+### 6.6 Routine Master-Key Rotation
+
+Routine rotation limits how long one key stays in use without logging everyone out. It needs two short restarts:
+
+1. Stop `davd`, then retain the current key and install a new one:
+   ```sh
+   davd admin rotate-key --keep-previous --config /etc/davd/config.yaml
+   ```
+2. Start `davd`. Browser sessions issued under the previous key remain valid until they expire (≤ 8 h). Each App Password or OAuth token is re-hashed under the new key the next time it is used, and the stored IdP refresh tokens of users with live credentials are re-encrypted at the next hourly revalidation.
+3. After a window long enough for your clients to sync (for example, a week), stop `davd` and finish the rotation:
+   ```sh
+   davd admin rotate-key --drop-previous --config /etc/davd/config.yaml
+   ```
+   The command refuses and reports counts while live credentials or refresh tokens still depend on the previous key. Re-run it later, or add `--force` to invalidate the remaining ones; their owners mint new App Passwords or reconnect their apps. Then start `davd`.
+
+Every step emits `admin_rotate_key` with `mode` (`keep_previous` or `drop_previous`) and the key fingerprints ([OBSERVABILITY.md](./OBSERVABILITY.md) §3).

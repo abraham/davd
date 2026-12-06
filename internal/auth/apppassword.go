@@ -188,7 +188,7 @@ type cachedAppToken struct {
 // passwords and OAuth broker tokens) with HMAC-SHA256 digests and 60 s caching.
 type AppPasswordService struct {
 	store         store.Store
-	pepper        []byte
+	keys          *MasterKey
 	requiredGroup string
 	now           func() time.Time
 	cache         *expirable.LRU[string, cachedAppToken]
@@ -205,11 +205,12 @@ func WithAppPasswordClock(fn func() time.Time) AppPasswordOption {
 	}
 }
 
-// NewAppPasswordService creates an AppPasswordService using the HKDF-derived pepper.
+// NewAppPasswordService creates an AppPasswordService using the HKDF-derived pepper of mk
+// (and of mk.Previous, for credentials hashed before a routine key rotation).
 func NewAppPasswordService(st store.Store, mk *MasterKey, requiredGroup string, opts ...AppPasswordOption) *AppPasswordService {
 	s := &AppPasswordService{
 		store:         st,
-		pepper:        mk.AppPasswordPepper,
+		keys:          mk,
 		requiredGroup: requiredGroup,
 		now:           time.Now,
 		cache:         expirable.NewLRU[string, cachedAppToken](appTokenCacheSize, nil, appTokenCacheTTL),
@@ -278,9 +279,10 @@ func (s *AppPasswordService) InvalidateTokens(keyIDs []string) {
 }
 
 // hashOAuthCode returns the HMAC digest under which an authorization code is stored.
-// The "oauth-code" domain cannot collide with 12-character base62 key IDs.
+// The "oauth-code" domain cannot collide with 12-character base62 key IDs. Codes are looked
+// up by digest and live 60 s, so they use only the active key and are never key-tagged.
 func (s *AppPasswordService) hashOAuthCode(code string) []byte {
-	return s.hashSecret("oauth-code", code)
+	return hmacSecret(s.keys.AppPasswordPepper, "oauth-code", code)
 }
 
 // newOAuthTokenPair builds (but does not persist) a grant's access token and, when
@@ -374,7 +376,7 @@ func (s *AppPasswordService) lookupCredential(ctx context.Context, parsed Parsed
 		}
 		return nil, err
 	}
-	if subtle.ConstantTimeCompare(s.hashSecret(parsed.KeyID, parsed.Secret), tok.SecretHash) != 1 || tok.Kind != kind {
+	if ok, _ := s.verifySecret(parsed.KeyID, parsed.Secret, tok.SecretHash); !ok || tok.Kind != kind {
 		return nil, ErrInvalidAppPassword
 	}
 	return tok, nil
@@ -405,8 +407,8 @@ func (s *AppPasswordService) authenticate(ctx context.Context, parsed ParsedAppP
 
 	// Verify HMAC-SHA256 digest in constant time, and that the credential is used only
 	// through its own scheme (app passwords via Basic, access tokens via Bearer).
-	expectedHash := s.hashSecret(parsed.KeyID, parsed.Secret)
-	if subtle.ConstantTimeCompare(expectedHash, entry.token.SecretHash) != 1 || entry.token.Kind != kind {
+	ok, stale := s.verifySecret(parsed.KeyID, parsed.Secret, entry.token.SecretHash)
+	if !ok || entry.token.Kind != kind {
 		return nil, ErrInvalidAppPassword
 	}
 
@@ -423,6 +425,9 @@ func (s *AppPasswordService) authenticate(ctx context.Context, parsed ParsedAppP
 	}
 	if s.requiredGroup != "" && !slices.Contains(entry.user.GroupsSnapshot, s.requiredGroup) {
 		return nil, ErrForbidden
+	}
+	if stale {
+		s.rekeySecretHash(ctx, parsed, entry)
 	}
 
 	// Throttled hot-path usage tracking (coalesced in SQLiteStore, flushed <= 1/min).
@@ -442,8 +447,66 @@ func (s *AppPasswordService) authenticate(ctx context.Context, parsed ParsedAppP
 	}, nil
 }
 
+// secretHashV2Tag starts every key-tagged digest: tag || master key ID || HMAC-SHA256.
+// Untagged 32-byte digests predate key IDs and are verified against every retained key.
+const (
+	secretHashV2Tag = 0x02
+	secretHashV2Len = 1 + KeyIDSize + sha256.Size
+)
+
+// hashSecret returns the key-tagged digest stored for a new credential under the active key.
 func (s *AppPasswordService) hashSecret(keyID, secret string) []byte {
-	mac := hmac.New(sha256.New, s.pepper)
+	out := make([]byte, 0, secretHashV2Len)
+	out = append(out, secretHashV2Tag)
+	out = append(out, s.keys.ID()...)
+	return append(out, hmacSecret(s.keys.AppPasswordPepper, keyID, secret)...)
+}
+
+// verifySecret reports whether secret matches the stored digest, and whether that digest
+// should be replaced by one under the active key (legacy untagged or previous-key digest).
+func (s *AppPasswordService) verifySecret(keyID, secret string, stored []byte) (ok, stale bool) {
+	if len(stored) == secretHashV2Len && stored[0] == secretHashV2Tag {
+		k := s.keys.keyByID(stored[1 : 1+KeyIDSize])
+		if k == nil {
+			return false, false
+		}
+		if subtle.ConstantTimeCompare(hmacSecret(k.AppPasswordPepper, keyID, secret), stored[1+KeyIDSize:]) != 1 {
+			return false, false
+		}
+		return true, k != s.keys
+	}
+	for _, k := range s.keys.keys() {
+		if subtle.ConstantTimeCompare(hmacSecret(k.AppPasswordPepper, keyID, secret), stored) == 1 {
+			return true, true
+		}
+	}
+	return false, false
+}
+
+// rekeySecretHash replaces a verified credential's digest with one under the active key so
+// it keeps working after the previous key is dropped. Failure only delays re-keying.
+func (s *AppPasswordService) rekeySecretHash(ctx context.Context, parsed ParsedAppPassword, entry cachedAppToken) {
+	newHash := s.hashSecret(parsed.KeyID, parsed.Secret)
+	if err := s.store.UpdateAppTokenSecretHash(ctx, parsed.KeyID, entry.token.SecretHash, newHash); err != nil {
+		return
+	}
+	tok := *entry.token
+	tok.SecretHash = newHash
+	entry.token = &tok
+	s.cache.Add(parsed.KeyID, entry)
+}
+
+// SecretHashKeyID returns the master key ID a stored credential digest is tagged with, or
+// nil for a legacy untagged digest.
+func SecretHashKeyID(stored []byte) []byte {
+	if len(stored) == secretHashV2Len && stored[0] == secretHashV2Tag {
+		return stored[1 : 1+KeyIDSize]
+	}
+	return nil
+}
+
+func hmacSecret(pepper []byte, keyID, secret string) []byte {
+	mac := hmac.New(sha256.New, pepper)
 	_, _ = mac.Write([]byte(keyID))
 	_, _ = mac.Write([]byte{':'})
 	_, _ = mac.Write([]byte(secret))

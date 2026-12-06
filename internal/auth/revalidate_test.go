@@ -429,7 +429,7 @@ func TestRevalidationDuringIdPOutageFailsClosedAfter24Hours(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EnsureUser: %v", err)
 	}
-	encRT, err := mk.EncryptRefreshToken("rt-carol")
+	encRT, err := mk.EncryptRefreshToken(u.ID, "rt-carol")
 	if err != nil {
 		t.Fatalf("EncryptRefreshToken: %v", err)
 	}
@@ -560,7 +560,7 @@ func TestRevalidationGroupSources(t *testing.T) {
 			if err != nil {
 				t.Fatalf("EnsureUser: %v", err)
 			}
-			encRT, err := mk.EncryptRefreshToken("rt-carol")
+			encRT, err := mk.EncryptRefreshToken(u.ID, "rt-carol")
 			if err != nil {
 				t.Fatalf("EncryptRefreshToken: %v", err)
 			}
@@ -622,7 +622,7 @@ func TestRevalidationRefreshErrorClassification(t *testing.T) {
 			if err != nil {
 				t.Fatalf("EnsureUser: %v", err)
 			}
-			encRT, err := mk.EncryptRefreshToken("rt-dave")
+			encRT, err := mk.EncryptRefreshToken(u.ID, "rt-dave")
 			if err != nil {
 				t.Fatalf("EncryptRefreshToken: %v", err)
 			}

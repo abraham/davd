@@ -174,11 +174,11 @@ Every `admin_*` event (and `admin_command_failed`) additionally carries operator
 | `admin_quota_set` | `INFO` | `user_id`, `quota` | `davd admin quota set` |
 | `admin_token_revoke` | `INFO` | `key_id` | `davd admin tokens revoke` |
 | `admin_reconcile` | `INFO` | `users_scanned`, `shares_scanned`, `total_bytes`, `non_nfc_count` | `davd admin reconcile` |
-| `admin_backup` | `INFO` | `dest`, `key_backed_up`, `format_backed_up` | `davd admin backup` |
-| `admin_restore` | `INFO` | `source`, `restored_schema_version`, `key_restored`, `key_changed` | `davd admin restore` |
+| `admin_backup` | `INFO` | `dest`, `key_backed_up`, `previous_key_backed_up`, `format_backed_up` | `davd admin backup` |
+| `admin_restore` | `INFO` | `source`, `restored_schema_version`, `key_restored`, `key_changed`, `previous_key_restored` | `davd admin restore` |
 | `admin_migrate_up` | `INFO` | `from_version`, `to_version`, `applied_count`, `from_storage_format`, `to_storage_format`, `duration_ms` | `davd admin migrate up` |
 | `auto_migrate_up` | `INFO` | *(same as `admin_migrate_up`, without `actor_*`)* | Startup migration applied under `auto_migrate: true` |
-| `admin_rotate_key` | `INFO` | `data_dir`, `old_key_fingerprint`, `new_key_fingerprint` | `davd admin rotate-key`. Fingerprint = first 16 hex chars of `SHA-256("davd-key-fingerprint\x00" ‖ key)`; non-secret, lets responders confirm which key a backup or host holds |
+| `admin_rotate_key` | `INFO` | `data_dir`, `mode`, `old_key_fingerprint`, `new_key_fingerprint`; `stale_credentials`, `stale_refresh_tokens` when `mode=drop_previous` | `davd admin rotate-key`. `mode` is `invalidate_all` (default), `keep_previous`, or `drop_previous`; for `drop_previous`, `old_key_fingerprint` is the dropped previous key, `new_key_fingerprint` the unchanged active key, and the counts are the credentials and refresh tokens that `--force` invalidated. Fingerprint = first 16 hex chars of `SHA-256("davd-key-fingerprint\x00" ‖ key)`; non-secret, lets responders confirm which key a backup or host holds |
 | `admin_command_failed` | `WARN` | `command`, `error` | A mutating `davd admin` command (`users disable`/`enable`/`delete`, `tokens revoke`/`revoke-grant`, `quota set`, `reconcile`, `restore`, `migrate up`, `rotate-key`) exited with an operational error (exit code `1`; usage errors exit `2` and are not audited). `command` is the fixed subcommand path (e.g. `users disable`), never raw argv; `error` is the command's final `stderr` error line |
 
 ### 3.6 Durable Admin Audit Trail (`audit_events`)
@@ -316,11 +316,11 @@ All mutating subcommands emit their audit event on `stderr`, persist it to `audi
 | `tokens revoke-grant <grant-id>` | No (online safe) | `Strict` | `oauth_grant_revoked` (`via=admin_cli`) | Revokes an entire OAuth grant family (all access + refresh tokens sharing `grant_id`); bumps `auth_epoch` |
 | `quota set <user-id> <size\|default>` | No (online safe) | `Strict` | `admin_quota_set` | Sets or resets per-user `users.quota_bytes` override (applied immediately on next request via `MountResolver`) |
 | `reconcile` | **Yes (offline only)** | `Strict` | `reconcile_completed`, `admin_reconcile` | Must run with server stopped so in-memory server counters do not overwrite reconciled `used_bytes`; reports non-NFC filenames |
-| `backup <dest-dir>` | No (online safe) | `Raw` | `admin_backup` | Online `VACUUM INTO` snapshot of `davd.db` + `davd.key` + `davd.format` (works regardless of schema version) |
-| `restore [--keep-existing-key] <dir>` | **Yes (offline only)** | `Raw` | `admin_restore` | Integrity-checks backup, enforces `davd.key` pairing, removes stale `-wal`/`-shm`, atomically restores (see [UPGRADES.md](./UPGRADES.md) §7.3) |
+| `backup <dest-dir>` | No (online safe) | `Raw` | `admin_backup` | Online `VACUUM INTO` snapshot of `davd.db` + `davd.key` (+ `davd.key.previous` during a routine rotation) + `davd.format` (works regardless of schema version) |
+| `restore [--keep-existing-key] <dir>` | **Yes (offline only)** | `Raw` | `admin_restore` | Integrity-checks backup, enforces `davd.key` pairing (restoring the backup's `davd.key.previous`, or removing a stale one), removes stale `-wal`/`-shm`, atomically restores (see [UPGRADES.md](./UPGRADES.md) §7.3) |
 | `migrate status [--check]` | No (read-only) | `Inspect` | *(read-only)* | Zero-mutation inspection of SQLite schema and `davd.format` versions |
 | `migrate up` | **Yes (offline only)** | `Migrate` | `admin_migrate_up` | Applies pending forward SQLite and `davd.format` migrations |
-| `rotate-key` | **Yes (offline only)** | `Raw` (audit row only) | `admin_rotate_key` | Atomically replaces `<data_dir>/davd.key`, invalidating all sessions, App Passwords, OAuth grants, and stored IdP refresh tokens on next start. Requires the server to be stopped: a running server keeps the old key in memory and would keep accepting old credentials (and sealing new rows with the old key) until restart, which defeats rotation during incident response |
+| `rotate-key [--keep-previous \| --drop-previous [--force]]` | **Yes (offline only)** | `Raw` (audit row only); `Strict` reads for `--drop-previous` | `admin_rotate_key` | Default: deletes any `davd.key.previous`, then atomically replaces `<data_dir>/davd.key`, invalidating all sessions, App Passwords, OAuth grants, and stored IdP refresh tokens on next start. `--keep-previous` retains the current key as `davd.key.previous` so existing credentials keep working and re-key on use; `--drop-previous` deletes it once no live credential depends on it (or with `--force`) ([SECURITY.md](./SECURITY.md) §3.1, §6.6). Every mode requires the server to be stopped: a running server keeps its keys in memory and would keep accepting old credentials (and sealing new rows with the old key) until restart, which defeats rotation during incident response |
 
 ---
 

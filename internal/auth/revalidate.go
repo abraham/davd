@@ -193,7 +193,7 @@ func (r *Revalidator) RevalidateUser(ctx context.Context, u *store.User) error {
 		return nil
 	}
 
-	refreshToken, err := r.masterKey.DecryptRefreshToken(u.RefreshTokenEnc)
+	refreshToken, encCurrent, err := r.masterKey.DecryptRefreshToken(u.ID, u.RefreshTokenEnc)
 	if err != nil {
 		audit.Warn(ctx, r.logger, audit.EventRevalidationError, "user_id", u.ID, "stage", "decrypt_refresh_token")
 		return err
@@ -242,9 +242,15 @@ func (r *Revalidator) RevalidateUser(ctx context.Context, u *store.User) error {
 		return r.disableUser(ctx, u.ID)
 	}
 
+	// Store the rotated refresh token, or re-encrypt an unrotated one that is still a
+	// legacy ciphertext or sealed under the previous master key.
 	var encRT []byte
-	if tok.RefreshToken != "" && tok.RefreshToken != refreshToken {
-		encRT, err = r.masterKey.EncryptRefreshToken(tok.RefreshToken)
+	newRT := tok.RefreshToken
+	if newRT == "" {
+		newRT = refreshToken
+	}
+	if newRT != refreshToken || !encCurrent {
+		encRT, err = r.masterKey.EncryptRefreshToken(u.ID, newRT)
 		if err != nil {
 			r.statErrors.Add(1)
 			return fmt.Errorf("encrypt rotated refresh token: %w", err)

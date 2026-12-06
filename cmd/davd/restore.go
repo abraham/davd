@@ -100,6 +100,27 @@ func runAdminRestore(ctx context.Context, defaultCfg string, args []string, stdo
 		}
 	}
 
+	// The previous key belongs to the restored davd.key: restore it when the backup has
+	// one, and remove a stale one otherwise, so the key pair never diverges.
+	srcPrevKeyPath := filepath.Join(backupDir, auth.PreviousMasterKeyFilename)
+	var (
+		srcPrevKeyBytes []byte
+		hasSrcPrevKey   bool
+	)
+	if hasSrcKey {
+		//nolint:gosec // srcPrevKeyPath is joined from explicit CLI backupDir and fixed PreviousMasterKeyFilename
+		if rawKey, readErr := os.ReadFile(srcPrevKeyPath); readErr == nil {
+			if _, deriveErr := auth.DeriveMasterKey(rawKey); deriveErr != nil {
+				fmt.Fprintf(stderr, "restore: invalid backup previous master key %q: %v\n", srcPrevKeyPath, deriveErr)
+				return 1
+			}
+			srcPrevKeyBytes, hasSrcPrevKey = rawKey, true
+		} else if !errors.Is(readErr, os.ErrNotExist) {
+			fmt.Fprintf(stderr, "restore: read backup previous master key %q: %v\n", srcPrevKeyPath, readErr)
+			return 1
+		}
+	}
+
 	// Validate optional davd.format file in backup.
 	srcFormatPath := filepath.Join(backupDir, storage.FormatFilename)
 	var (
@@ -139,9 +160,22 @@ func runAdminRestore(ctx context.Context, defaultCfg string, args []string, stdo
 		return 1
 	}
 	if hasSrcKey {
-		if err := atomicWriteBytes(cfg.DataDir, dstKeyPath, ".davd-restore-key-*", srcKeyBytes, 0o600); err != nil {
+		// Order matters for crash safety: drop the stale previous key, then install davd.key,
+		// then the backup's previous key, each durably. An interrupted restore can leave a key
+		// without its previous key, never a previous key paired with an unrelated davd.key.
+		if _, err := auth.DropPreviousMasterKey(cfg.DataDir); err != nil {
+			fmt.Fprintf(stderr, "restore: remove stale %s: %v\n", auth.PreviousMasterKeyFilename, err)
+			return 1
+		}
+		if err := auth.WriteMasterKeyFile(cfg.DataDir, auth.MasterKeyFilename, srcKeyBytes); err != nil {
 			fmt.Fprintf(stderr, "restore: install davd.key: %v\n", err)
 			return 1
+		}
+		if hasSrcPrevKey {
+			if err := auth.WriteMasterKeyFile(cfg.DataDir, auth.PreviousMasterKeyFilename, srcPrevKeyBytes); err != nil {
+				fmt.Fprintf(stderr, "restore: install %s: %v\n", auth.PreviousMasterKeyFilename, err)
+				return 1
+			}
 		}
 	}
 	if hasSrcFormat {
@@ -164,10 +198,14 @@ func runAdminRestore(ctx context.Context, defaultCfg string, args []string, stdo
 		"restored_schema_version", restoredStatus.CurrentVersion,
 		"key_restored", hasSrcKey,
 		"key_changed", keyChanged,
+		"previous_key_restored", hasSrcPrevKey,
 	)
 	fmt.Fprintf(stdout, "restored backup from %s (schema v%d", backupDir, restoredStatus.CurrentVersion)
 	if hasSrcKey {
 		fmt.Fprint(stdout, ", davd.key")
+	}
+	if hasSrcPrevKey {
+		fmt.Fprint(stdout, ", "+auth.PreviousMasterKeyFilename)
 	}
 	if hasSrcFormat {
 		fmt.Fprint(stdout, ", davd.format")

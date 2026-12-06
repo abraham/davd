@@ -413,7 +413,7 @@ func TestAdminRestoreCLIAndKeyPairing(t *testing.T) {
 	if err := os.WriteFile(dbPath+"-wal", []byte("stale-wal-garbage"), 0o600); err != nil {
 		t.Fatalf("write stale wal: %v", err)
 	}
-	if _, err := auth.RotateMasterKey(dataDir); err != nil {
+	if _, err := auth.RotateMasterKey(dataDir, false); err != nil {
 		t.Fatalf("RotateMasterKey: %v", err)
 	}
 

@@ -43,7 +43,7 @@ type mockOIDCProvider struct {
 	tokenStatus   int // non-zero overrides the token endpoint's 200 status
 	jwksFetches   atomic.Int64
 	userInfoCalls atomic.Int64
-	badJWKSURL    string
+	discOverrides map[string]string // replaces discovery document fields
 }
 
 func newMockOIDCProvider(tb testing.TB) *mockOIDCProvider {
@@ -52,18 +52,18 @@ func newMockOIDCProvider(tb testing.TB) *mockOIDCProvider {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, r *http.Request) {
 		m.mu.RLock()
-		jwksURI := m.srv.URL + "/jwks"
-		if m.badJWKSURL != "" {
-			jwksURI = m.badJWKSURL
-		}
-		m.mu.RUnlock()
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		doc := map[string]any{
 			"issuer":                 m.srv.URL,
 			"authorization_endpoint": m.srv.URL + "/authorize",
 			"token_endpoint":         m.srv.URL + "/token",
-			"jwks_uri":               jwksURI,
+			"jwks_uri":               m.srv.URL + "/jwks",
 			"userinfo_endpoint":      m.srv.URL + "/userinfo",
-		})
+		}
+		for k, v := range m.discOverrides {
+			doc[k] = v
+		}
+		m.mu.RUnlock()
+		_ = json.NewEncoder(w).Encode(doc)
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, r *http.Request) {
 		m.jwksFetches.Add(1)
@@ -214,15 +214,17 @@ func TestJWKSForgedKidRateLimitedAndKeyRotation(t *testing.T) {
 
 func TestOIDCReadinessAndHTTPSDiscoveryEnforcement(t *testing.T) {
 	t.Parallel()
-	// Non-HTTPS jwks_uri must be rejected.
-	badIDP := newMockOIDCProvider(t)
-	badIDP.badJWKSURL = "http://insecure.example.com/jwks"
-	badSvc := auth.NewOIDCService(badIDP.srv.URL, badIDP.srv.Client(), slog.New(slog.DiscardHandler))
-	if err := badSvc.Init(t.Context()); err == nil || !strings.Contains(err.Error(), "https") {
-		t.Fatalf("expected https error for http jwks_uri, got %v", err)
-	}
-	if err := badSvc.ReadyCheck(t.Context()); !errors.Is(err, auth.ErrOIDCNotReady) {
-		t.Errorf("ReadyCheck before Init = %v, want ErrOIDCNotReady", err)
+	// Non-HTTPS IdP endpoints must be rejected.
+	for _, field := range []string{"authorization_endpoint", "token_endpoint", "jwks_uri", "userinfo_endpoint"} {
+		badIDP := newMockOIDCProvider(t)
+		badIDP.discOverrides = map[string]string{field: "http://insecure.example.com/" + field}
+		badSvc := auth.NewOIDCService(badIDP.srv.URL, badIDP.srv.Client(), slog.New(slog.DiscardHandler))
+		if err := badSvc.Init(t.Context()); err == nil || !strings.Contains(err.Error(), field) || !strings.Contains(err.Error(), "https") {
+			t.Fatalf("expected https error for http %s, got %v", field, err)
+		}
+		if err := badSvc.ReadyCheck(t.Context()); !errors.Is(err, auth.ErrOIDCNotReady) {
+			t.Errorf("ReadyCheck after rejected %s = %v, want ErrOIDCNotReady", field, err)
+		}
 	}
 
 	// Once Init succeeds, ReadyCheck stays healthy even if the IdP goes down (§7).
@@ -239,6 +241,47 @@ func TestOIDCReadinessAndHTTPSDiscoveryEnforcement(t *testing.T) {
 	idp.srv.Close() // Simulate IdP outage.
 	if err := svc.ReadyCheck(t.Context()); err != nil {
 		t.Errorf("ReadyCheck failed during IdP outage after startup succeeded: %v", err)
+	}
+}
+
+func TestNewHTTPClientRefusesHTTPSDowngradeRedirect(t *testing.T) {
+	t.Parallel()
+	var plainHits atomic.Int64
+	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plainHits.Add(1)
+	}))
+	t.Cleanup(plain.Close)
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/same-scheme" {
+			http.Redirect(w, r, "/ok", http.StatusFound)
+			return
+		}
+		if r.URL.Path == "/ok" {
+			return
+		}
+		http.Redirect(w, r, plain.URL+"/token", http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(tlsSrv.Close)
+
+	client := auth.NewHTTPClient(time.Second)
+	client.Transport = tlsSrv.Client().Transport // trust the test CA; keep davd's redirect policy
+
+	resp, err := client.Get(tlsSrv.URL + "/same-scheme")
+	if err != nil {
+		t.Fatalf("https → https redirect: %v", err)
+	}
+	_ = resp.Body.Close()
+
+	resp, err = client.Post(tlsSrv.URL+"/token", "application/x-www-form-urlencoded", strings.NewReader("refresh_token=secret"))
+	if err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("https → http redirect succeeded, want error")
+	}
+	if !strings.Contains(err.Error(), "non-https") {
+		t.Fatalf("redirect error = %v, want non-https refusal", err)
+	}
+	if got := plainHits.Load(); got != 0 {
+		t.Fatalf("plain-HTTP server received %d requests, want 0", got)
 	}
 }
 

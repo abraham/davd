@@ -107,8 +107,11 @@ type PortalHandler struct {
 
 	failureLimiter *AuthFailureLimiter
 
-	cookies *securecookie.SecureCookie
-	router  http.Handler
+	cookies *securecookie.SecureCookie // active key: encodes and decodes
+	// cookieDecoders is cookies followed by a codec for the previous master key (if
+	// retained), so cookies issued before a routine rotation stay readable.
+	cookieDecoders []securecookie.Codec
+	router         http.Handler
 }
 
 // PortalOption configures a PortalHandler (primarily for tests).
@@ -165,9 +168,17 @@ func NewPortalHandler(cfg PortalConfig, opts ...PortalOption) (*PortalHandler, e
 	}
 	logger := server.WithRequestContext(cfg.Logger)
 
-	sc := securecookie.New(cfg.MasterKey.CookieHashKey, cfg.MasterKey.CookieBlockKey)
-	sc.SetSerializer(securecookie.JSONEncoder{})
-	sc.MaxAge(int(SessionLifetime.Seconds()))
+	var cookieCodecs []*securecookie.SecureCookie
+	for _, k := range cfg.MasterKey.keys() {
+		sc := securecookie.New(k.CookieHashKey, k.CookieBlockKey)
+		sc.SetSerializer(securecookie.JSONEncoder{})
+		sc.MaxAge(int(SessionLifetime.Seconds()))
+		cookieCodecs = append(cookieCodecs, sc)
+	}
+	cookieDecoders := make([]securecookie.Codec, len(cookieCodecs))
+	for i, sc := range cookieCodecs {
+		cookieDecoders[i] = sc
+	}
 
 	var clonedShares []config.ShareConfig
 	if len(cfg.Shares) > 0 {
@@ -176,22 +187,23 @@ func NewPortalHandler(cfg PortalConfig, opts ...PortalOption) (*PortalHandler, e
 	}
 
 	p := &PortalHandler{
-		publicURL:     cfg.PublicURL,
-		oidc:          cfg.OIDC,
-		store:         cfg.Store,
-		localStore:    cfg.LocalStore,
-		quotaMgr:      cfg.QuotaManager,
-		shares:        clonedShares,
-		masterKey:     cfg.MasterKey,
-		appPasswords:  cfg.AppPasswords,
-		clientID:      cfg.ClientID,
-		clientSecret:  cfg.ClientSecret,
-		requiredGroup: cfg.RequiredGroup,
-		defaultQuota:  cfg.DefaultQuota,
-		httpClient:    httpClient,
-		logger:        logger,
-		now:           time.Now,
-		cookies:       sc,
+		publicURL:      cfg.PublicURL,
+		oidc:           cfg.OIDC,
+		store:          cfg.Store,
+		localStore:     cfg.LocalStore,
+		quotaMgr:       cfg.QuotaManager,
+		shares:         clonedShares,
+		masterKey:      cfg.MasterKey,
+		appPasswords:   cfg.AppPasswords,
+		clientID:       cfg.ClientID,
+		clientSecret:   cfg.ClientSecret,
+		requiredGroup:  cfg.RequiredGroup,
+		defaultQuota:   cfg.DefaultQuota,
+		httpClient:     httpClient,
+		logger:         logger,
+		now:            time.Now,
+		cookies:        cookieCodecs[0],
+		cookieDecoders: cookieDecoders,
 
 		failureLimiter: cfg.FailureLimiter,
 	}
@@ -482,7 +494,7 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 
 	var encRT []byte
 	if oauthTok.RefreshToken != "" {
-		encRT, err = p.masterKey.EncryptRefreshToken(oauthTok.RefreshToken)
+		encRT, err = p.masterKey.EncryptRefreshToken(u.ID, oauthTok.RefreshToken)
 		if err != nil {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			return
@@ -1603,7 +1615,7 @@ func (p *PortalHandler) readEncryptedCookie(r *http.Request, name string, dst an
 	if err != nil {
 		return err
 	}
-	return p.cookies.Decode(name, c.Value, dst)
+	return securecookie.DecodeMulti(name, c.Value, dst, p.cookieDecoders...)
 }
 
 func (p *PortalHandler) clearCookie(w http.ResponseWriter, name string) {

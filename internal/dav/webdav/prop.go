@@ -523,6 +523,10 @@ func findETag(ctx context.Context, fs FileSystem, ls LockSystem, name string, fi
 }
 
 func findSupportedLock(ctx context.Context, fs FileSystem, ls LockSystem, name string, fi os.FileInfo) (string, error) {
+	// Resources the caller cannot lock advertise no lock entries.
+	if !fsWritable(ctx, fs, name) {
+		return "", nil
+	}
 	return `` +
 		`<D:lockentry xmlns:D="DAV:">` +
 		`<D:lockscope><D:exclusive/></D:lockscope>` +

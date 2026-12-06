@@ -55,7 +55,7 @@ This specification is normative. Where the current implementation does not yet m
 - **Why `home/` is nested under `/dav/`**: Mounting the user's home at `/dav/home/` rather than `/dav/` guarantees that a user-created directory named `shared` can never collide with the `/dav/shared/` virtual mount.
 - **Virtual collections (`/` and `/shared`)**:
   - Read-only: `PUT` and `MKCOL` return `405 Method Not Allowed` (the collection already exists). `PROPPATCH`, `LOCK`, `DELETE`, and `MOVE` targeting them, and `COPY`/`MOVE` with them as `Destination`, return `403 Forbidden`.
-  - Report a fixed Unix-epoch modification time (`1970-01-01T00:00:00Z`), no dead properties, and an empty `DAV:supportedlock` (gap G10).
+  - Report a fixed Unix-epoch modification time (`1970-01-01T00:00:00Z`), no dead properties, and an empty `DAV:supportedlock`.
   - `/dav/shared/` exists **only** when the authenticated principal has at least read access to one configured share; otherwise requests to `/dav/shared` return `404 Not Found`.
   - Share entries under `/dav/shared/` are listed in deterministic lexicographic order by share name.
 - **Mount roots (`/dav/home` and `/dav/shared/<name>`)**: Cannot be deleted (`403`), moved (`403`), overwritten by `PUT` (`405`), or re-created by `MKCOL` (`405`).
@@ -164,7 +164,7 @@ and an `Allow` header determined by the target resource's state **and the caller
 | Existing collection | `OPTIONS, LOCK, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND` |
 | Existing regular file | `OPTIONS, LOCK, GET, HEAD, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND, PUT` |
 
-When the target is read-only for the caller (a virtual collection, a read-only mount or credential, or a strict ancestor of `path_prefix`), mutating methods (`PUT`, `MKCOL`, `DELETE`, `PROPPATCH`, `MOVE`, `LOCK`, `UNLOCK`) MUST be omitted. A read-only collection therefore advertises `OPTIONS, PROPFIND, COPY` and a read-only file `OPTIONS, GET, HEAD, PROPFIND, COPY` (gap G10). Mount roots, vault roots, and the `path_prefix` root MUST omit `DELETE` and `MOVE`.
+When the target is read-only for the caller (a virtual collection, a read-only mount or credential, or a strict ancestor of `path_prefix`), mutating methods (`PUT`, `MKCOL`, `DELETE`, `PROPPATCH`, `MOVE`, `LOCK`, `UNLOCK`) MUST be omitted. A read-only collection therefore advertises `OPTIONS, COPY, PROPFIND`, a read-only file `OPTIONS, GET, HEAD, COPY, PROPFIND`, and a missing resource on a read-only mount (or any path outside `path_prefix`) only `OPTIONS`. Mount roots, vault roots, and the `path_prefix` root MUST omit `DELETE` and `MOVE` (for example `OPTIONS, LOCK, PROPPATCH, COPY, UNLOCK, PROPFIND`). Permissions come from the optional `webdav.AccessReporter` (`Writable`, `Removable`) implemented by `CompositeFS`.
 
 ### 3.4 `GET` & `HEAD`
 
@@ -316,7 +316,7 @@ All XML response bodies (`207` multistatus, `LOCK` responses, and `<D:error>` bo
 | `DAV:getlastmodified` | HTTP-date (GMT) | HTTP-date (GMT) | Exposed on collections for client sorting |
 | `DAV:getcontenttype` | Extension MIME type | Omitted (`404` if requested) | Never sniffs file bytes; falls back to `application/octet-stream` |
 | `DAV:getetag` | Strong quoted ETag | Omitted (`404` if requested) | Inode-based (§4.3) |
-| `DAV:supportedlock` | Exclusive + shared write | Exclusive + shared write | Advertises both `<D:exclusive/>` and `<D:shared/>` `<D:write/>`. MUST be empty on read-only resources and virtual collections, where `LOCK` is rejected (gap G10) |
+| `DAV:supportedlock` | Exclusive + shared write | Exclusive + shared write | Advertises both `<D:exclusive/>` and `<D:shared/>` `<D:write/>`. Empty on read-only resources, virtual collections, and `path_prefix` ancestors, where `LOCK` is rejected (`AccessReporter.Writable`, which needs no syscalls) |
 | `DAV:lockdiscovery` | Active locks | Active locks | **Required for Class 2** (RFC 4918 §15.8, §18.2). Lists every unexpired lock whose scope covers the resource (locks rooted at the resource and depth-infinity locks rooted at an ancestor), each as `<D:activelock>` with `lockscope`, `locktype`, `depth`, `owner` (when supplied), `timeout` (remaining seconds), `locktoken`, and `lockroot` (a percent-encoded `/dav/...` href). `locktoken` is included only for the caller's own locks; other principals' locks are listed without it. Request-scoped temporary locks are never listed. Empty when unlocked. Included in `allprop` and `propname`. Served by the optional `webdav.LockLister`, implemented by `memLS` and `compositeLockSystem` |
 | `DAV:quota-available-bytes`, `DAV:quota-used-bytes` | Account quota | Account quota | RFC 4331; SHOULD be exposed (not returned by `allprop`) so Finder and Windows Explorer can display capacity. Values are the owning account's remaining and used quota, accounting for the 1% free-space floor (gap G22) |
 | `DAV:creationdate`, `DAV:getcontentlanguage` | Not exposed | Not exposed | Protected names; not populated in v1 (`404` if explicitly requested) |
@@ -485,7 +485,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 19-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 20-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
 - **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, 14, and 16 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
@@ -511,6 +511,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 17. RFC 9110 conditional requests on every mutating method: `If-Match`, `If-Unmodified-Since`, and `If-None-Match` are evaluated in §13.2.2 order for `PUT`, `DELETE`, `PROPPATCH`, `COPY`, `MOVE`, and `LOCK` (§4.3).
 18. Every `405` response carries the target's `Allow` header, computed by the same `allowedMethods` helper as `OPTIONS`; `POST` is rejected inside the engine rather than by `dav.Handler` so the header can be computed (§3.2).
 19. Methods the engine does not implement return `501 Not Implemented` instead of `405` (RFC 9110 §9.1; §3.2).
+20. Permission-aware `Allow` and `DAV:supportedlock` via the optional `AccessReporter`: read-only, virtual, and out-of-scope targets omit mutating methods and lock entries, and mount, vault, and `path_prefix` roots omit `DELETE`/`MOVE` (§3.3, §4.1).
 
 ---
 
@@ -545,7 +546,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G10 | Low | `Allow` and `DAV:supportedlock` reflect effective permissions (§3.3, §4.1) | Computed from resource type only; read-only resources advertise mutating methods and lock support |
 | G12 | Low | Partial `DELETE`/`COPY` failures return `207` (§3.6, §3.7) | `DELETE` returns the first error's status; `COPY` returns a single status |
 | G13 | Low | `PROPPATCH` cap overflow returns `207` with `507`/`424` propstats (§3.8) | Top-level `507` |
 | G15 | Low | Per-principal lock cap returns `503` + `Retry-After` (§5.2) | `423 Locked` |

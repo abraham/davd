@@ -405,6 +405,10 @@ func (w *multistatusWriter) writeLiveProps(ctx context.Context, fs FileSystem, l
 			writeXMLText(bw, ctype)
 			_, _ = bw.WriteString("</D:getcontenttype>")
 		case "supportedlock":
+			if !fsWritable(ctx, fs, reqPath) {
+				_, _ = bw.WriteString("<D:supportedlock></D:supportedlock>")
+				break
+			}
 			_, _ = bw.WriteString(`<D:supportedlock><D:lockentry xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry><D:lockentry xmlns:D="DAV:"><D:lockscope><D:shared/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>`)
 		default:
 			val, err := prop.findFn(ctx, fs, ls, reqPath, info)
@@ -936,16 +940,53 @@ func (h *Handler) noConflictingLockError(now time.Time, ld LockDetails, err erro
 	return &davError{condition: "no-conflicting-lock", hrefs: hrefs, err: err}
 }
 
+// AccessReporter is optionally implemented by a FileSystem to report the caller's
+// effective permissions, so Allow and DAV:supportedlock advertise only what the
+// caller can actually do.
+type AccessReporter interface {
+	// Writable reports whether the caller may create or modify name. It must be
+	// cheap: PROPFIND calls it per entry for DAV:supportedlock.
+	Writable(ctx context.Context, name string) bool
+	// Removable reports whether the caller may DELETE name or MOVE it away.
+	Removable(ctx context.Context, name string) bool
+}
+
+// fsWritable reports whether fs lets the caller modify name; file systems that do
+// not implement AccessReporter are treated as fully writable.
+func fsWritable(ctx context.Context, fs FileSystem, name string) bool {
+	ar, ok := fs.(AccessReporter)
+	return !ok || ar.Writable(ctx, name)
+}
+
 // allowedMethods returns the Allow header value for reqPath, as advertised by
 // OPTIONS and required on every 405 response.
 func (h *Handler) allowedMethods(ctx context.Context, reqPath string) string {
-	fi, err := h.FileSystem.Stat(ctx, reqPath)
-	switch {
-	case err != nil:
-		return "OPTIONS, LOCK, PUT, MKCOL"
-	case fi.IsDir():
-		return "OPTIONS, LOCK, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND"
-	default:
-		return "OPTIONS, LOCK, GET, HEAD, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND, PUT"
+	writable, removable := true, true
+	if ar, ok := h.FileSystem.(AccessReporter); ok {
+		writable = ar.Writable(ctx, reqPath)
+		removable = writable && ar.Removable(ctx, reqPath)
 	}
+	fi, err := h.FileSystem.Stat(ctx, reqPath)
+	exists, isDir := err == nil, err == nil && fi.IsDir()
+
+	methods := []string{"OPTIONS"}
+	add := func(ok bool, names ...string) {
+		if ok {
+			methods = append(methods, names...)
+		}
+	}
+	if !exists {
+		add(writable, "LOCK", "PUT", "MKCOL")
+		return strings.Join(methods, ", ")
+	}
+	add(writable, "LOCK")
+	add(!isDir, "GET", "HEAD")
+	add(removable, "DELETE")
+	add(writable, "PROPPATCH")
+	add(true, "COPY")
+	add(removable, "MOVE")
+	add(writable, "UNLOCK")
+	add(true, "PROPFIND")
+	add(writable && !isDir, "PUT")
+	return strings.Join(methods, ", ")
 }

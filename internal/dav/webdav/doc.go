@@ -95,4 +95,8 @@
 //     response (RFC 9110 §15.5.6). Upstream sent Allow only on OPTIONS.
 //  19. Unimplemented methods (webdav.go): methods the engine does not implement
 //     return 501 Not Implemented (RFC 9110 §9.1). Upstream returned 400.
+//  20. Permission-aware Allow and supportedlock (davd_ext.go, prop.go): the
+//     optional AccessReporter lets the FileSystem report Writable/Removable, so
+//     Allow omits methods the caller cannot use and DAV:supportedlock is empty
+//     where LOCK is rejected. Upstream derived both from resource type alone.
 package webdav

@@ -55,15 +55,17 @@ func setupDAVEnv(t *testing.T, opts ...dav.HandlerOption) (*dav.Handler, *storag
 				return nil, err
 			}
 			mounts = append(mounts, dav.Mount{
-				Prefix:  "/shared/team",
-				RootKey: "share:team",
-				FS:      shFS,
+				Prefix:   "/shared/team",
+				RootKey:  "share:team",
+				FS:       shFS,
+				ReadOnly: r.Header.Get("X-Test-ReadOnly") != "",
 			})
 			closers = append(closers, shFS)
 		}
 		return &dav.RequestMounts{
 			PrincipalID: user,
 			Mounts:      mounts,
+			PathPrefix:  r.Header.Get("X-Test-Prefix"),
 			Close: func() error {
 				var errs []error
 				for _, c := range closers {
@@ -104,8 +106,8 @@ func TestVirtualRootAndOptionsAndPostRejected(t *testing.T) {
 		method, target, want string
 	}{
 		{http.MethodPost, "/dav/home/a.txt", "OPTIONS, LOCK, PUT, MKCOL"},
-		{http.MethodGet, "/dav/home/", "OPTIONS, LOCK, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND"},
-		{"MKCOL", "/dav/home/", "OPTIONS, LOCK, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND"},
+		{http.MethodGet, "/dav/home/", "OPTIONS, LOCK, PROPPATCH, COPY, UNLOCK, PROPFIND"},
+		{"MKCOL", "/dav/home/", "OPTIONS, LOCK, PROPPATCH, COPY, UNLOCK, PROPFIND"},
 	} {
 		rec := doReq(h, tc.method, tc.target, nil, nil)
 		if rec.Code != http.StatusMethodNotAllowed {
@@ -1114,6 +1116,86 @@ func TestConditionalHeadersApplyToAllMutatingMethods(t *testing.T) {
 	// LOCK evaluates the Request-URI, including unmapped ones it would create.
 	mustCode(req("LOCK", "/dav/home/new.txt", lockBody, "If-Match", "*"), http.StatusPreconditionFailed, "LOCK unmapped with If-Match *")
 	mustCode(req("LOCK", "/dav/home/c3.txt", lockBody, "If-None-Match", "*"), http.StatusPreconditionFailed, "LOCK existing with If-None-Match *")
+}
+
+func TestAllowAndSupportedLockReflectPermissions(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupDAVEnv(t)
+
+	const (
+		fullFile     = "OPTIONS, LOCK, GET, HEAD, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND, PUT"
+		fullDir      = "OPTIONS, LOCK, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND"
+		pinnedDir    = "OPTIONS, LOCK, PROPPATCH, COPY, UNLOCK, PROPFIND"
+		readOnlyDir  = "OPTIONS, COPY, PROPFIND"
+		readOnlyFile = "OPTIONS, GET, HEAD, COPY, PROPFIND"
+	)
+	headers := func(extra ...string) map[string]string {
+		m := map[string]string{"X-Test-Share": "team"}
+		for i := 0; i+1 < len(extra); i += 2 {
+			m[extra[i]] = extra[i+1]
+		}
+		return m
+	}
+	setup := func(method, target, body string) {
+		t.Helper()
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		if rec := doReq(h, method, target, rd, headers()); rec.Code != http.StatusCreated {
+			t.Fatalf("%s %s = %d", method, target, rec.Code)
+		}
+	}
+	setup("MKCOL", "/dav/home/v", "")
+	setup("MKCOL", "/dav/home/v/sub", "")
+	setup(http.MethodPut, "/dav/home/v/f.txt", "x")
+	setup(http.MethodPut, "/dav/shared/team/s.txt", "x")
+
+	for _, tc := range []struct {
+		desc, target string
+		extra        []string
+		want         string
+	}{
+		{"virtual root", "/dav/", nil, readOnlyDir},
+		{"virtual /shared", "/dav/shared/", nil, readOnlyDir},
+		{"mount root", "/dav/home/", nil, pinnedDir},
+		{"share mount root", "/dav/shared/team/", nil, pinnedDir},
+		{"vault root", "/dav/home/v", nil, pinnedDir},
+		{"ordinary collection", "/dav/home/v/sub", nil, fullDir},
+		{"ordinary file", "/dav/home/v/f.txt", nil, fullFile},
+		{"missing resource", "/dav/home/v/new.txt", nil, "OPTIONS, LOCK, PUT, MKCOL"},
+		{"read-only share file", "/dav/shared/team/s.txt", []string{"X-Test-ReadOnly", "1"}, readOnlyFile},
+		{"read-only share missing", "/dav/shared/team/new.txt", []string{"X-Test-ReadOnly", "1"}, "OPTIONS"},
+		{"path_prefix ancestor", "/dav/home/", []string{"X-Test-Prefix", "/home/v/sub"}, readOnlyDir},
+		{"path_prefix root", "/dav/home/v/sub", []string{"X-Test-Prefix", "/home/v/sub"}, pinnedDir},
+		{"outside path_prefix", "/dav/home/v/f.txt", []string{"X-Test-Prefix", "/home/v/sub"}, "OPTIONS"},
+	} {
+		rec := doReq(h, http.MethodOptions, tc.target, nil, headers(tc.extra...))
+		if got := rec.Header().Get("Allow"); got != tc.want {
+			t.Errorf("%s: Allow = %q, want %q", tc.desc, got, tc.want)
+		}
+	}
+
+	const supportedlockBody = `<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:supportedlock/></D:prop></D:propfind>`
+	for _, tc := range []struct {
+		desc, target string
+		extra        []string
+		wantLocks    bool
+	}{
+		{"writable file", "/dav/home/v/f.txt", nil, true},
+		{"virtual root", "/dav/", nil, false},
+		{"read-only share file", "/dav/shared/team/s.txt", []string{"X-Test-ReadOnly", "1"}, false},
+	} {
+		for _, body := range []string{supportedlockBody, `<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`} {
+			rec := doReq(h, "PROPFIND", tc.target, strings.NewReader(body), headers(append(tc.extra, "Depth", "0")...))
+			if rec.Code != http.StatusMultiStatus {
+				t.Fatalf("%s: PROPFIND = %d", tc.desc, rec.Code)
+			}
+			if got := strings.Contains(rec.Body.String(), "<D:lockentry"); got != tc.wantLocks {
+				t.Errorf("%s: supportedlock lists lock entries = %v, want %v: %s", tc.desc, got, tc.wantLocks, rec.Body.String())
+			}
+		}
+	}
 }
 
 type sendfileSpyRecorder struct {

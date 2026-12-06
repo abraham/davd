@@ -12,6 +12,7 @@ This document specifies `davd`'s testing philosophy, CI quality gates, build-tag
 | --- | --- | --- |
 | **Static analysis & supply-chain** | `gh actions-lock --verify`, `gofmt`, `go mod tidy -diff`/`go mod verify`, `go vet` (default + `davdtest` + `davddev`), `golangci-lint` v2, `govulncheck` | Implemented |
 | **Unit & race suite** | `go test -race -shuffle=on -count=1 ./...` + `-tags davdtest ./cmd/davd/...` on amd64 and native arm64, with `goleak` | Implemented |
+| **HTTP authorization matrix** | `go test -race -shuffle=on -count=1 -v -run '^TestAuthorizationMatrix' ./cmd/davd/` — every registered route tested with no auth, disallowed auth, and allowed auth, plus `chi.Walk` route exhaustiveness | Implemented |
 | **Linux syscall assertions** | `strace -f -c` verifying zero-copy `sendfile` and batched `PROPFIND` (`DAVD_REQUIRE_STRACE=1`) | Implemented |
 | **Performance & memory flatness** | 10k-entry `PROPFIND` latency & peak-heap test, concurrent streaming heap check (asserted in the non-race `perf` job), Go benchmarks compared with `benchstat` | Implemented (`benchstat` comparison is a manual PR step) |
 | **RFC 4918 `litmus` conformance** | Live `davd` container behind Caddy TLS proxy (`basic`, `copymove`, `props`, `locks`, `http`, `largefile`) | Implemented |
@@ -36,16 +37,17 @@ This document specifies `davd`'s testing philosophy, CI quality gates, build-tag
 
 ## 2. CI Pipeline & Quality Gates (`.github/workflows/ci.yml`)
 
-Every pull request, push to `main`, and merge-group run executes six parallel jobs gated by a single `ci-required` aggregator (which fails if any upstream job fails, cancels, or skips):
+Every pull request, push to `main`, and merge-group run executes seven parallel jobs gated by a single `ci-required` aggregator (which fails if any upstream job fails, cancels, or skips):
 
 ```text
 push / PR / merge_group
-  ├── lint        (actions-lock, gofmt, go mod tidy/verify, go vet, golangci-lint v2 [default + davdtest + davddev], govulncheck)
-  ├── test        (strace install, go test -race -shuffle=on, davdtest tests, static amd64/arm64 build + stub-absence check)
-  ├── test-arm64  (same race/shuffle suite on a native ubuntu-24.04-arm runner)
-  ├── perf        (non-race timing & heap assertions, §4.2)
-  ├── litmus      (Docker Compose Caddy TLS + davd [davdtest] + litmus basic/copymove/props/locks/http/largefile)
-  ├── fuzz        (all Fuzz* targets × 20s; uploads testdata/fuzz on failure)
+  ├── lint         (actions-lock, gofmt, go mod tidy/verify, go vet, golangci-lint v2 [default + davdtest + davddev], govulncheck)
+  ├── test         (strace install, go test -race -shuffle=on, davdtest tests, static amd64/arm64 build + stub-absence check)
+  ├── test-arm64   (same race/shuffle suite on a native ubuntu-24.04-arm runner)
+  ├── perf         (non-race timing & heap assertions, §4.2)
+  ├── authz-matrix (full-stack HTTP endpoint authorization matrix & route exhaustiveness under -race -shuffle=on)
+  ├── litmus       (Docker Compose Caddy TLS + davd [davdtest] + litmus basic/copymove/props/locks/http/largefile)
+  ├── fuzz         (all Fuzz* targets × 20s; uploads testdata/fuzz on failure)
   └── [planned] integration (rclone + curl through Caddy & Nginx proxies, §7.1)
         │
         ▼
@@ -182,7 +184,7 @@ This matrix lists the behaviors each package's tests MUST cover. A behavior that
 | `internal/config` | Strict YAML `KnownFields(true)`, single-document rule, required keys, `https://` URLs, `trusted_proxies` & `listen` rules, `metrics_listen != listen`, byte-size parsing/overflow, share validation, `OIDCConfig.LogValue` redaction | [DEPLOYMENT.md](./DEPLOYMENT.md) |
 | `internal/ui` | HTML escaping of user-supplied vault/token/client names, zero-JS consent/vault/account rendering, static CSS serving, `FormatBytes` | [AUTH.md](./AUTH.md) |
 | `internal/audit` | `audit=true` & `event` tagging, `INFO` vs `WARN` levels, automatic `request_id`/`client_ip` HTTP correlation | [OBSERVABILITY.md](./OBSERVABILITY.md) |
-| `cmd/davd` | CLI flag/exit-code contracts (`0`/`1`/`2`/`3`), `davd version`, `davd healthcheck [--ready]` (TCP + Unix), `davd admin` subcommands & `davd.lock` enforcement, full upgrade matrix (`v ∈ [1, target-1]`) & backup/restore round-trip | [UPGRADES.md](./UPGRADES.md), [OBSERVABILITY.md](./OBSERVABILITY.md), [DEPLOYMENT.md](./DEPLOYMENT.md) |
+| `cmd/davd` | CLI flag/exit-code contracts (`0`/`1`/`2`/`3`), `davd version`, `davd healthcheck [--ready]` (TCP + Unix), `davd admin` subcommands & `davd.lock` enforcement, full upgrade matrix (`v ∈ [1, target-1]`) & backup/restore round-trip, production-wired HTTP authorization matrix (`no auth`, `disallowed auth`, `allowed auth`) with `chi.Walk` route exhaustiveness | [UPGRADES.md](./UPGRADES.md), [OBSERVABILITY.md](./OBSERVABILITY.md), [DEPLOYMENT.md](./DEPLOYMENT.md), [AUTH.md](./AUTH.md) |
 
 ---
 
@@ -237,6 +239,9 @@ go test -tags davdtest -race -shuffle=on -count=1 ./cmd/davd/...
 
 # Linux syscall assertions (requires strace; Linux only)
 DAVD_REQUIRE_STRACE=1 go test -race -count=1 ./internal/dav/...
+
+# Full-stack HTTP authorization matrix (matches the CI authz-matrix job)
+go test -race -shuffle=on -count=1 -v -run '^TestAuthorizationMatrix' ./cmd/davd/
 
 # Non-race performance assertions (matches the CI perf job)
 go test -count=1 -v -run '^(TestPropfind10kP99Latency|TestConcurrentLargeTransfersMemoryFlatness)$' ./internal/dav/

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/abraham/davd/internal/audit"
@@ -19,14 +20,29 @@ import (
 	"github.com/abraham/davd/internal/store"
 )
 
+type prodRuntimeRefs struct {
+	portal       *auth.PortalHandler
+	oidcSvc      *auth.OIDCService
+	appPasswords *auth.AppPasswordService
+}
+
 func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, masterKey *auth.MasterKey, logger *slog.Logger) (serverRuntime, error) {
 	oidcHTTPClient, err := newOIDCHTTPClient(logger)
 	if err != nil {
 		return serverRuntime{}, err
 	}
+	rt, _, err := buildProdServerRuntime(ctx, cfg, localStore, db, masterKey, oidcHTTPClient, nil, logger)
+	return rt, err
+}
+
+func buildProdServerRuntime(ctx context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, masterKey *auth.MasterKey, oidcHTTPClient *http.Client, clock func() time.Time, logger *slog.Logger) (serverRuntime, prodRuntimeRefs, error) {
 	oidcSvc := auth.NewOIDCService(cfg.OIDC.Issuer.String(), oidcHTTPClient, logger)
 
-	appPasswords := auth.NewAppPasswordService(db, masterKey, cfg.RequiredGroup)
+	var appOpts []auth.AppPasswordOption
+	if clock != nil {
+		appOpts = append(appOpts, auth.WithAppPasswordClock(clock))
+	}
+	appPasswords := auth.NewAppPasswordService(db, masterKey, cfg.RequiredGroup, appOpts...)
 	failureLimiter := auth.NewAuthFailureLimiter()
 
 	revalidator := auth.NewRevalidator(auth.RevalidatorConfig{
@@ -45,7 +61,7 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 	quotaMgr.SetDefaultUserLimit(cfg.DefaultQuota)
 	users, err := db.ListUsers(ctx)
 	if err != nil {
-		return serverRuntime{}, fmt.Errorf("preload user quotas: %w", err)
+		return serverRuntime{}, prodRuntimeRefs{}, fmt.Errorf("preload user quotas: %w", err)
 	}
 	for _, u := range users {
 		limit := cfg.DefaultQuota
@@ -58,7 +74,7 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 	for _, sh := range cfg.Shares {
 		sa, err := db.EnsureShare(ctx, sh.Name)
 		if err != nil {
-			return serverRuntime{}, fmt.Errorf("preload share %q quota: %w", sh.Name, err)
+			return serverRuntime{}, prodRuntimeRefs{}, fmt.Errorf("preload share %q quota: %w", sh.Name, err)
 		}
 		used := sa.UsedBytes
 		quotaMgr.ConfigureAccount("share:"+sh.Name, sh.Quota, &used)
@@ -105,6 +121,10 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 		metricsServer = server.NewMetricsServer(cfg.MetricsListen, metrics, logger)
 	}
 
+	portalOpts := []auth.PortalOption{auth.WithPortalAuthMetrics(metrics)}
+	if clock != nil {
+		portalOpts = append(portalOpts, auth.WithPortalClock(clock))
+	}
 	portal, err := auth.NewPortalHandler(
 		auth.PortalConfig{
 			PublicURL:      cfg.PublicURL,
@@ -123,10 +143,10 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 			Logger:         logger,
 			FailureLimiter: failureLimiter,
 		},
-		auth.WithPortalAuthMetrics(metrics),
+		portalOpts...,
 	)
 	if err != nil {
-		return serverRuntime{}, fmt.Errorf("init portal handler: %w", err)
+		return serverRuntime{}, prodRuntimeRefs{}, fmt.Errorf("init portal handler: %w", err)
 	}
 
 	davHandler := dav.NewHandler(
@@ -180,5 +200,9 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 		metricsServer: metricsServer,
 		workers:       workers,
 		shutdownHooks: []func(context.Context) error{db.FlushCounters},
+	}, prodRuntimeRefs{
+		portal:       portal,
+		oidcSvc:      oidcSvc,
+		appPasswords: appPasswords,
 	}, nil
 }

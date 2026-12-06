@@ -111,7 +111,7 @@ type PortalHandler struct {
 	// cookieDecoders is cookies followed by a codec for the previous master key (if
 	// retained), so cookies issued before a routine rotation stay readable.
 	cookieDecoders []securecookie.Codec
-	router         http.Handler
+	router         chi.Router
 }
 
 // PortalOption configures a PortalHandler (primarily for tests).
@@ -253,6 +253,11 @@ func NewPortalHandler(cfg PortalConfig, opts ...PortalOption) (*PortalHandler, e
 
 func (p *PortalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.router.ServeHTTP(w, r)
+}
+
+// Router returns the read-only chi route tree registered on the portal.
+func (p *PortalHandler) Router() chi.Routes {
+	return p.router
 }
 
 func (p *PortalHandler) securityHeaders(next http.Handler) http.Handler {

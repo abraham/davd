@@ -7,6 +7,7 @@ package webdav
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1174,4 +1175,95 @@ func buildTestFS(buildfs []string) (FileSystem, error) {
 		}
 	}
 	return fs, nil
+}
+
+type failingRenameFS struct{ FileSystem }
+
+func (failingRenameFS) Rename(context.Context, string, string) error { return os.ErrPermission }
+
+type failingStagedFS struct{ FileSystem }
+
+func (failingStagedFS) StageWrite(context.Context, string) (StagedWriter, error) {
+	return failingStagedWriter{}, nil
+}
+
+type failingStagedWriter struct{}
+
+func (failingStagedWriter) Write([]byte) (int, error) { return 0, os.ErrPermission }
+func (failingStagedWriter) Commit(context.Context) (os.FileInfo, bool, error) {
+	return nil, false, os.ErrPermission
+}
+func (failingStagedWriter) Close() error { return nil }
+func (failingStagedWriter) Size() int64  { return 0 }
+
+func TestFailedOverwriteKeepsFileDestination(t *testing.T) {
+	ctx := context.Background()
+	writeFile := func(fs FileSystem, name, content string) {
+		t.Helper()
+		f, err := fs.OpenFile(ctx, name, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
+		if err != nil {
+			t.Fatalf("create %s: %v", name, err)
+		}
+		if _, err := f.Write([]byte(content)); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatalf("close %s: %v", name, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		wrap func(FileSystem) FileSystem
+		run  func(FileSystem) (int, error)
+	}{{
+		name: "MOVE with failing rename",
+		wrap: func(fs FileSystem) FileSystem { return failingRenameFS{fs} },
+		run: func(fs FileSystem) (int, error) {
+			return moveFiles(ctx, fs, "/src", "/dst", true)
+		},
+	}, {
+		name: "COPY with failing staged write",
+		wrap: func(fs FileSystem) FileSystem { return failingStagedFS{fs} },
+		run: func(fs FileSystem) (int, error) {
+			return copyFiles(ctx, fs, "/src", "/dst", true, infiniteDepth, 0)
+		},
+	}} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := NewMemFS()
+			writeFile(mem, "/src", "new")
+			writeFile(mem, "/dst", "old")
+
+			if _, err := tc.run(tc.wrap(mem)); err == nil {
+				t.Fatal("overwrite unexpectedly succeeded")
+			}
+			f, err := mem.OpenFile(ctx, "/dst", os.O_RDONLY, 0)
+			if err != nil {
+				t.Fatalf("destination lost after failed overwrite: %v", err)
+			}
+			defer f.Close()
+			if got, _ := io.ReadAll(f); string(got) != "old" {
+				t.Errorf("destination = %q, want %q", got, "old")
+			}
+		})
+	}
+}
+
+func TestCopyDepthLimitIsInsufficientStorage(t *testing.T) {
+	ctx := context.Background()
+	fs := NewMemFS()
+	deep := ""
+	for range maxCopyDepth + 1 {
+		deep += "/d"
+		if err := fs.Mkdir(ctx, deep, 0777); err != nil {
+			t.Fatalf("mkdir depth %d: %v", len(deep)/2, err)
+		}
+	}
+	status, err := copyFiles(ctx, fs, "/d", "/copy", false, infiniteDepth, 0)
+	if status != StatusInsufficientStorage || !errors.Is(err, errRecursionTooDeep) {
+		t.Fatalf("copyFiles too deep = (%d, %v), want (507, errRecursionTooDeep)", status, err)
+	}
+	if _, err := fs.Stat(ctx, "/copy"); !os.IsNotExist(err) {
+		t.Errorf("partial copy left behind: %v", err)
+	}
 }

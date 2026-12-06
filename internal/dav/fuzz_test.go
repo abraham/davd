@@ -16,6 +16,10 @@ func FuzzDestinationValidation(f *testing.F) {
 	f.Add("https://dav.example.com/dav/home/.davd-tmp/x")
 	f.Add("/dav/home/relative.txt")
 	f.Add("://bad-url")
+	f.Add("https://user:pass@dav.example.com/dav/home/a.txt")
+	f.Add("https://dav.example.com/dav/home/a.txt?x=1")
+	f.Add("https://dav.example.com/dav/home/a.txt#frag")
+	f.Add("/dav/home/a%3Fb%23c.txt")
 
 	pubURL, _ := url.Parse("https://dav.example.com")
 	h := NewHandler(pubURL, NewLockManager(), nil, nil)
@@ -26,6 +30,9 @@ func FuzzDestinationValidation(f *testing.F) {
 		_, ok := h.validateAndRewriteDestination(req)
 		if !ok {
 			return
+		}
+		if strings.ContainsAny(rawDst, "?#") {
+			t.Fatalf("Destination %q with a query or fragment was accepted", rawDst)
 		}
 		rewritten := req.Header.Get("Destination")
 		// Accepted Destinations must be rewritten to path-only under /dav without traversal or .davd-tmp.

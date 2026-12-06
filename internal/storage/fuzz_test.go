@@ -31,7 +31,7 @@ func FuzzPathNormalization(f *testing.F) {
 			t.Fatalf("cleanRelPath(%q) = %q must be relative", raw, rel)
 		}
 		for seg := range strings.SplitSeq(rel, "/") {
-			if seg == ".." || seg == StagingDirName {
+			if seg == ".." || IsStagingDirName(seg) {
 				t.Fatalf("cleanRelPath(%q) = %q contains forbidden segment %q", raw, rel, seg)
 			}
 		}

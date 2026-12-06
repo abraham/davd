@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +22,7 @@ const (
 )
 
 // ErrLockLimitExceeded is returned when a principal exceeds MaxLocksPerPrincipal.
-var ErrLockLimitExceeded = fmt.Errorf("%w: lock limit exceeded", webdav.ErrLocked)
+var ErrLockLimitExceeded = fmt.Errorf("%w: lock limit exceeded", webdav.ErrTooManyLocks)
 
 // LockMount maps a virtual mount prefix (e.g., "/home", "/shared/team") to a physical storage root key.
 type LockMount struct {
@@ -35,6 +36,8 @@ type tokenRecord struct {
 	rawToken    string
 	principalID string
 	expiry      time.Time
+	// temporary marks a request-scoped lock, which is exempt from MaxLocksPerPrincipal.
+	temporary bool
 }
 
 // LockManager maintains one LockSystem per physical storage root (home or share)
@@ -105,14 +108,23 @@ func (m *LockManager) getStoreLocked(rootKey string) webdav.LockSystem {
 func (m *LockManager) reapExpiredLocked(now time.Time) {
 	for tok, rec := range m.tokens {
 		if !rec.expiry.IsZero() && !now.Before(rec.expiry) {
-			delete(m.tokens, tok)
-			if m.principalCnt[rec.principalID] > 0 {
-				m.principalCnt[rec.principalID]--
-			}
-			if m.principalCnt[rec.principalID] == 0 {
-				delete(m.principalCnt, rec.principalID)
-			}
+			m.dropTokenLocked(tok, rec)
 		}
+	}
+}
+
+// dropTokenLocked forgets an external token and, for non-temporary locks,
+// releases its slot in the principal's lock count. m.mu must be held.
+func (m *LockManager) dropTokenLocked(token string, rec *tokenRecord) {
+	delete(m.tokens, token)
+	if rec.temporary {
+		return
+	}
+	if m.principalCnt[rec.principalID] > 0 {
+		m.principalCnt[rec.principalID]--
+	}
+	if m.principalCnt[rec.principalID] == 0 {
+		delete(m.principalCnt, rec.principalID)
 	}
 }
 
@@ -180,9 +192,13 @@ func (c *compositeLockSystem) Create(now time.Time, details webdav.LockDetails) 
 		d = c.mgr.maxTTL
 	}
 
+	// Request-scoped temporary locks are exempt from the cap, so a principal at
+	// the cap can still write without If headers.
+	capped := !details.Temporary
+
 	c.mgr.mu.Lock()
 	c.mgr.reapExpiredLocked(now)
-	if c.mgr.principalCnt[c.principalID] >= c.mgr.maxPerUser {
+	if capped && c.mgr.principalCnt[c.principalID] >= c.mgr.maxPerUser {
 		c.mgr.mu.Unlock()
 		return "", ErrLockLimitExceeded
 	}
@@ -202,7 +218,7 @@ func (c *compositeLockSystem) Create(now time.Time, details webdav.LockDetails) 
 
 	c.mgr.mu.Lock()
 	c.mgr.reapExpiredLocked(now)
-	if c.mgr.principalCnt[c.principalID] >= c.mgr.maxPerUser {
+	if capped && c.mgr.principalCnt[c.principalID] >= c.mgr.maxPerUser {
 		c.mgr.mu.Unlock()
 		_ = store.Unlock(now, rawToken)
 		return "", ErrLockLimitExceeded
@@ -212,8 +228,11 @@ func (c *compositeLockSystem) Create(now time.Time, details webdav.LockDetails) 
 		rawToken:    rawToken,
 		principalID: c.principalID,
 		expiry:      now.Add(d),
+		temporary:   details.Temporary,
 	}
-	c.mgr.principalCnt[c.principalID]++
+	if capped {
+		c.mgr.principalCnt[c.principalID]++
+	}
 	c.mgr.mu.Unlock()
 
 	return extToken, nil
@@ -245,10 +264,7 @@ func (c *compositeLockSystem) Refresh(now time.Time, token string, duration time
 		if errors.Is(err, webdav.ErrNoSuchLock) {
 			c.mgr.mu.Lock()
 			if cur, exists := c.mgr.tokens[token]; exists {
-				delete(c.mgr.tokens, token)
-				if c.mgr.principalCnt[cur.principalID] > 0 {
-					c.mgr.principalCnt[cur.principalID]--
-				}
+				c.mgr.dropTokenLocked(token, cur)
 			}
 			c.mgr.mu.Unlock()
 		}
@@ -287,13 +303,7 @@ func (c *compositeLockSystem) Unlock(now time.Time, token string) error {
 	if err == nil || errors.Is(err, webdav.ErrNoSuchLock) {
 		c.mgr.mu.Lock()
 		if cur, exists := c.mgr.tokens[token]; exists {
-			delete(c.mgr.tokens, token)
-			if c.mgr.principalCnt[cur.principalID] > 0 {
-				c.mgr.principalCnt[cur.principalID]--
-			}
-			if c.mgr.principalCnt[cur.principalID] == 0 {
-				delete(c.mgr.principalCnt, cur.principalID)
-			}
+			c.mgr.dropTokenLocked(token, cur)
 		}
 		c.mgr.mu.Unlock()
 	}
@@ -384,6 +394,124 @@ func (c *compositeLockSystem) Confirm(now time.Time, name0, name1 string, condit
 		relSecond()
 		relFirst()
 	}, nil
+}
+
+// CheckScope implements webdav.LockScopeChecker, exempting only tokens the
+// request's principal owns in the target's storage root.
+func (c *compositeLockSystem) CheckScope(now time.Time, name string, members, parent bool, submitted []string) error {
+	mt, rel, ok := c.resolve(name)
+	if !ok {
+		// Virtual collections hold no locks and are not lockable.
+		return nil
+	}
+	if rel == "/" {
+		// A mount root's parent is a virtual collection, which cannot be locked.
+		parent = false
+	}
+
+	c.mgr.mu.Lock()
+	c.mgr.reapExpiredLocked(now)
+	var raw []string
+	for _, tok := range submitted {
+		if rec, ok := c.mgr.tokens[tok]; ok && rec.principalID == c.principalID && rec.rootKey == mt.RootKey {
+			raw = append(raw, rec.rawToken)
+		}
+	}
+	store := c.mgr.getStoreLocked(mt.RootKey)
+	c.mgr.mu.Unlock()
+
+	checker, ok := store.(webdav.LockScopeChecker)
+	if !ok {
+		return nil
+	}
+	return checker.CheckScope(now, rel, members, parent, raw)
+}
+
+// LocksFor implements webdav.LockLister. Lock roots are returned as virtual
+// paths, and tokens are disclosed only for the request principal's own locks.
+func (c *compositeLockSystem) LocksFor(now time.Time, name string, members bool) []webdav.ActiveLock {
+	mt, rel, ok := c.resolve(name)
+	if !ok {
+		return nil
+	}
+	c.mgr.mu.Lock()
+	store := c.mgr.getStoreLocked(mt.RootKey)
+	c.mgr.mu.Unlock()
+	lister, ok := store.(webdav.LockLister)
+	if !ok {
+		return nil
+	}
+	locks := lister.LocksFor(now, rel, members)
+	if len(locks) == 0 {
+		return nil
+	}
+
+	c.mgr.mu.Lock()
+	ownTokens := make(map[string]string, len(locks))
+	for ext, rec := range c.mgr.tokens {
+		if rec.rootKey == mt.RootKey && rec.principalID == c.principalID {
+			ownTokens[rec.rawToken] = ext
+		}
+	}
+	c.mgr.mu.Unlock()
+
+	for i := range locks {
+		locks[i].Token = ownTokens[locks[i].Token]
+		locks[i].Details.Root = path.Join(mt.Prefix, locks[i].Details.Root)
+	}
+	return locks
+}
+
+// LockCovers implements webdav.LockLister for a token issued in name's storage root.
+func (c *compositeLockSystem) LockCovers(now time.Time, token, name string) bool {
+	mt, rel, ok := c.resolve(name)
+	if !ok {
+		return false
+	}
+	c.mgr.mu.Lock()
+	c.mgr.reapExpiredLocked(now)
+	rec, ok := c.mgr.tokens[token]
+	if !ok || rec.rootKey != mt.RootKey {
+		c.mgr.mu.Unlock()
+		return false
+	}
+	raw := rec.rawToken
+	store := c.mgr.getStoreLocked(mt.RootKey)
+	c.mgr.mu.Unlock()
+	lister, ok := store.(webdav.LockLister)
+	return ok && lister.LockCovers(now, raw, rel)
+}
+
+// RemoveLocks implements webdav.LockRemover for every principal's locks in the
+// storage root containing name, dropping their external token records.
+func (c *compositeLockSystem) RemoveLocks(now time.Time, name string, includeRoot bool) []string {
+	mt, rel, ok := c.resolve(name)
+	if !ok {
+		return nil
+	}
+	c.mgr.mu.Lock()
+	store := c.mgr.getStoreLocked(mt.RootKey)
+	c.mgr.mu.Unlock()
+	remover, ok := store.(webdav.LockRemover)
+	if !ok {
+		return nil
+	}
+	raw := remover.RemoveLocks(now, rel, includeRoot)
+	if len(raw) == 0 {
+		return nil
+	}
+
+	c.mgr.mu.Lock()
+	defer c.mgr.mu.Unlock()
+	var removed []string
+	for ext, rec := range c.mgr.tokens {
+		if rec.rootKey != mt.RootKey || !slices.Contains(raw, rec.rawToken) {
+			continue
+		}
+		c.mgr.dropTokenLocked(ext, rec)
+		removed = append(removed, ext)
+	}
+	return removed
 }
 
 func cleanMountPath(p string) string {

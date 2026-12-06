@@ -588,3 +588,44 @@ func TestRootRedirectsToAccountPortal(t *testing.T) {
 		t.Errorf("GET / without account handler = %d, want 404", noPortalRec.Code)
 	}
 }
+
+func TestOptionsOnRootAdvertisesDAVForWindowsClients(t *testing.T) {
+	t.Parallel()
+	dav := server.WithDAVHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	account := server.WithAccountHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+
+	for _, tc := range []struct {
+		desc      string
+		opts      []server.Option
+		wantAllow string
+	}{
+		{"dav only", []server.Option{dav}, "OPTIONS"},
+		{"dav and portal", []server.Option{dav, account}, "OPTIONS, GET, HEAD"},
+	} {
+		srv := server.New(testConfig(t, "127.0.0.1:0", t.TempDir()), slog.New(slog.DiscardHandler), tc.opts...)
+		req := httptest.NewRequest(http.MethodOptions, "/", nil)
+		req.RemoteAddr = "127.0.0.1:1234"
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Errorf("%s: OPTIONS / = %d, want 200", tc.desc, rec.Code)
+		}
+		for header, want := range map[string]string{"DAV": "1, 2", "MS-Author-Via": "DAV", "Allow": tc.wantAllow} {
+			if got := rec.Header().Get(header); got != want {
+				t.Errorf("%s: %s = %q, want %q", tc.desc, header, got, want)
+			}
+		}
+	}
+
+	// The root probe still requires the trusted-proxy HTTPS signal.
+	srv := server.New(testConfig(t, "127.0.0.1:0", t.TempDir()), slog.New(slog.DiscardHandler), dav)
+	req := httptest.NewRequest(http.MethodOptions, "/", nil)
+	req.RemoteAddr = "127.0.0.1:1234"
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("OPTIONS / without HTTPS = %d, want 403", rec.Code)
+	}
+}

@@ -7,6 +7,7 @@ package webdav
 import (
 	"container/heap"
 	"errors"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,9 @@ var (
 	ErrLocked = errors.New("webdav: locked")
 	// ErrNoSuchLock is returned by a LockSystem's Refresh and Unlock methods.
 	ErrNoSuchLock = errors.New("webdav: no such lock")
+	// ErrTooManyLocks is returned by a LockSystem's Create method when the
+	// caller may not hold more locks. The Handler responds 503 with Retry-After.
+	ErrTooManyLocks = errors.New("webdav: too many locks")
 )
 
 // Condition can match a WebDAV resource, based on a token or ETag.
@@ -111,6 +115,9 @@ type LockDetails struct {
 	ZeroDepth bool
 	// Shared is whether this is a shared write lock (false = exclusive).
 	Shared bool
+	// Temporary marks a request-scoped lock taken by the Handler to exclude
+	// conflicting operations for the duration of a single request.
+	Temporary bool
 }
 
 // NewMemLS returns a new in-memory LockSystem.
@@ -205,9 +212,15 @@ func (m *memLS) Confirm(now time.Time, name0, name1 string, conditions ...Condit
 		defer m.mu.Unlock()
 		if n1 != nil {
 			m.unhold(n1)
+			if n1.doomed {
+				m.remove(n1)
+			}
 		}
 		if n0 != nil {
 			m.unhold(n0)
+			if n0.doomed {
+				m.remove(n0)
+			}
 		}
 	}, nil
 }
@@ -333,6 +346,127 @@ func (m *memLS) Unlock(now time.Time, token string) error {
 	return nil
 }
 
+// CheckScope implements LockScopeChecker.
+func (m *memLS) CheckScope(now time.Time, name string, members, parent bool, submitted []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.collectExpiredNodes(now)
+
+	name = slashClean(name)
+	parentName := ""
+	if parent && name != "/" {
+		parentName = name[:strings.LastIndex(name, "/")]
+		if parentName == "" {
+			parentName = "/"
+		}
+	}
+	memberPrefix := name + "/"
+	if name == "/" {
+		memberPrefix = "/"
+	}
+	for token, n := range m.byToken {
+		if n.details.Temporary || slices.Contains(submitted, token) {
+			continue
+		}
+		root := n.details.Root
+		if members && root != name && strings.HasPrefix(root, memberPrefix) {
+			return ErrLocked
+		}
+		if root == parentName {
+			return ErrLocked
+		}
+	}
+	return nil
+}
+
+// LockCovers implements LockLister.
+func (m *memLS) LockCovers(now time.Time, token, name string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.collectExpiredNodes(now)
+	n := m.byToken[token]
+	return n != nil && !n.details.Temporary && nodeCovers(n, slashClean(name))
+}
+
+// LocksFor implements LockLister.
+func (m *memLS) LocksFor(now time.Time, name string, members bool) []ActiveLock {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.collectExpiredNodes(now)
+
+	var out []ActiveLock
+	add := func(n *memLSNode, onTarget bool) {
+		if n.details.Temporary || (!onTarget && n.details.ZeroDepth) {
+			return
+		}
+		d := n.details
+		if d.Duration >= 0 {
+			d.Duration = max(n.expiry.Sub(now), 0)
+		}
+		out = append(out, ActiveLock{Token: n.token, Details: d})
+	}
+	name = slashClean(name)
+	walkToRoot(name, func(name0 string, first bool) bool {
+		n := m.byName[name0]
+		if n == nil {
+			return true
+		}
+		if n.token != "" {
+			add(n, first)
+		}
+		for _, s := range n.shared {
+			add(s, first)
+		}
+		return true
+	})
+	if members {
+		memberPrefix := name + "/"
+		if name == "/" {
+			memberPrefix = "/"
+		}
+		for _, n := range m.byToken {
+			if root := n.details.Root; root != name && strings.HasPrefix(root, memberPrefix) {
+				add(n, true)
+			}
+		}
+	}
+	return out
+}
+
+// RemoveLocks implements LockRemover.
+func (m *memLS) RemoveLocks(now time.Time, name string, includeRoot bool) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.collectExpiredNodes(now)
+
+	name = slashClean(name)
+	memberPrefix := name + "/"
+	if name == "/" {
+		memberPrefix = "/"
+	}
+	var removed []string
+	for token, n := range m.byToken {
+		if n.details.Temporary {
+			continue
+		}
+		root := n.details.Root
+		if root == name {
+			if !includeRoot {
+				continue
+			}
+		} else if !strings.HasPrefix(root, memberPrefix) {
+			continue
+		}
+		removed = append(removed, token)
+		if n.held {
+			n.doomed = true
+			continue
+		}
+		m.remove(n)
+	}
+	return removed
+}
+
 func (m *memLS) canCreate(name string, zeroDepth bool) bool {
 	return m.canCreateScope(name, zeroDepth, false)
 }
@@ -418,6 +552,7 @@ func (m *memLS) remove(n *memLSNode) {
 		}
 	}
 	n.token = ""
+	n.doomed = false
 	walkToRoot(n.details.Root, func(name0 string, first bool) bool {
 		x := m.byName[name0]
 		x.refCount--
@@ -470,6 +605,9 @@ type memLSNode struct {
 	byExpiryIndex int
 	// held is whether this node's lock is actively held by a Confirm call.
 	held bool
+	// doomed marks a held lock whose resource was removed; it is destroyed
+	// when the Confirm holding it is released.
+	doomed bool
 }
 
 type byExpiry []*memLSNode

@@ -245,3 +245,70 @@ func TestPurgeExpiredDeletedUsers30DayRetention(t *testing.T) {
 		t.Errorf("recent deleted user row was prematurely purged: %v", err)
 	}
 }
+
+func TestQuotaRenameOverFileReleasesReplacedBytes(t *testing.T) {
+	t.Parallel()
+	rootDir := t.TempDir()
+	lfs, err := storage.OpenLocalFS(rootDir)
+	if err != nil {
+		t.Fatalf("OpenLocalFS: %v", err)
+	}
+	defer lfs.Close()
+
+	qm := storage.NewQuotaManager(rootDir, nil)
+	qm.ConfigureAccount("user:alice", 1<<20, nil)
+	qfs := storage.NewQuotaFS(lfs, qm, "user:alice")
+	ctx := t.Context()
+
+	put := func(name string, size int) {
+		t.Helper()
+		u, err := qfs.StageWrite(ctx, name)
+		if err != nil {
+			t.Fatalf("StageWrite %s: %v", name, err)
+		}
+		if _, err := u.Write(bytes.Repeat([]byte("X"), size)); err != nil {
+			t.Fatalf("Write %s: %v", name, err)
+		}
+		if _, _, err := u.Commit(ctx); err != nil {
+			t.Fatalf("Commit %s: %v", name, err)
+		}
+	}
+	put("/src.bin", 10)
+	put("/dst.bin", 20)
+
+	if err := qfs.Rename(ctx, "/src.bin", "/dst.bin"); err != nil {
+		t.Fatalf("Rename: %v", err)
+	}
+	if got := qm.Used("user:alice"); got != 10 {
+		t.Fatalf("quota Used after rename over file = %d, want 10", got)
+	}
+}
+
+func TestQuotaAvailableHonorsLimitAndDiskFloor(t *testing.T) {
+	t.Parallel()
+	rootDir := t.TempDir()
+	disk := func(free uint64) storage.DiskSpaceFunc {
+		return func(string) (uint64, uint64, error) { return free, 10_000, nil }
+	}
+
+	qm := storage.NewQuotaManager(rootDir, nil, storage.WithDiskSpaceFunc(disk(5_000)))
+	qm.ConfigureAccount("user:alice", 1_000, nil)
+	qm.AddUsed("user:alice", 100)
+	if got := qm.Available("user:alice"); got != 900 {
+		t.Errorf("Available with quota below disk = %d, want 900", got)
+	}
+
+	// 500 free minus the 1% floor (100) leaves 400, below the remaining quota.
+	tight := storage.NewQuotaManager(rootDir, nil, storage.WithDiskSpaceFunc(disk(500)))
+	tight.ConfigureAccount("user:alice", 1_000, nil)
+	if got := tight.Available("user:alice"); got != 400 {
+		t.Errorf("Available with disk below quota = %d, want 400", got)
+	}
+
+	unknown := storage.NewQuotaManager(rootDir, nil, storage.WithDiskSpaceFunc(func(string) (uint64, uint64, error) {
+		return 0, 0, errors.New("statfs unsupported")
+	}))
+	if got := unknown.Available("user:bob"); got != -1 {
+		t.Errorf("Available with no limit and no disk info = %d, want -1", got)
+	}
+}

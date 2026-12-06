@@ -70,19 +70,16 @@ func NewHandler(publicURL *url.URL, locks *LockManager, resolve MountResolver, l
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost {
-		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
-		return
-	}
-
+	// POST is rejected by the WebDAV engine, which can compute the 405 Allow header.
 	req := r.Clone(r.Context())
 
-	// Normalize request path to Unicode NFC and reject traversal or NUL bytes up front.
+	// Normalize the request path to Unicode NFC first, then reject traversal, NUL
+	// bytes, and staging segments in the form that will actually be resolved.
+	req.URL.Path = storage.NormalizePath(req.URL.Path)
 	if err := validateRawPath(req.URL.Path); err != nil {
 		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 		return
 	}
-	req.URL.Path = storage.NormalizePath(req.URL.Path)
 
 	// Validate and normalize Destination header on COPY/MOVE against public_url,
 	// then rewrite to a path-only value so upstream's r.Host comparison never fails
@@ -116,14 +113,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cls := h.locks.ForRequest(rm.PrincipalID, lockMounts, rm.PathPrefix)
 
 	wh := &webdav.Handler{
-		Prefix:          h.prefix,
-		FileSystem:      cfs,
-		LockSystem:      cls,
-		MaxCopyEntries:  h.maxCopyEntries,
-		MaxLockDuration: MaxLockTTL,
-		PublicHost:      h.publicURL.Host,
+		Prefix:           h.prefix,
+		FileSystem:       cfs,
+		LockSystem:       cls,
+		MaxCopyEntries:   h.maxCopyEntries,
+		MaxLockDuration:  MaxLockTTL,
+		PublicHost:       h.publicURL.Host,
+		CanonicalizePath: h.canonicalPath,
 	}
 	wh.ServeHTTP(w, req)
+}
+
+// canonicalPath applies the request-path rules to a tagged If header URL path:
+// NFC normalization, traversal/NUL/staging validation, cleaning, and confinement
+// to the /dav prefix.
+func (h *Handler) canonicalPath(p string) (string, bool) {
+	norm := storage.NormalizePath(p)
+	if validateRawPath(norm) != nil {
+		return "", false
+	}
+	clean := path.Clean(norm)
+	if clean != h.prefix && !strings.HasPrefix(clean, h.prefix+"/") {
+		return "", false
+	}
+	return clean, true
 }
 
 func (h *Handler) validateAndRewriteDestination(r *http.Request) (int, bool) {
@@ -135,8 +148,11 @@ func (h *Handler) validateAndRewriteDestination(r *http.Request) (int, bool) {
 	if err != nil {
 		return http.StatusBadRequest, false
 	}
-	if u.User != nil {
-		return http.StatusBadGateway, false
+	// A literal '?' or '#' always starts a query or fragment ('%3F'/'%23' are
+	// path characters). Dropping them would silently change the target, and
+	// userinfo is meaningless in a WebDAV Destination.
+	if u.User != nil || strings.ContainsAny(rawDst, "?#") {
+		return http.StatusBadRequest, false
 	}
 
 	// If an origin is specified (standard for WebDAV clients), it MUST match public_url.
@@ -146,11 +162,10 @@ func (h *Handler) validateAndRewriteDestination(r *http.Request) (int, bool) {
 		}
 	}
 
-	if err := validateRawPath(u.Path); err != nil {
+	normPath := storage.NormalizePath(u.Path)
+	if err := validateRawPath(normPath); err != nil {
 		return http.StatusForbidden, false
 	}
-
-	normPath := storage.NormalizePath(u.Path)
 	cleanPath := path.Clean(normPath)
 	if cleanPath != h.prefix && !strings.HasPrefix(cleanPath, h.prefix+"/") {
 		return http.StatusForbidden, false
@@ -185,7 +200,7 @@ func validateRawPath(p string) error {
 		if seg == ".." {
 			return storage.ErrPathTraversal
 		}
-		if seg == storage.StagingDirName {
+		if storage.IsStagingDirName(seg) {
 			return storage.ErrForbiddenPath
 		}
 	}

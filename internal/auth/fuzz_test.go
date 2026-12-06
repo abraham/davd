@@ -25,7 +25,7 @@ func FuzzParseAppPassword(f *testing.F) {
 				t.Fatalf("normalized path_prefix %q missing leading slash", normPrefix)
 			}
 			for seg := range strings.SplitSeq(normPrefix, "/") {
-				if seg == ".." || seg == ".davd-tmp" {
+				if seg == ".." || strings.EqualFold(seg, ".davd-tmp") {
 					t.Fatalf("normalized path_prefix %q contains forbidden segment %q", normPrefix, seg)
 				}
 			}

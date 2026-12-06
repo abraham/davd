@@ -36,6 +36,11 @@ type Handler struct {
 	// PublicHost is the externally visible host (from public_url) allowed in
 	// tagged If header resource URLs when a reverse proxy rewrites r.Host.
 	PublicHost string
+	// CanonicalizePath, if set, canonicalizes the path of a tagged If header
+	// resource URL the same way request and Destination paths are (for example
+	// Unicode normalization and traversal checks). It returns false to reject the
+	// path, which makes that If list evaluate to false.
+	CanonicalizePath func(string) (string, bool)
 }
 
 const defaultMaxLockDuration = time.Hour
@@ -99,14 +104,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "PROPPATCH":
 			status, err = h.handleProppatch(w, r)
 		default:
-			status, err = http.StatusMethodNotAllowed, errUnsupportedMethod
+			// RFC 9110 §9.1: methods the server does not implement get 501, not 405.
+			status, err = http.StatusNotImplemented, errUnsupportedMethod
 		}
 	}
 
+	if status == http.StatusMethodNotAllowed {
+		// RFC 9110 §15.5.6: a 405 response MUST list the target's allowed methods.
+		if reqPath, _, err := h.stripPrefix(r.URL.Path); err == nil {
+			w.Header().Set("Allow", h.allowedMethods(r.Context(), reqPath))
+		}
+	}
 	if status != 0 {
-		w.WriteHeader(status)
-		if status != http.StatusNoContent {
-			w.Write([]byte(StatusText(status)))
+		var de *davError
+		if errors.As(err, &de) {
+			writeDAVError(w, status, de)
+		} else {
+			w.WriteHeader(status)
+			if status != http.StatusNoContent {
+				w.Write([]byte(StatusText(status)))
+			}
 		}
 	}
 	if h.Logger != nil {
@@ -114,11 +131,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Handler) lock(now time.Time, root string) (token string, status int, err error) {
+func (h *Handler) lock(now time.Time, root string, zeroDepth bool) (token string, status int, err error) {
 	token, err = h.LockSystem.Create(now, LockDetails{
 		Root:      root,
 		Duration:  infiniteTimeout,
-		ZeroDepth: true,
+		ZeroDepth: zeroDepth,
+		Temporary: true,
 	})
 	if err != nil {
 		if errors.Is(err, ErrLocked) {
@@ -133,6 +151,31 @@ func (h *Handler) lock(now time.Time, root string) (token string, status int, er
 }
 
 func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func(), status int, err error) {
+	scope := h.lockScopeFor(r, src, dst)
+	var submitted []string
+	if ih, ok := parseIfHeader(r.Header.Get("If")); ok {
+		submitted = ih.submittedTokens()
+	}
+	release, status, err = h.confirmTargetLocks(r, src, dst, scope)
+	if err != nil {
+		if status == StatusLocked {
+			err = h.lockTokenSubmittedError(src, dst, scope, submitted, err)
+		}
+		return nil, status, err
+	}
+	if status, err := h.checkLockScope(time.Now(), src, dst, scope, submitted); err != nil {
+		release()
+		if status == StatusLocked {
+			err = h.lockTokenSubmittedError(src, dst, scope, submitted, err)
+		}
+		return nil, status, err
+	}
+	return release, 0, nil
+}
+
+// confirmTargetLocks evaluates the If header and confirms locks on src and dst
+// themselves; checkLockScope then covers their members and parent collections.
+func (h *Handler) confirmTargetLocks(r *http.Request, src, dst string, scope lockScope) (release func(), status int, err error) {
 	hdr := r.Header.Get("If")
 	if hdr == "" {
 		// An empty If header means that the client hasn't previously created locks.
@@ -142,13 +185,13 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 		// locks are unlocked at the end of the HTTP request.
 		now, srcToken, dstToken := time.Now(), "", ""
 		if src != "" {
-			srcToken, status, err = h.lock(now, src)
+			srcToken, status, err = h.lock(now, src, !scope.srcMembers)
 			if err != nil {
 				return nil, status, err
 			}
 		}
 		if dst != "" {
-			dstToken, status, err = h.lock(now, dst)
+			dstToken, status, err = h.lock(now, dst, !scope.dstMembers)
 			if err != nil {
 				if srcToken != "" {
 					h.LockSystem.Unlock(now, srcToken)
@@ -171,6 +214,12 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 	if !ok {
 		return nil, http.StatusBadRequest, errInvalidIfHeader
 	}
+	if len(ih.submittedTokens()) > 0 {
+		// Submitted tokens may cover locks on members, which a depth-infinity
+		// temporary lock would conflict with. Use zero-depth temporary locks and
+		// leave members to checkLockScope, which honors submitted tokens.
+		scope.srcMembers, scope.dstMembers = false, false
+	}
 	// ih is a disjunction (OR) of ifLists, so any ifList will do.
 	ctx := r.Context()
 	for _, l := range ih.lists {
@@ -185,9 +234,17 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 			if u.Host != "" && u.Host != r.Host && (h.PublicHost == "" || !strings.EqualFold(u.Host, h.PublicHost)) {
 				continue
 			}
-			lsrc, status, err = h.stripPrefix(u.Path)
-			if err != nil {
-				return nil, status, err
+			tagPath := u.Path
+			if h.CanonicalizePath != nil {
+				var ok bool
+				if tagPath, ok = h.CanonicalizePath(tagPath); !ok {
+					continue
+				}
+			}
+			// A tag outside the handler's namespace cannot name a resource here,
+			// so its list is false rather than the whole request failing.
+			if lsrc, _, err = h.stripPrefix(tagPath); err != nil {
+				continue
 			}
 		}
 
@@ -209,12 +266,14 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 		}
 
 		if hasPositiveToken {
-			release, err = h.LockSystem.Confirm(time.Now(), lsrc, dst, l.conditions...)
-			if err == ErrConfirmationFailed {
+			// A matching list only proves the If header true; it must never stand in
+			// for lock confirmation on src/dst, which confirmIfList does separately.
+			release, status, err := h.confirmIfList(l.resourceTag != "", lsrc, src, dst, scope, l.conditions, ih.submittedTokens())
+			if errors.Is(err, ErrConfirmationFailed) {
 				continue
 			}
 			if err != nil {
-				return nil, http.StatusInternalServerError, err
+				return nil, status, err
 			}
 			return release, 0, nil
 		}
@@ -223,13 +282,13 @@ func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func()
 		// verify the resources are not locked by acquiring temporary locks.
 		now, srcToken, dstToken := time.Now(), "", ""
 		if src != "" {
-			srcToken, _, err = h.lock(now, src)
+			srcToken, _, err = h.lock(now, src, !scope.srcMembers)
 			if err != nil {
 				continue
 			}
 		}
 		if dst != "" {
-			dstToken, _, err = h.lock(now, dst)
+			dstToken, _, err = h.lock(now, dst, !scope.dstMembers)
 			if err != nil {
 				if srcToken != "" {
 					h.LockSystem.Unlock(now, srcToken)
@@ -292,16 +351,7 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request) (status 
 	if err != nil {
 		return status, err
 	}
-	ctx := r.Context()
-	allow := "OPTIONS, LOCK, PUT, MKCOL"
-	if fi, err := h.FileSystem.Stat(ctx, reqPath); err == nil {
-		if fi.IsDir() {
-			allow = "OPTIONS, LOCK, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND"
-		} else {
-			allow = "OPTIONS, LOCK, GET, HEAD, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND, PUT"
-		}
-	}
-	w.Header().Set("Allow", allow)
+	w.Header().Set("Allow", h.allowedMethods(r.Context(), reqPath))
 	// http://www.webdav.org/specs/rfc4918.html#dav.compliance.classes
 	w.Header().Set("DAV", "1, 2")
 	// http://msdn.microsoft.com/en-au/library/cc250217.aspx
@@ -338,6 +388,9 @@ func (h *Handler) handleGetHead(w http.ResponseWriter, r *http.Request) (status 
 	w.Header().Set("ETag", etag)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	// Browsers attach cached Basic credentials to cross-site no-cors requests;
+	// CORP stops other origins from reading WebDAV content through them.
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 
 	if ct, ok := fi.(ContentTyper); ok {
 		if ctype, ctErr := ct.ContentType(ctx); ctErr == nil && ctype != "" {
@@ -374,9 +427,31 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status i
 		}
 		return mapFSError(err, http.StatusMethodNotAllowed), err
 	}
-	if err := h.FileSystem.RemoveAll(ctx, reqPath); err != nil {
-		return mapFSError(err, http.StatusMethodNotAllowed), err
+	if pStatus, pErr := h.checkPreconditions(ctx, r, reqPath, true); pErr != nil {
+		return pStatus, pErr
 	}
+	if err := h.FileSystem.RemoveAll(ctx, reqPath); err != nil {
+		// A policy refusal (vault root, scope, read-only mount) happens before
+		// anything is removed and must not fall back to deleting members.
+		if isPolicyRefusal(err) {
+			return mapFSError(err, http.StatusMethodNotAllowed), err
+		}
+		// Retry member by member so a collection DELETE reports exactly which
+		// members could not be removed (RFC 4918 §9.6.1).
+		failed, removed := deleteRemaining(ctx, h.FileSystem, reqPath)
+		switch {
+		case removed:
+			// The retry removed everything; fall through to success.
+		case len(failed) == 1 && failed[0].path == reqPath:
+			return failed[0].status, err
+		case len(failed) == 0:
+			return mapFSError(err, http.StatusMethodNotAllowed), err
+		default:
+			h.writePartialFailure(w, &partialError{failures: failed, err: err})
+			return 0, err
+		}
+	}
+	h.removeLocks(reqPath, true)
 	return http.StatusNoContent, nil
 }
 
@@ -389,13 +464,18 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 	if existingFI, statErr := h.FileSystem.Stat(ctx, reqPath); statErr == nil && existingFI.IsDir() {
 		return http.StatusMethodNotAllowed, ErrMethodNotAllowed
 	}
+	// Partial PUT is unsupported; storing the fragment as the whole representation
+	// would truncate the resource (RFC 9110 §14.5).
+	if _, ok := r.Header["Content-Range"]; ok {
+		return http.StatusBadRequest, errPartialPut
+	}
 	release, status, err := h.confirmLocks(r, reqPath, "")
 	if err != nil {
 		return status, err
 	}
 	defer release()
 
-	if pStatus, pErr := h.checkPutPreconditions(ctx, r, reqPath); pErr != nil {
+	if pStatus, pErr := h.checkPreconditions(ctx, r, reqPath, false); pErr != nil {
 		return pStatus, pErr
 	}
 
@@ -521,8 +601,13 @@ func (h *Handler) handleMkcol(w http.ResponseWriter, r *http.Request) (status in
 
 	ctx := r.Context()
 
-	if r.ContentLength > 0 {
-		return http.StatusUnsupportedMediaType, nil
+	// RFC 4918 §9.3: davd supports no MKCOL request body, including chunked ones.
+	hasBody, err := requestHasBody(r)
+	if err != nil {
+		return http.StatusBadRequest, err
+	}
+	if hasBody {
+		return http.StatusUnsupportedMediaType, errUnsupportedMkcolBody
 	}
 	if err := h.FileSystem.Mkdir(ctx, reqPath, 0777); err != nil {
 		if os.IsNotExist(err) {
@@ -569,6 +654,16 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 	}
 	overwrite := overwriteHdr != "F"
 
+	// Reject before confirming locks: the depth-infinity temporary locks on src and
+	// dst would otherwise conflict with each other and report 423 instead of 403.
+	// Overwriting an ancestor of src would also delete src before it is copied.
+	if isChildPath(src, dst) {
+		return http.StatusForbidden, errDestinationChildOfSource
+	}
+	if overwrite && isChildPath(dst, src) {
+		return http.StatusForbidden, errSourceChildOfDestination
+	}
+
 	ctx := r.Context()
 
 	if r.Method == "COPY" {
@@ -582,6 +677,9 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 			return status, err
 		}
 		defer release()
+		if pStatus, pErr := h.checkPreconditions(ctx, r, src, true); pErr != nil {
+			return pStatus, pErr
+		}
 
 		// Section 9.8.3 says that "The COPY method on a collection without a Depth
 		// header must act as if a Depth header with value "infinity" was included".
@@ -594,7 +692,18 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 				return http.StatusBadRequest, errInvalidDepth
 			}
 		}
-		return copyFiles(ctx, h.FileSystem, src, dst, overwrite, depth, h.maxCopyEntries())
+		st, err := copyFiles(ctx, h.FileSystem, src, dst, overwrite, depth, h.maxCopyEntries())
+		var pe *partialError
+		if st == StatusMulti && errors.As(err, &pe) {
+			h.writePartialFailure(w, pe)
+			return 0, err
+		}
+		if err == nil && (st == http.StatusCreated || st == http.StatusNoContent) {
+			// Locks rooted at dst survive and cover the copy (RFC 4918 §7.5); locks
+			// on members of an overwritten destination went away with them.
+			h.removeLocks(dst, false)
+		}
+		return st, err
 	}
 
 	release, status, err := h.confirmLocks(r, src, dst)
@@ -602,6 +711,9 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 		return status, err
 	}
 	defer release()
+	if pStatus, pErr := h.checkPreconditions(ctx, r, src, true); pErr != nil {
+		return pStatus, pErr
+	}
 
 	// Section 9.9.2 says that "The MOVE method on a collection must act as if
 	// a "Depth: infinity" header was used on it. A client must not submit a
@@ -613,16 +725,16 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 	}
 	// RFC 4918 §9.9.3: omitted Overwrite defaults to "T".
 	st, mvErr := moveFilesWithLimit(ctx, h.FileSystem, src, dst, overwrite, h.maxCopyEntries())
-	var pme *partialMoveError
-	if st == StatusMulti && errors.As(mvErr, &pme) {
-		mw := multistatusWriter{w: w}
-		href := (&url.URL{Path: path.Join(h.Prefix, pme.path)}).EscapedPath()
-		_ = mw.write(&response{
-			Href:   []string{href},
-			Status: fmt.Sprintf("HTTP/1.1 %d %s", pme.status, StatusText(pme.status)),
-		})
-		_ = mw.close()
+	var pe *partialError
+	if st == StatusMulti && errors.As(mvErr, &pe) {
+		h.writePartialFailure(w, pe)
 		return 0, mvErr
+	}
+	if mvErr == nil && (st == http.StatusCreated || st == http.StatusNoContent) {
+		// Locks never move with a resource (RFC 4918 §7.5, §9.9); a lock rooted at
+		// dst survives and covers the moved resource.
+		h.removeLocks(src, true)
+		h.removeLocks(dst, false)
 	}
 	return st, mvErr
 }
@@ -639,6 +751,13 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 	}
 
 	ctx := r.Context()
+	lockPath, status, err := h.stripPrefix(r.URL.Path)
+	if err != nil {
+		return status, err
+	}
+	if pStatus, pErr := h.checkPreconditions(ctx, r, lockPath, false); pErr != nil {
+		return pStatus, pErr
+	}
 	token, ld, now, created := "", LockDetails{}, time.Now(), false
 	if li == (lockInfo{}) {
 		// An empty lockInfo means to refresh the lock.
@@ -676,6 +795,19 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 		if err != nil {
 			return status, err
 		}
+		// Locking an unmapped URL creates a member of the parent collection (RFC 4918 §7.4).
+		if _, statErr := h.FileSystem.Stat(ctx, reqPath); statErr != nil {
+			var submitted []string
+			if ih, ok := parseIfHeader(r.Header.Get("If")); ok {
+				submitted = ih.submittedTokens()
+			}
+			if status, err := h.checkLockScope(now, reqPath, "", lockScope{srcParent: true}, submitted); err != nil {
+				if status == StatusLocked {
+					err = h.lockTokenSubmittedError(reqPath, "", lockScope{srcParent: true}, submitted, err)
+				}
+				return status, err
+			}
+		}
 		ld = LockDetails{
 			Root:      reqPath,
 			Duration:  duration,
@@ -685,8 +817,13 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 		}
 		token, err = h.LockSystem.Create(now, ld)
 		if err != nil {
+			if errors.Is(err, ErrTooManyLocks) {
+				// A per-principal lock cap is a capacity limit, not a lock conflict.
+				w.Header().Set("Retry-After", lockLimitRetryAfter)
+				return http.StatusServiceUnavailable, err
+			}
 			if errors.Is(err, ErrLocked) {
-				return StatusLocked, err
+				return StatusLocked, h.noConflictingLockError(now, ld, err)
 			}
 			if errors.Is(err, ErrForbidden) {
 				return http.StatusForbidden, err
@@ -744,7 +881,7 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 		// and Handler.ServeHTTP would otherwise write "Created".
 		w.WriteHeader(http.StatusCreated)
 	}
-	writeLockInfo(w, token, ld)
+	writeLockInfo(w, h.Prefix, token, ld)
 	return 0, nil
 }
 
@@ -756,8 +893,17 @@ func (h *Handler) handleUnlock(w http.ResponseWriter, r *http.Request) (status i
 		return http.StatusBadRequest, errInvalidLockToken
 	}
 	t = t[1 : len(t)-1]
+	reqPath, status, err := h.stripPrefix(r.URL.Path)
+	if err != nil {
+		return status, err
+	}
 
-	switch err = h.LockSystem.Unlock(time.Now(), t); err {
+	// RFC 4918 §9.11.1: the Request-URI must be within the scope of the lock.
+	now := time.Now()
+	if lister, ok := h.LockSystem.(LockLister); ok && !lister.LockCovers(now, t, reqPath) {
+		return http.StatusConflict, &davError{condition: "lock-token-matches-request-uri", err: ErrNoSuchLock}
+	}
+	switch err = h.LockSystem.Unlock(now, t); err {
 	case nil:
 		return http.StatusNoContent, err
 	case ErrForbidden:
@@ -765,7 +911,7 @@ func (h *Handler) handleUnlock(w http.ResponseWriter, r *http.Request) (status i
 	case ErrLocked:
 		return StatusLocked, err
 	case ErrNoSuchLock:
-		return http.StatusConflict, err
+		return http.StatusConflict, &davError{condition: "lock-token-matches-request-uri", err: err}
 	default:
 		return http.StatusInternalServerError, err
 	}
@@ -776,7 +922,7 @@ func (h *Handler) handlePropfind(w http.ResponseWriter, r *http.Request) (status
 	if err != nil {
 		return status, err
 	}
-	ctx := r.Context()
+	ctx := withHrefPrefix(r.Context(), h.Prefix)
 	fi, err := h.FileSystem.Stat(ctx, reqPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -869,6 +1015,9 @@ func (h *Handler) handleProppatch(w http.ResponseWriter, r *http.Request) (statu
 			return http.StatusNotFound, err
 		}
 		return mapFSError(err, http.StatusMethodNotAllowed), err
+	}
+	if pStatus, pErr := h.checkPreconditions(ctx, r, reqPath, true); pErr != nil {
+		return pStatus, pErr
 	}
 	patches, status, err := readProppatch(http.MaxBytesReader(w, r.Body, maxXMLBodyBytes))
 	if err != nil {

@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 )
 
@@ -106,6 +107,8 @@ var liveProps = map[xml.Name]struct {
 	findFn func(context.Context, FileSystem, LockSystem, string, os.FileInfo) (string, error)
 	// dir is true if the property applies to directories.
 	dir bool
+	// notAllprop excludes the property from allprop unless named in include.
+	notAllprop bool
 }{
 	{Space: "DAV:", Local: "resourcetype"}: {
 		findFn: findResourceType,
@@ -151,12 +154,24 @@ var liveProps = map[xml.Name]struct {
 		dir: false,
 	},
 
-	// TODO: The lockdiscovery property requires LockSystem to list the
-	// active locks on a resource.
-	{Space: "DAV:", Local: "lockdiscovery"}: {},
+	{Space: "DAV:", Local: "lockdiscovery"}: {
+		findFn: findLockDiscovery,
+		dir:    true,
+	},
 	{Space: "DAV:", Local: "supportedlock"}: {
 		findFn: findSupportedLock,
 		dir:    true,
+	},
+	// RFC 4331 quota properties are only returned when requested by name.
+	{Space: "DAV:", Local: "quota-available-bytes"}: {
+		findFn:     findQuotaAvailableBytes,
+		dir:        true,
+		notAllprop: true,
+	},
+	{Space: "DAV:", Local: "quota-used-bytes"}: {
+		findFn:     findQuotaUsedBytes,
+		dir:        true,
+		notAllprop: true,
 	},
 }
 
@@ -221,6 +236,10 @@ func propsWithInfo(ctx context.Context, fs FileSystem, ls LockSystem, name strin
 		// Otherwise, it must either be a live property or we don't know it.
 		if prop := liveProps[pn]; prop.findFn != nil && (prop.dir || !isDir) {
 			innerXML, err := prop.findFn(ctx, fs, ls, name, fi)
+			if errors.Is(err, errPropUnavailable) {
+				pstatNotFound.Props = append(pstatNotFound.Props, Property{XMLName: pn})
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -256,9 +275,16 @@ func propnamesWithInfo(ctx context.Context, fs FileSystem, ls LockSystem, name s
 
 	pnames := make([]xml.Name, 0, len(liveProps)+len(deadProps))
 	for pn, prop := range liveProps {
-		if prop.findFn != nil && (prop.dir || !isDir) {
-			pnames = append(pnames, pn)
+		if prop.findFn == nil || (!prop.dir && isDir) {
+			continue
 		}
+		// Request-by-name properties are listed only where they have a value.
+		if prop.notAllprop {
+			if _, err := prop.findFn(ctx, fs, ls, name, fi); err != nil {
+				continue
+			}
+		}
+		pnames = append(pnames, pn)
 	}
 	for pn := range deadProps {
 		pnames = append(pnames, pn)
@@ -295,8 +321,14 @@ func allpropWithInfo(ctx context.Context, fs FileSystem, ls LockSystem, name str
 	seen := make(map[xml.Name]struct{}, len(liveProps)+len(deadProps))
 
 	for pn, prop := range liveProps {
+		if prop.notAllprop && !slices.Contains(include, pn) {
+			continue
+		}
 		if prop.findFn != nil && (prop.dir || !isDir) {
 			innerXML, err := prop.findFn(ctx, fs, ls, name, fi)
+			if errors.Is(err, errPropUnavailable) {
+				continue
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -355,6 +387,9 @@ loop:
 
 	if dpfs, ok := fs.(DeadPropsFileSystem); ok {
 		ret, err := dpfs.PatchDeadProps(ctx, name, patches)
+		if errors.Is(err, ErrInsufficientStorage) {
+			return insufficientStoragePropstats(patches), nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -373,6 +408,9 @@ loop:
 	defer f.Close()
 	if dph, ok := f.(DeadPropsHolder); ok {
 		ret, err := dph.Patch(patches)
+		if errors.Is(err, ErrInsufficientStorage) {
+			return insufficientStoragePropstats(patches), nil
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -522,6 +560,10 @@ func findETag(ctx context.Context, fs FileSystem, ls LockSystem, name string, fi
 }
 
 func findSupportedLock(ctx context.Context, fs FileSystem, ls LockSystem, name string, fi os.FileInfo) (string, error) {
+	// Resources the caller cannot lock advertise no lock entries.
+	if !fsWritable(ctx, fs, name) {
+		return "", nil
+	}
 	return `` +
 		`<D:lockentry xmlns:D="DAV:">` +
 		`<D:lockscope><D:exclusive/></D:lockscope>` +

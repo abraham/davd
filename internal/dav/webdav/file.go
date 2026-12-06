@@ -636,7 +636,8 @@ func moveFilesWithLimit(ctx context.Context, fs FileSystem, src, dst string, ove
 		return http.StatusForbidden, errDestinationChildOfSource
 	}
 
-	if _, err := fs.Stat(ctx, src); err != nil {
+	srcFI, err := fs.Stat(ctx, src)
+	if err != nil {
 		if os.IsNotExist(err) {
 			return http.StatusNotFound, err
 		}
@@ -659,12 +660,14 @@ func moveFilesWithLimit(ctx context.Context, fs FileSystem, src, dst string, ove
 	}
 
 	created := false
-	if _, err := fs.Stat(ctx, dst); err != nil {
+	if dstFI, err := fs.Stat(ctx, dst); err != nil {
 		if !os.IsNotExist(err) {
 			return mapFSError(err, http.StatusForbidden), err
 		}
 		created = true
-	} else if overwrite {
+	} else if !overwrite {
+		return http.StatusPreconditionFailed, os.ErrExist
+	} else if srcFI.IsDir() || dstFI.IsDir() {
 		// Section 9.9.3 says that "If a resource exists at the destination
 		// and the Overwrite header is "T", then prior to performing the move,
 		// the server must perform a DELETE with "Depth: infinity" on the
@@ -672,9 +675,10 @@ func moveFilesWithLimit(ctx context.Context, fs FileSystem, src, dst string, ove
 		if err := fs.RemoveAll(ctx, dst); err != nil {
 			return mapFSError(err, http.StatusForbidden), err
 		}
-	} else {
-		return http.StatusPreconditionFailed, os.ErrExist
 	}
+	// A non-collection destination is left in place: Rename replaces it atomically,
+	// and the cross-mount fallback commits over it like PUT, so a failed MOVE never
+	// loses the original destination.
 	if err := fs.Rename(ctx, src, dst); err != nil {
 		if errors.Is(err, ErrCrossMount) {
 			// Cross-mount MOVE: copy + delete. Not atomic; partial delete failure returns 207 (§4.1).
@@ -683,10 +687,9 @@ func moveFilesWithLimit(ctx context.Context, fs FileSystem, src, dst string, ove
 				return cStatus, cErr
 			}
 			if delErr := fs.RemoveAll(ctx, src); delErr != nil {
-				return StatusMulti, &partialMoveError{
-					path:   src,
-					status: mapFSError(delErr, http.StatusForbidden),
-					err:    delErr,
+				return StatusMulti, &partialError{
+					failures: []memberFailure{{path: src, status: mapFSError(delErr, http.StatusForbidden)}},
+					err:      delErr,
 				}
 			}
 			if created {
@@ -752,6 +755,9 @@ func copyDeadPropsByPath(ctx context.Context, fs FileSystem, src, dst string) er
 type copyLimiter struct {
 	maxEntries int
 	count      int
+	// touched records that the copy modified the destination, so a failure can
+	// no longer be reported as a plain error status (RFC 4918 §9.8.5).
+	touched bool
 }
 
 func (c *copyLimiter) inc() error {
@@ -798,15 +804,41 @@ func copyFiles(ctx context.Context, fs FileSystem, src, dst string, overwrite bo
 
 	limiter := &copyLimiter{maxEntries: maxEntries}
 	status, err = copyFilesRecursive(ctx, fs, src, dst, overwrite, depth, 0, limiter)
-	if err != nil && !dstExisted {
-		_ = removeCreatedTree(ctx, fs, dst)
+	if err == nil {
+		return status, nil
 	}
-	return status, err
+	failed := memberFailure{path: dst, status: status}
+	var cme *copyMemberError
+	if errors.As(err, &cme) {
+		failed = memberFailure{path: cme.path, status: cme.status}
+	}
+	if !dstExisted {
+		// A newly created destination that is fully removed leaves nothing changed.
+		if cleanupErr := removeCreatedTree(ctx, fs, dst); cleanupErr == nil || os.IsNotExist(cleanupErr) {
+			return status, err
+		}
+		return StatusMulti, &partialError{failures: []memberFailure{failed}, err: err}
+	}
+	if !limiter.touched {
+		return status, err
+	}
+	return StatusMulti, &partialError{failures: []memberFailure{failed}, err: err}
 }
 
+// copyMemberError records which destination member a recursive COPY failed on.
+type copyMemberError struct {
+	path   string
+	status int
+	err    error
+}
+
+func (e *copyMemberError) Error() string { return e.err.Error() }
+func (e *copyMemberError) Unwrap() error { return e.err }
+
 func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, overwrite bool, depth int, recursion int, limiter *copyLimiter) (status int, err error) {
-	if recursion == 1000 {
-		return http.StatusInternalServerError, errRecursionTooDeep
+	if recursion == maxCopyDepth {
+		// A resource limit like the entry cap, not a server fault.
+		return StatusInsufficientStorage, errRecursionTooDeep
 	}
 	recursion++
 
@@ -832,7 +864,7 @@ func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, ove
 	srcPerm := srcStat.Mode() & os.ModePerm
 
 	created := false
-	if _, err := fs.Stat(ctx, dst); err != nil {
+	if dstFI, err := fs.Stat(ctx, dst); err != nil {
 		if os.IsNotExist(err) {
 			created = true
 		} else {
@@ -842,8 +874,16 @@ func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, ove
 		if !overwrite {
 			return http.StatusPreconditionFailed, os.ErrExist
 		}
-		if err := fs.RemoveAll(ctx, dst); err != nil && !os.IsNotExist(err) {
-			return mapFSError(err, http.StatusForbidden), err
+		// A file replacing a file is committed atomically over the destination by
+		// StagedFileSystem, so a failed copy leaves the original intact.
+		_, staged := fs.(StagedFileSystem)
+		if !staged || srcStat.IsDir() || dstFI.IsDir() {
+			if err := fs.RemoveAll(ctx, dst); err != nil && !os.IsNotExist(err) {
+				// A refusal removes nothing; any other failure may be partial.
+				limiter.touched = limiter.touched || !isPolicyRefusal(err)
+				return mapFSError(err, http.StatusForbidden), err
+			}
+			limiter.touched = true
 		}
 	}
 
@@ -854,6 +894,7 @@ func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, ove
 			}
 			return mapFSError(err, http.StatusForbidden), err
 		}
+		limiter.touched = true
 		if err := copyDeadPropsByPath(ctx, fs, src, dst); err != nil {
 			return mapFSError(err, http.StatusInternalServerError), err
 		}
@@ -868,6 +909,10 @@ func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, ove
 				d := path.Join(dst, name)
 				cStatus, cErr := copyFilesRecursive(ctx, fs, s, d, overwrite, depth, recursion, limiter)
 				if cErr != nil {
+					var cme *copyMemberError
+					if !errors.As(cErr, &cme) {
+						cErr = &copyMemberError{path: d, status: cStatus, err: cErr}
+					}
 					return cStatus, cErr
 				}
 			}
@@ -910,6 +955,7 @@ func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, ove
 				_ = staged.Close()
 				return mapFSError(commitErr, http.StatusInternalServerError), commitErr
 			}
+			limiter.touched = true
 			if quotaRes != nil {
 				quotaRes.Settle(written)
 				quotaRes = nil
@@ -925,6 +971,7 @@ func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, ove
 				}
 				return mapFSError(err, http.StatusForbidden), err
 			}
+			limiter.touched = true
 			written, copyErr := io.CopyBuffer(dstFile, srcFile, *bufPtr)
 			propsErr := copyProps(dstFile, srcFile)
 			closeErr := dstFile.Close()

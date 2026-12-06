@@ -399,6 +399,55 @@ func (c *CompositeFS) Rename(ctx context.Context, oldName, newName string) error
 	return mapStorageErr(srcMount.FS.Rename(ctx, srcRel, dstRel))
 }
 
+// Quota implements webdav.QuotaReporter for the account owning name's mount.
+// Targets the caller cannot write to report zero available bytes.
+func (c *CompositeFS) Quota(ctx context.Context, name string) (available, used int64, ok bool) {
+	if c.quotaMgr == nil || c.checkScope(name) == scopeDenied {
+		return 0, 0, false
+	}
+	if _, virtual := c.isVirtualDir(name); virtual {
+		return 0, 0, false
+	}
+	m, _, ok := c.resolve(name)
+	if !ok {
+		return 0, 0, false
+	}
+	used = c.quotaMgr.Used(m.RootKey)
+	available = c.quotaMgr.Available(m.RootKey)
+	if !c.Writable(ctx, name) {
+		available = 0
+	}
+	return available, used, true
+}
+
+// Writable implements webdav.AccessReporter: name must be in scope, not a virtual
+// collection, and on a writable mount.
+func (c *CompositeFS) Writable(_ context.Context, name string) bool {
+	if c.checkScope(name) != scopeAllowed {
+		return false
+	}
+	if _, ok := c.isVirtualDir(name); ok {
+		return false
+	}
+	m, _, ok := c.resolve(name)
+	return ok && !m.ReadOnly
+}
+
+// Removable implements webdav.AccessReporter: mount roots, the path_prefix root,
+// and vault roots cannot be deleted or moved.
+func (c *CompositeFS) Removable(ctx context.Context, name string) bool {
+	if !c.Writable(ctx, name) {
+		return false
+	}
+	if _, rel, _ := c.resolve(name); rel == "/" {
+		return false
+	}
+	if c.pathPrefix != "" && cleanMountPath(storage.NormalizePath(name)) == c.pathPrefix {
+		return false
+	}
+	return !c.isVaultRoot(ctx, name)
+}
+
 // isVaultRoot reports whether name is a vault root: a non-hidden directory directly under
 // /home. Vault-scoped credentials bind to the vault name, so a vault may only be deleted
 // or replaced through the portal, which revokes those credentials first (§5.1).

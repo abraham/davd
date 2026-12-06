@@ -364,7 +364,7 @@ RFC 9110 §13 preconditions apply to every method, not only `GET`/`HEAD`/`PUT`. 
 - **External lock tokens**: `LockManager` maps internal store tokens to cryptographically random RFC 9562 `urn:uuid:<uuid>` tokens and records `(rootKey, rawToken, principalID, expiry)`.
 - **Principal ownership enforcement**: `Refresh`, `Unlock` (`403 Forbidden` if another principal owns the token), and positive `Confirm` conditions verify `rec.principalID == c.principalID`. A user cannot refresh, release, or satisfy a lock belonging to another principal even if they obtain the token string. Lock tokens MUST NOT be written to access or error logs.
 - **Single-instance deployment**: Lock state lives in process memory, so all requests for a storage root MUST be served by a single `davd` process. Running multiple replicas behind a load balancer silently breaks Class 2 semantics.
-- **Administrative lock break** (gap G25): Because any writer in a shared space can hold a renewable depth-infinity lock on the share root, operators need a way to break locks other than restarting `davd`. The `/_/*` admin surface SHOULD offer per-root lock listing and forced unlock, and SHOULD record both in the audit log.
+- **No administrative lock break (v1 limitation)**: `davd` offers no way to list or forcibly release other principals' locks. `davd admin` runs as a separate process and cannot reach the server's in-memory lock state, and the `/_/*` portal has no admin role. A stuck lock is cleared when its owner sends `UNLOCK`, when it expires (at most `1 hour` after its last refresh, §5.2), or when `davd` restarts. Any writer in a shared space can hold a depth-infinity lock on the share root and keep refreshing it, blocking other writers for as long as the holder keeps refreshing. Operators whose only remedy is a restart should be aware of this. Clients can inspect who holds a lock through `DAV:lockdiscovery` (§4.1).
 
 ### 5.2 Resource Caps & Lifecycle
 
@@ -555,5 +555,4 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G25 | Low | Administrative lock listing and forced unlock (§5.1) | Only a restart clears locks |
 | G26 | Low | `OPTIONS /` returns `200` with `DAV` and `MS-Author-Via` headers for Windows clients (§7.1) | `405` from the portal router |

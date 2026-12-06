@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -1370,6 +1371,73 @@ func TestQuotaPropertiesRFC4331(t *testing.T) {
 	}
 	if body := propfind("/dav/home/v", `<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:allprop/><D:include><D:quota-used-bytes/></D:include></D:propfind>`); !strings.Contains(body, "<D:quota-used-bytes>100</D:quota-used-bytes>") {
 		t.Errorf("allprop include missing quota-used-bytes: %s", body)
+	}
+}
+
+func TestDeadPropertyValuesRoundTripWithNamespaces(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupDAVEnv(t)
+	doReq(h, http.MethodPut, "/dav/home/doc.txt", strings.NewReader("x"), nil)
+
+	// Values rely on namespace bindings declared on ancestor elements, and p2
+	// nests an element with its own name.
+	for _, body := range []string{
+		`<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:z" xmlns:Y="urn:y"><D:set><D:prop><Z:p1><Y:child Y:attr="1">v</Y:child></Z:p1></D:prop></D:set></D:propertyupdate>`,
+		`<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:z"><D:set><D:prop><Z:p2><Z:p2>inner</Z:p2>tail</Z:p2></D:prop></D:set></D:propertyupdate>`,
+		`<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:" xmlns="urn:dflt"><D:set><D:prop><p3><kid>k</kid></p3></D:prop></D:set></D:propertyupdate>`,
+	} {
+		if rec := doReq(h, "PROPPATCH", "/dav/home/doc.txt", strings.NewReader(body), nil); rec.Code != http.StatusMultiStatus || !strings.Contains(rec.Body.String(), "200 OK") {
+			t.Fatalf("PROPPATCH = %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+
+	rec := doReq(h, "PROPFIND", "/dav/home/doc.txt", strings.NewReader(`<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><p1 xmlns="urn:z"/><p2 xmlns="urn:z"/><p3 xmlns="urn:dflt"/></D:prop></D:propfind>`), map[string]string{"Depth": "0"})
+	if rec.Code != http.StatusMultiStatus {
+		t.Fatalf("PROPFIND = %d", rec.Code)
+	}
+
+	// Decode with the standard library, which resolves every prefix to its
+	// namespace, and flatten the property values into a comparable trace.
+	var trace []string
+	dec := xml.NewDecoder(strings.NewReader(rec.Body.String()))
+	inProp := false
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("PROPFIND response is not namespace-well-formed: %v\n%s", err, rec.Body.String())
+		}
+		switch tok := tok.(type) {
+		case xml.StartElement:
+			if tok.Name.Space == "DAV:" {
+				inProp = tok.Name.Local == "prop"
+				continue
+			}
+			el := "<" + tok.Name.Space + " " + tok.Name.Local
+			for _, a := range tok.Attr {
+				if a.Name.Space != "xmlns" && a.Name.Local != "xmlns" {
+					el += " " + a.Name.Space + " " + a.Name.Local + "=" + a.Value
+				}
+			}
+			trace = append(trace, el+">")
+		case xml.EndElement:
+			if tok.Name.Space != "DAV:" {
+				trace = append(trace, "</"+tok.Name.Local+">")
+			}
+		case xml.CharData:
+			if inProp && strings.TrimSpace(string(tok)) != "" {
+				trace = append(trace, string(tok))
+			}
+		}
+	}
+	got := strings.Join(trace, "")
+	want := "<urn:z p1><urn:y child urn:y attr=1>v</child></p1>" +
+		"<urn:z p2><urn:z p2>inner</p2>tail</p2>" +
+		"<urn:dflt p3><urn:dflt kid>k</kid></p3>"
+	if got != want {
+		t.Errorf("round-tripped dead properties\n got  %s\n want %s\nbody: %s", got, want, rec.Body.String())
 	}
 }
 

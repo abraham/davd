@@ -127,4 +127,8 @@
 //  28. Cross-Origin-Resource-Policy (webdav.go): GET/HEAD responses send
 //     Cross-Origin-Resource-Policy: same-origin, so other sites cannot read
 //     WebDAV content via no-cors requests carrying cached Basic credentials.
+//  29. Nested property values (xml.go): xmlValue tracks element depth, so a dead
+//     property value containing an element with the property's own name is
+//     stored intact. Upstream stopped at the first matching end tag and the
+//     PROPPATCH failed with 400.
 package webdav

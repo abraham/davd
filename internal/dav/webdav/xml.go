@@ -497,31 +497,39 @@ func xmlLang(s ixml.StartElement, d string) string {
 
 type xmlValue []byte
 
-func (v *xmlValue) UnmarshalXML(d *ixml.Decoder, start ixml.StartElement) error {
+func (v *xmlValue) UnmarshalXML(d *ixml.Decoder, _ ixml.StartElement) error {
 	// The XML value of a property can be arbitrary, mixed-content XML.
 	// To make sure that the unmarshalled value contains all required
 	// namespaces, we encode all the property value XML tokens into a
 	// buffer. This forces the encoder to redeclare any used namespaces.
 	var b bytes.Buffer
 	e := ixml.NewEncoder(&b)
+	// Track nesting so a child element with the property's own name does not
+	// end the value early.
+	depth := 0
 	for {
 		t, err := next(d)
 		if err != nil {
 			return err
 		}
-		if e, ok := t.(ixml.EndElement); ok && e.Name == start.Name {
-			break
+		switch t.(type) {
+		case ixml.StartElement:
+			depth++
+		case ixml.EndElement:
+			if depth == 0 {
+				// The property element itself has ended.
+				if err := e.Flush(); err != nil {
+					return err
+				}
+				*v = b.Bytes()
+				return nil
+			}
+			depth--
 		}
 		if err = e.EncodeToken(t); err != nil {
 			return err
 		}
 	}
-	err := e.Flush()
-	if err != nil {
-		return err
-	}
-	*v = b.Bytes()
-	return nil
 }
 
 // http://www.webdav.org/specs/rfc4918.html#ELEMENT_prop (for proppatch)

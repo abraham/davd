@@ -325,7 +325,7 @@ All XML response bodies (`207` multistatus, `LOCK` responses, and `<D:error>` bo
 
 Dead properties are stored on the resource itself in the `user.davd.props` extended attribute (accessed via open file descriptors, capped at `3 KiB` serialized JSON per resource). They move atomically with same-root `MOVE`, are deleted automatically with `DELETE`, and are explicitly copied during `COPY` and cross-mount `MOVE`. Virtual collections (`/` and `/shared`) hold no dead properties.
 
-- **Value fidelity**: Property values MUST round-trip with their `xml:lang`, child elements, and namespace bindings preserved (RFC 4918 §4.3–§4.4). Currently `xml:lang` and the raw inner XML are stored, but namespace prefixes declared on ancestor elements of the request (for example on `<D:propertyupdate>`) are not captured. Values whose child elements use such prefixes are therefore returned with unbound prefixes (gap G24). Text-only values, including the Windows `Win32*` properties, are unaffected.
+- **Value fidelity**: Property values round-trip with their `xml:lang`, child elements, attributes, and namespace bindings preserved (RFC 4918 §4.3–§4.4). At `PROPPATCH` time, each value is re-encoded token by token with a namespace-aware encoder, which re-declares every namespace the value uses. Namespaces bound on ancestor elements (such as `<D:propertyupdate>`) therefore survive. Prefixes may be renamed (for example `Y:child` becomes `_:child xmlns:_="urn:y"`), which is namespace-equivalent. QNames inside text or attribute values are not rewritten. A value may contain elements with the property's own name.
 - **Storage requirements**: `data_dir` MUST support `user.*` xattrs. Backups and migrations MUST preserve xattrs (for example `rsync -X`, `tar --xattrs`), or dead properties are silently lost.
 
 ### 4.3 Strong ETags & Preconditions
@@ -485,7 +485,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 28-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 29-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
 - **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, 14, and 16 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
@@ -520,6 +520,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 26. `Handler.CanonicalizePath` hook: tagged `If` resource URLs are canonicalized like request and `Destination` paths, and a tag that fails canonicalization or lies outside the prefix makes its list false instead of failing the request (§5.4).
 27. RFC 4331 `DAV:quota-available-bytes` and `DAV:quota-used-bytes` live properties via the optional `QuotaReporter`, excluded from `allprop`; live-property finders can report a property as unavailable (`404`) (§4.1).
 28. `GET`/`HEAD` responses carry `Cross-Origin-Resource-Policy: same-origin` alongside the CSP sandbox and `nosniff` hardening (§3.4).
+29. Dead-property value decoding tracks element depth, so a value containing an element with the property's own name is stored intact instead of being rejected with `400` (§4.2).
 
 ---
 
@@ -554,6 +555,5 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G24 | Low | Dead-property values preserve inherited namespace bindings (§4.2) | Raw inner XML stored; prefixes declared on ancestor elements are lost |
 | G25 | Low | Administrative lock listing and forced unlock (§5.1) | Only a restart clears locks |
 | G26 | Low | `OPTIONS /` returns `200` with `DAV` and `MS-Author-Via` headers for Windows clients (§7.1) | `405` from the portal router |

@@ -1272,6 +1272,39 @@ func TestStagingDirUnreachableInAnyCase(t *testing.T) {
 	}
 }
 
+func TestTaggedIfURLsAreCanonicalized(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupDAVEnv(t)
+
+	const nfc = "/dav/shared/team/caf%C3%A9.txt"  // "café" precomposed
+	const nfd = "/dav/shared/team/cafe%CC%81.txt" // "café" decomposed, as macOS sends it
+	lockBody := `<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`
+	rec := doReq(h, "LOCK", nfc, strings.NewReader(lockBody), map[string]string{"X-Test-Share": "team"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("LOCK = %d", rec.Code)
+	}
+	token := rec.Header().Get("Lock-Token")
+	put := func(tag string) int {
+		return doReq(h, http.MethodPut, nfd, strings.NewReader("x"), map[string]string{
+			"X-Test-Share": "team",
+			"If":           "<https://dav.example.com" + tag + "> (" + token + ")",
+		}).Code
+	}
+
+	if code := put(nfd); code != http.StatusNoContent {
+		t.Errorf("PUT with NFD-tagged If = %d, want 204", code)
+	}
+	for _, tag := range []string{
+		"/dav/shared/team/x/../caf%C3%A9.txt",
+		"/dav/shared/team/.DAVD-TMP/caf%C3%A9.txt",
+		"/other/shared/team/caf%C3%A9.txt",
+	} {
+		if code := put(tag); code != http.StatusPreconditionFailed {
+			t.Errorf("PUT with tag %q = %d, want 412", tag, code)
+		}
+	}
+}
+
 type sendfileSpyRecorder struct {
 	*httptest.ResponseRecorder
 	sawOSFileInReadFrom bool

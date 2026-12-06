@@ -113,14 +113,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	cls := h.locks.ForRequest(rm.PrincipalID, lockMounts, rm.PathPrefix)
 
 	wh := &webdav.Handler{
-		Prefix:          h.prefix,
-		FileSystem:      cfs,
-		LockSystem:      cls,
-		MaxCopyEntries:  h.maxCopyEntries,
-		MaxLockDuration: MaxLockTTL,
-		PublicHost:      h.publicURL.Host,
+		Prefix:           h.prefix,
+		FileSystem:       cfs,
+		LockSystem:       cls,
+		MaxCopyEntries:   h.maxCopyEntries,
+		MaxLockDuration:  MaxLockTTL,
+		PublicHost:       h.publicURL.Host,
+		CanonicalizePath: h.canonicalPath,
 	}
 	wh.ServeHTTP(w, req)
+}
+
+// canonicalPath applies the request-path rules to a tagged If header URL path:
+// NFC normalization, traversal/NUL/staging validation, cleaning, and confinement
+// to the /dav prefix.
+func (h *Handler) canonicalPath(p string) (string, bool) {
+	norm := storage.NormalizePath(p)
+	if validateRawPath(norm) != nil {
+		return "", false
+	}
+	clean := path.Clean(norm)
+	if clean != h.prefix && !strings.HasPrefix(clean, h.prefix+"/") {
+		return "", false
+	}
+	return clean, true
 }
 
 func (h *Handler) validateAndRewriteDestination(r *http.Request) (int, bool) {

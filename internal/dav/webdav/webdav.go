@@ -36,6 +36,11 @@ type Handler struct {
 	// PublicHost is the externally visible host (from public_url) allowed in
 	// tagged If header resource URLs when a reverse proxy rewrites r.Host.
 	PublicHost string
+	// CanonicalizePath, if set, canonicalizes the path of a tagged If header
+	// resource URL the same way request and Destination paths are (for example
+	// Unicode normalization and traversal checks). It returns false to reject the
+	// path, which makes that If list evaluate to false.
+	CanonicalizePath func(string) (string, bool)
 }
 
 const defaultMaxLockDuration = time.Hour
@@ -229,9 +234,17 @@ func (h *Handler) confirmTargetLocks(r *http.Request, src, dst string, scope loc
 			if u.Host != "" && u.Host != r.Host && (h.PublicHost == "" || !strings.EqualFold(u.Host, h.PublicHost)) {
 				continue
 			}
-			lsrc, status, err = h.stripPrefix(u.Path)
-			if err != nil {
-				return nil, status, err
+			tagPath := u.Path
+			if h.CanonicalizePath != nil {
+				var ok bool
+				if tagPath, ok = h.CanonicalizePath(tagPath); !ok {
+					continue
+				}
+			}
+			// A tag outside the handler's namespace cannot name a resource here,
+			// so its list is false rather than the whole request failing.
+			if lsrc, _, err = h.stripPrefix(tagPath); err != nil {
+				continue
 			}
 		}
 

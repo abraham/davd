@@ -115,4 +115,9 @@
 //     507 Insufficient Storage, like the entry cap. Upstream returned 500.
 //  25. Multistatus Content-Type (xml.go): 207 responses use application/xml;
 //     charset=utf-8 like every other XML response. Upstream used text/xml.
+//  26. Tagged If URL canonicalization (webdav.go): the optional
+//     Handler.CanonicalizePath hook canonicalizes tagged If resource paths like
+//     request paths, and a tag that fails it or lies outside Prefix makes its
+//     list false. Upstream used the raw path and failed the request with 404 on
+//     a prefix mismatch.
 package webdav

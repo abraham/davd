@@ -400,7 +400,7 @@ RFC 4918 separates two checks that MUST both pass before a state-changing method
 
 - Parsed as a disjunction (OR) of state lists, where each list is a conjunction (AND) of `Condition{Not, Token, ETag}` items. Invalid syntax returns `400 Bad Request`.
 - **Untagged lists** apply to the Request-URI. For two-resource methods, `davd` also accepts untagged token conditions that cover the `Destination`, or that cover the source and `Destination` together. This keeps clients working that put the destination token, or both tokens, in one untagged list. The leniency affects only (A); (B) still confirms every target independently.
-- **Tagged lists** apply to the tagged resource. The tag URL is canonicalized exactly like a `Destination` (§3.7: host check against `r.Host` **or** `Handler.PublicHost`, path NFC-normalized, validated per §2.2, and required to fall under `/dav`). This lets tagged `If` headers survive reverse proxies that rewrite `Host`, and lets macOS clients tag NFD paths (gap G20). A tag that fails canonicalization makes its list evaluate to false.
+- **Tagged lists** apply to the tagged resource. The tag URL is canonicalized exactly like a `Destination` (§3.7: host check against `r.Host` **or** `Handler.PublicHost`, path NFC-normalized, validated per §2.2, and required to fall under `/dav`). This lets tagged `If` headers survive reverse proxies that rewrite `Host`, and lets macOS clients tag NFD paths. A tag that fails canonicalization (wrong host, `..`/NUL/staging segment, or a path outside `/dav`) makes only its list evaluate to false; it never fails the whole request. `dav.Handler` supplies the path rules through the forked handler's `CanonicalizePath` hook.
 - **Token conditions**: A token matches when it identifies an unexpired lock, owned by the caller, whose scope covers the list's resource. `Not` inverts the result.
 - **ETag conditions**: Evaluated with strong comparison (honoring `Condition.Not`) against the list's resource.
 - If **every** state list fails, the request fails with **`412 Precondition Failed`** per RFC 4918 §10.4.1.
@@ -485,7 +485,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 25-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 26-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
 - **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, 14, and 16 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
@@ -517,6 +517,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 23. `ErrTooManyLocks`: `LockSystem.Create` may refuse a lock for capacity reasons, which `LOCK` answers with `503` + `Retry-After` instead of `423` (§5.2).
 24. The `1,000`-level `COPY` recursion cap (`maxCopyDepth`) returns `507` instead of `500` (§3.7).
 25. `207` multistatus responses use `Content-Type: application/xml; charset=utf-8`, matching every other XML response (§3.8).
+26. `Handler.CanonicalizePath` hook: tagged `If` resource URLs are canonicalized like request and `Destination` paths, and a tag that fails canonicalization or lies outside the prefix makes its list false instead of failing the request (§5.4).
 
 ---
 
@@ -551,7 +552,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G20 | Low | Tagged `If` URLs are canonicalized like `Destination` (§5.4) | Only the prefix is stripped; no NFC normalization or validation |
 | G22 | Low | RFC 4331 quota properties exposed (§4.1) | Not exposed |
 | G23 | Low | `GET`/`HEAD` send `Cross-Origin-Resource-Policy: same-origin` (§3.4) | Not sent |
 | G24 | Low | Dead-property values preserve inherited namespace bindings (§4.2) | Raw inner XML stored; prefixes declared on ancestor elements are lost |

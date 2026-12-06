@@ -21,7 +21,7 @@ This specification is normative. Where the current implementation does not yet m
 | **Streaming `PROPFIND` + gzip** | Batched `ReadDir(256)` walk, zero-reflection live-prop streaming, `gzip.BestSpeed` | Implemented |
 | **Per-root Class 2 locking** | One in-memory `LockSystem` per physical storage root (`LockManager`) with per-principal caps | Implemented |
 | **`Destination` & `Overwrite` hardening** | Origin validation against `public_url`, path-only rewrite, cross-mount copy + delete `MOVE` | Implemented |
-| **Zero-copy `GET`/`HEAD` + XSS defense** | Bare `*os.File` → `http.ServeContent` (`sendfile`) with `CSP: sandbox`, `nosniff`, `attachment` | Implemented |
+| **Zero-copy `GET`/`HEAD` + XSS defense** | Bare `*os.File` → `http.ServeContent` (`sendfile`) with `CSP: sandbox`, `nosniff`, `CORP: same-origin`, `attachment` | Implemented |
 | **Upstream fork security tracking** | Pinned upstream commit + weekly diff workflow (`.github/workflows/upstream-webdav-diff.yml`) | Implemented |
 
 ### Core Invariants
@@ -174,7 +174,7 @@ When the target is read-only for the caller (a virtual collection, a read-only m
    - `ETag`: strong inode-based ETag (§4.3).
    - `X-Content-Type-Options: nosniff`
    - `Content-Security-Policy: sandbox; default-src 'none'`
-   - `Cross-Origin-Resource-Policy: same-origin`: prevents other sites from embedding WebDAV content via no-cors requests, which browsers would otherwise send with cached `Basic` credentials (gap G23).
+   - `Cross-Origin-Resource-Policy: same-origin`: prevents other sites from embedding WebDAV content via no-cors requests, which browsers would otherwise send with cached `Basic` credentials. Sent on every `GET`/`HEAD` response, including `206` and `304`.
    - `Content-Type`: extension-based MIME type (falling back to `application/octet-stream`; contents are never sniffed).
    - `Content-Disposition: attachment`: added whenever `Content-Type` matches an **active MIME type**:
      - `text/html`, `application/xhtml+xml`
@@ -485,7 +485,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 27-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 28-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
 - **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, 14, and 16 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
@@ -519,6 +519,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 25. `207` multistatus responses use `Content-Type: application/xml; charset=utf-8`, matching every other XML response (§3.8).
 26. `Handler.CanonicalizePath` hook: tagged `If` resource URLs are canonicalized like request and `Destination` paths, and a tag that fails canonicalization or lies outside the prefix makes its list false instead of failing the request (§5.4).
 27. RFC 4331 `DAV:quota-available-bytes` and `DAV:quota-used-bytes` live properties via the optional `QuotaReporter`, excluded from `allprop`; live-property finders can report a property as unavailable (`404`) (§4.1).
+28. `GET`/`HEAD` responses carry `Cross-Origin-Resource-Policy: same-origin` alongside the CSP sandbox and `nosniff` hardening (§3.4).
 
 ---
 
@@ -553,7 +554,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G23 | Low | `GET`/`HEAD` send `Cross-Origin-Resource-Policy: same-origin` (§3.4) | Not sent |
 | G24 | Low | Dead-property values preserve inherited namespace bindings (§4.2) | Raw inner XML stored; prefixes declared on ancestor elements are lost |
 | G25 | Low | Administrative lock listing and forced unlock (§5.1) | Only a restart clears locks |
 | G26 | Low | `OPTIONS /` returns `200` with `DAV` and `MS-Author-Via` headers for Windows clients (§7.1) | `405` from the portal router |

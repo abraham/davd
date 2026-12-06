@@ -124,4 +124,7 @@
 //     and DAV:quota-used-bytes come from the optional QuotaReporter, are excluded
 //     from allprop unless included, and are 404 where no quota applies (via
 //     errPropUnavailable, which any live-property finder may return).
+//  28. Cross-Origin-Resource-Policy (webdav.go): GET/HEAD responses send
+//     Cross-Origin-Resource-Policy: same-origin, so other sites cannot read
+//     WebDAV content via no-cors requests carrying cached Basic credentials.
 package webdav

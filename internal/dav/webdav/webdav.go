@@ -388,6 +388,9 @@ func (h *Handler) handleGetHead(w http.ResponseWriter, r *http.Request) (status 
 	w.Header().Set("ETag", etag)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'")
+	// Browsers attach cached Basic credentials to cross-site no-cors requests;
+	// CORP stops other origins from reading WebDAV content through them.
+	w.Header().Set("Cross-Origin-Resource-Policy", "same-origin")
 
 	if ct, ok := fi.(ContentTyper); ok {
 		if ctype, ctErr := ct.ContentType(ctx); ctErr == nil && ctype != "" {

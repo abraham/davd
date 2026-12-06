@@ -189,6 +189,9 @@ func TestGetBrowserSafetyHeadersAndNoSniff(t *testing.T) {
 		if got := getRec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
 			t.Errorf("GET %s nosniff = %q", tc.path, got)
 		}
+		if got := getRec.Header().Get("Cross-Origin-Resource-Policy"); got != "same-origin" {
+			t.Errorf("GET %s Cross-Origin-Resource-Policy = %q, want same-origin", tc.path, got)
+		}
 		if got := getRec.Header().Get("Content-Security-Policy"); got != "sandbox; default-src 'none'" {
 			t.Errorf("GET %s CSP = %q", tc.path, got)
 		}

@@ -76,7 +76,7 @@ davd admin restore [--keep-existing-key] <dir>   # offline integrity-checked bac
 davd admin rotate-key                            # replace davd.key (server stopped; invalidates tokens/sessions)
 ```
 
-See [docs/UPGRADES.md](./docs/UPGRADES.md) for server upgrades, schema migrations, and backup/restore; [docs/STORAGE.md](./docs/STORAGE.md) for the storage engine, confinement, and quotas; [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md) for deployment, reverse-proxy trust, and configuration; and [docs/OBSERVABILITY.md](./docs/OBSERVABILITY.md) for logging, audit events, Prometheus metrics, and operational CLI behavior.
+See [docs/UPGRADES.md](./docs/UPGRADES.md) for server upgrades, schema migrations, and backup/restore; [docs/STORAGE.md](./docs/STORAGE.md) for the storage engine, confinement, and quotas; [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md) for deployment, reverse-proxy trust, and configuration; [docs/OBSERVABILITY.md](./docs/OBSERVABILITY.md) for logging, audit events, Prometheus metrics, and operational CLI behavior; and [docs/SECURITY.md](./docs/SECURITY.md) for the security architecture, cryptographic design, threat model, and incident response playbooks.
 
 ## Development
 

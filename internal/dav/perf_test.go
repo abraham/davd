@@ -172,6 +172,10 @@ func TestConcurrentLargeTransfersMemoryFlatness(t *testing.T) {
 		float64(after.HeapAlloc)/(1<<20),
 	)
 
+	if raceEnabled {
+		t.Log("heap threshold not asserted under -race (TESTING.md §4.2)")
+		return
+	}
 	// Live heap must remain far below the 64 MiB RSS target (constant-memory streaming).
 	if after.HeapAlloc > 32<<20 {
 		t.Errorf("live HeapAlloc = %.2f MiB, expected < 32 MiB for constant-memory streaming", float64(after.HeapAlloc)/(1<<20))
@@ -214,7 +218,10 @@ func BenchmarkPutStreaming32MiB(b *testing.B) {
 	}
 }
 
-// TestPropfind10kP99Latency verifies 10,000-entry PROPFIND Depth: 1 meets §6 targets (< 100 ms p99).
+// TestPropfind10kP99Latency verifies 10,000-entry PROPFIND Depth: 1 meets the
+// TESTING.md §4.2 targets: < 100 ms p99 latency and bounded heap per request.
+// Thresholds are asserted only without -race (the race detector distorts both
+// timing and allocation); under -race the measurements are logged.
 func TestPropfind10kP99Latency(t *testing.T) {
 	if testing.Short() {
 		t.Skip("skipping 10k PROPFIND latency check in short mode")
@@ -252,22 +259,85 @@ func TestPropfind10kP99Latency(t *testing.T) {
 <D:propfind xmlns:D="DAV:"><D:prop>
   <D:resourcetype/><D:getcontentlength/><D:getlastmodified/><D:getetag/><D:getcontenttype/>
 </D:prop></D:propfind>`
-
-	const runs = 10
-	durations := make([]time.Duration, 0, runs)
-	for range runs {
+	propfind := func(w http.ResponseWriter, gzip bool) {
+		t.Helper()
 		req := httptest.NewRequest("PROPFIND", "/dav/home/tenk/", strings.NewReader(livePropBody))
 		req.Header.Set("Depth", "1")
-		req.Header.Set("Accept-Encoding", "gzip")
+		if gzip {
+			req.Header.Set("Accept-Encoding", "gzip")
+		}
+		h.ServeHTTP(w, req)
+	}
+
+	const warmup = 3
+	runs := 100 // nearest-rank p99 needs >= 100 samples
+	if raceEnabled {
+		runs = 10
+	}
+	durations := make([]time.Duration, 0, runs)
+	for i := range warmup + runs {
 		dw := &discardResponseWriter{hdr: make(http.Header)}
 		start := time.Now()
-		h.ServeHTTP(dw, req)
-		durations = append(durations, time.Since(start))
-		if dw.code != 207 {
+		propfind(dw, true)
+		elapsed := time.Since(start)
+		if dw.code != http.StatusMultiStatus {
 			t.Fatalf("PROPFIND status = %d, want 207", dw.code)
+		}
+		if i >= warmup {
+			durations = append(durations, elapsed)
 		}
 	}
 	slices.Sort(durations)
-	p99 := durations[len(durations)-1]
-	t.Logf("10k PROPFIND Depth:1 (gzip) latencies: min=%v median=%v p99/max=%v", durations[0], durations[runs/2], p99)
+	median, maxDur := durations[len(durations)/2], durations[len(durations)-1]
+
+	// Peak live heap while the multistatus body is streaming: a buffered
+	// implementation would retain every entry until the response completes.
+	sw := &heapSamplingWriter{hdr: make(http.Header)}
+	runtime.GC()
+	runtime.GC() // second cycle drains sync.Pool victim caches for a stable baseline
+	var before runtime.MemStats
+	runtime.ReadMemStats(&before)
+	propfind(sw, false)
+	if sw.code != http.StatusMultiStatus {
+		t.Fatalf("PROPFIND status = %d, want 207", sw.code)
+	}
+	if sw.samples == 0 {
+		t.Fatal("heapSamplingWriter took no samples; PROPFIND did not stream")
+	}
+	peakLive := int64(sw.peakHeap) - int64(before.HeapAlloc)
+
+	if raceEnabled {
+		t.Logf("10k PROPFIND Depth:1 (gzip, -race, %d runs): median=%v max=%v peakLiveHeapDelta=%.2fMiB (thresholds not asserted under -race)",
+			runs, median, maxDur, float64(peakLive)/(1<<20))
+		return
+	}
+	p99 := durations[(len(durations)*99+99)/100-1]
+	t.Logf("10k PROPFIND Depth:1 (gzip, %d runs): median=%v p99=%v max=%v peakLiveHeapDelta=%.2fMiB (%d samples)",
+		runs, median, p99, maxDur, float64(peakLive)/(1<<20), sw.samples)
+
+	// Assert with headroom over the < 100 ms / < 2 MiB targets for shared CI runners (§4.2).
+	if p99 > 250*time.Millisecond {
+		t.Errorf("p99 = %v, want < 250ms (target < 100ms)", p99)
+	}
+	if peakLive > 4<<20 {
+		t.Errorf("peak live heap delta = %.2f MiB, want < 4 MiB (target < 2 MiB)", float64(peakLive)/(1<<20))
+	}
+}
+
+// heapSamplingWriter records the peak post-GC live heap observed while a
+// response body is being written. GC runs on every write, so it is only
+// suitable for untimed measurements.
+type heapSamplingWriter struct {
+	discardResponseWriter
+	samples  int
+	peakHeap uint64
+}
+
+func (w *heapSamplingWriter) Write(p []byte) (int, error) {
+	runtime.GC()
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	w.peakHeap = max(w.peakHeap, ms.HeapAlloc)
+	w.samples++
+	return len(p), nil
 }

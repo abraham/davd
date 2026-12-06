@@ -50,7 +50,7 @@ services:
       DAVD_URL: https://caddy:8443/dav/home/litmus-vault/
       DAVD_USER: litmus
       DAVD_PASS: litmus
-      TESTS: basic copymove props locks http
+      TESTS: basic copymove props locks http largefile
     networks:
       - davd_dev
 

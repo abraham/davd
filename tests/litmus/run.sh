@@ -6,7 +6,7 @@ set -euo pipefail
 DAVD_URL="${DAVD_URL:-https://caddy:8443/dav/home/litmus-vault/}"
 DAVD_USER="${DAVD_USER:-litmus}"
 DAVD_PASS="${DAVD_PASS:-litmus}"
-export TESTS="${TESTS:-basic copymove props locks http}"
+export TESTS="${TESTS:-basic copymove props locks http largefile}"
 
 # Wait for Caddy TLS proxy to be reachable and forwarding to davd.
 for i in $(seq 1 30); do
@@ -32,7 +32,8 @@ output_file=$(mktemp)
 trap 'rm -f "${output_file}"' EXIT
 
 set +e
-litmus -k "${DAVD_URL}" "${DAVD_USER}" "${DAVD_PASS}" | tee "${output_file}"
+# --keep-going must be the first argument to the litmus wrapper.
+litmus --keep-going --insecure "${DAVD_URL}" "${DAVD_USER}" "${DAVD_PASS}" | tee "${output_file}"
 rc=${PIPESTATUS[0]}
 set -e
 

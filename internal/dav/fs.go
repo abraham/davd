@@ -399,6 +399,27 @@ func (c *CompositeFS) Rename(ctx context.Context, oldName, newName string) error
 	return mapStorageErr(srcMount.FS.Rename(ctx, srcRel, dstRel))
 }
 
+// Quota implements webdav.QuotaReporter for the account owning name's mount.
+// Targets the caller cannot write to report zero available bytes.
+func (c *CompositeFS) Quota(ctx context.Context, name string) (available, used int64, ok bool) {
+	if c.quotaMgr == nil || c.checkScope(name) == scopeDenied {
+		return 0, 0, false
+	}
+	if _, virtual := c.isVirtualDir(name); virtual {
+		return 0, 0, false
+	}
+	m, _, ok := c.resolve(name)
+	if !ok {
+		return 0, 0, false
+	}
+	used = c.quotaMgr.Used(m.RootKey)
+	available = c.quotaMgr.Available(m.RootKey)
+	if !c.Writable(ctx, name) {
+		available = 0
+	}
+	return available, used, true
+}
+
 // Writable implements webdav.AccessReporter: name must be in scope, not a virtual
 // collection, and on a writable mount.
 func (c *CompositeFS) Writable(_ context.Context, name string) bool {

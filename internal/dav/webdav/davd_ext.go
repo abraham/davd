@@ -358,11 +358,29 @@ func (w *multistatusWriter) writeLiveProps(ctx context.Context, fs FileSystem, l
 	hasOK := false
 	hasNotFound := false
 
+	var unavailable []xml.Name
 	for _, pn := range pnames {
 		prop := liveProps[pn]
 		if prop.findFn == nil || (isDir && !prop.dir) {
 			hasNotFound = true
 			continue
+		}
+		// Properties without a fast path are computed before opening the 200
+		// propstat, since they may turn out to be unavailable (404).
+		var val string
+		switch pn.Local {
+		case "resourcetype", "displayname", "getcontentlength", "getlastmodified", "getetag", "getcontenttype", "supportedlock":
+		default:
+			v, err := prop.findFn(ctx, fs, ls, reqPath, info)
+			if errors.Is(err, errPropUnavailable) {
+				unavailable = append(unavailable, pn)
+				hasNotFound = true
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			val = v
 		}
 		if !hasOK {
 			_, _ = bw.WriteString("<D:propstat><D:prop>")
@@ -417,10 +435,6 @@ func (w *multistatusWriter) writeLiveProps(ctx context.Context, fs FileSystem, l
 			}
 			_, _ = bw.WriteString(`<D:supportedlock><D:lockentry xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry><D:lockentry xmlns:D="DAV:"><D:lockscope><D:shared/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>`)
 		default:
-			val, err := prop.findFn(ctx, fs, ls, reqPath, info)
-			if err != nil {
-				return err
-			}
 			_, _ = bw.WriteString("<D:")
 			_, _ = bw.WriteString(pn.Local)
 			_, _ = bw.WriteString(">")
@@ -438,7 +452,7 @@ func (w *multistatusWriter) writeLiveProps(ctx context.Context, fs FileSystem, l
 		_, _ = bw.WriteString("<D:propstat><D:prop>")
 		for _, pn := range pnames {
 			prop := liveProps[pn]
-			if prop.findFn != nil && (!isDir || prop.dir) {
+			if prop.findFn != nil && (!isDir || prop.dir) && !slices.Contains(unavailable, pn) {
 				continue
 			}
 			_, _ = bw.WriteString("<D:")
@@ -1075,4 +1089,35 @@ func insufficientStoragePropstats(patches []Proppatch) []Propstat {
 		}
 	}
 	return makePropstats(pstat507, pstat424)
+}
+
+// errPropUnavailable is returned by a live property finder when the property has
+// no value for a resource; the property is then reported as 404 Not Found.
+var errPropUnavailable = errors.New("webdav: property unavailable")
+
+// QuotaReporter is optionally implemented by a FileSystem to report the quota
+// of the account that owns a resource, for the RFC 4331 quota properties.
+type QuotaReporter interface {
+	// Quota returns the bytes the caller can still write (negative if unknown)
+	// and the bytes used by the owning account. ok is false when no quota
+	// applies to name, such as on virtual collections.
+	Quota(ctx context.Context, name string) (available, used int64, ok bool)
+}
+
+func findQuotaAvailableBytes(ctx context.Context, fs FileSystem, ls LockSystem, name string, fi os.FileInfo) (string, error) {
+	if qr, ok := fs.(QuotaReporter); ok {
+		if available, _, ok := qr.Quota(ctx, name); ok && available >= 0 {
+			return strconv.FormatInt(available, 10), nil
+		}
+	}
+	return "", errPropUnavailable
+}
+
+func findQuotaUsedBytes(ctx context.Context, fs FileSystem, ls LockSystem, name string, fi os.FileInfo) (string, error) {
+	if qr, ok := fs.(QuotaReporter); ok {
+		if _, used, ok := qr.Quota(ctx, name); ok && used >= 0 {
+			return strconv.FormatInt(used, 10), nil
+		}
+	}
+	return "", errPropUnavailable
 }

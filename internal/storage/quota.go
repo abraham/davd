@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"slices"
@@ -151,6 +152,30 @@ func (m *QuotaManager) Reserved(key string) int64 {
 // Limit returns the current quota limit in bytes for account key (0 = unlimited).
 func (m *QuotaManager) Limit(key string) int64 {
 	return m.account(key).limit.Load()
+}
+
+// Available returns how many more bytes account key can write: the smaller of its
+// remaining quota (when limited) and the free space above the 1% disk floor (when
+// measurable). It returns -1 when neither bound is known.
+func (m *QuotaManager) Available(key string) int64 {
+	a := m.account(key)
+	avail := int64(-1)
+	if limit := a.limit.Load(); limit > 0 {
+		avail = max(limit-a.used.Load()-a.reserved.Load(), 0)
+	}
+	if m.diskSpace != nil {
+		if free, total, err := m.diskSpace(m.dataDir); err == nil && total > 0 {
+			floor := total / (100 / MinFreeSpacePercent)
+			var disk int64
+			if free > floor {
+				disk = int64(min(free-floor, uint64(math.MaxInt64)))
+			}
+			if avail < 0 || disk < avail {
+				avail = disk
+			}
+		}
+	}
+	return avail
 }
 
 // AccountUsage represents a single account's usage for bounded top-N metrics reporting.

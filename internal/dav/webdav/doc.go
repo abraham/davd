@@ -120,4 +120,8 @@
 //     request paths, and a tag that fails it or lies outside Prefix makes its
 //     list false. Upstream used the raw path and failed the request with 404 on
 //     a prefix mismatch.
+//  27. RFC 4331 quota properties (prop.go, davd_ext.go): DAV:quota-available-bytes
+//     and DAV:quota-used-bytes come from the optional QuotaReporter, are excluded
+//     from allprop unless included, and are 404 where no quota applies (via
+//     errPropUnavailable, which any live-property finder may return).
 package webdav

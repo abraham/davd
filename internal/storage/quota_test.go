@@ -283,3 +283,32 @@ func TestQuotaRenameOverFileReleasesReplacedBytes(t *testing.T) {
 		t.Fatalf("quota Used after rename over file = %d, want 10", got)
 	}
 }
+
+func TestQuotaAvailableHonorsLimitAndDiskFloor(t *testing.T) {
+	t.Parallel()
+	rootDir := t.TempDir()
+	disk := func(free uint64) storage.DiskSpaceFunc {
+		return func(string) (uint64, uint64, error) { return free, 10_000, nil }
+	}
+
+	qm := storage.NewQuotaManager(rootDir, nil, storage.WithDiskSpaceFunc(disk(5_000)))
+	qm.ConfigureAccount("user:alice", 1_000, nil)
+	qm.AddUsed("user:alice", 100)
+	if got := qm.Available("user:alice"); got != 900 {
+		t.Errorf("Available with quota below disk = %d, want 900", got)
+	}
+
+	// 500 free minus the 1% floor (100) leaves 400, below the remaining quota.
+	tight := storage.NewQuotaManager(rootDir, nil, storage.WithDiskSpaceFunc(disk(500)))
+	tight.ConfigureAccount("user:alice", 1_000, nil)
+	if got := tight.Available("user:alice"); got != 400 {
+		t.Errorf("Available with disk below quota = %d, want 400", got)
+	}
+
+	unknown := storage.NewQuotaManager(rootDir, nil, storage.WithDiskSpaceFunc(func(string) (uint64, uint64, error) {
+		return 0, 0, errors.New("statfs unsupported")
+	}))
+	if got := unknown.Available("user:bob"); got != -1 {
+		t.Errorf("Available with no limit and no disk info = %d, want -1", got)
+	}
+}

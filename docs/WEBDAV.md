@@ -318,7 +318,7 @@ All XML response bodies (`207` multistatus, `LOCK` responses, and `<D:error>` bo
 | `DAV:getetag` | Strong quoted ETag | Omitted (`404` if requested) | Inode-based (§4.3) |
 | `DAV:supportedlock` | Exclusive + shared write | Exclusive + shared write | Advertises both `<D:exclusive/>` and `<D:shared/>` `<D:write/>`. Empty on read-only resources, virtual collections, and `path_prefix` ancestors, where `LOCK` is rejected (`AccessReporter.Writable`, which needs no syscalls) |
 | `DAV:lockdiscovery` | Active locks | Active locks | **Required for Class 2** (RFC 4918 §15.8, §18.2). Lists every unexpired lock whose scope covers the resource (locks rooted at the resource and depth-infinity locks rooted at an ancestor), each as `<D:activelock>` with `lockscope`, `locktype`, `depth`, `owner` (when supplied), `timeout` (remaining seconds), `locktoken`, and `lockroot` (a percent-encoded `/dav/...` href). `locktoken` is included only for the caller's own locks; other principals' locks are listed without it. Request-scoped temporary locks are never listed. Empty when unlocked. Included in `allprop` and `propname`. Served by the optional `webdav.LockLister`, implemented by `memLS` and `compositeLockSystem` |
-| `DAV:quota-available-bytes`, `DAV:quota-used-bytes` | Account quota | Account quota | RFC 4331; SHOULD be exposed (not returned by `allprop`) so Finder and Windows Explorer can display capacity. Values are the owning account's remaining and used quota, accounting for the 1% free-space floor (gap G22) |
+| `DAV:quota-available-bytes`, `DAV:quota-used-bytes` | Account quota | Account quota | RFC 4331, so Finder and Windows Explorer can display capacity. Returned only when requested by name or via `<D:include>`, never by `allprop`. They are listed by `propname` only where they have a value. `quota-used-bytes` is the owning account's committed bytes. `quota-available-bytes` is the smaller of the remaining account quota and the free space above the 1% disk floor; it is `0` where the caller cannot write. Virtual collections, and deployments without a quota manager, report `404`. Served via the optional `webdav.QuotaReporter`, implemented by `CompositeFS` with `QuotaManager.Available` |
 | `DAV:creationdate`, `DAV:getcontentlanguage` | Not exposed | Not exposed | Protected names; not populated in v1 (`404` if explicitly requested) |
 
 ### 4.2 Dead Properties
@@ -485,7 +485,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 26-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 27-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
 - **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, 14, and 16 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
@@ -518,6 +518,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 24. The `1,000`-level `COPY` recursion cap (`maxCopyDepth`) returns `507` instead of `500` (§3.7).
 25. `207` multistatus responses use `Content-Type: application/xml; charset=utf-8`, matching every other XML response (§3.8).
 26. `Handler.CanonicalizePath` hook: tagged `If` resource URLs are canonicalized like request and `Destination` paths, and a tag that fails canonicalization or lies outside the prefix makes its list false instead of failing the request (§5.4).
+27. RFC 4331 `DAV:quota-available-bytes` and `DAV:quota-used-bytes` live properties via the optional `QuotaReporter`, excluded from `allprop`; live-property finders can report a property as unavailable (`404`) (§4.1).
 
 ---
 
@@ -552,7 +553,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G22 | Low | RFC 4331 quota properties exposed (§4.1) | Not exposed |
 | G23 | Low | `GET`/`HEAD` send `Cross-Origin-Resource-Policy: same-origin` (§3.4) | Not sent |
 | G24 | Low | Dead-property values preserve inherited namespace bindings (§4.2) | Raw inner XML stored; prefixes declared on ancestor elements are lost |
 | G25 | Low | Administrative lock listing and forced unlock (§5.1) | Only a restart clears locks |

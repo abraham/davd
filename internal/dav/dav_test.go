@@ -1305,6 +1305,71 @@ func TestTaggedIfURLsAreCanonicalized(t *testing.T) {
 	}
 }
 
+func TestQuotaPropertiesRFC4331(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	store := storage.NewLocalStore(dataDir)
+	if _, err := store.Init(); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	qm := storage.NewQuotaManager(dataDir, nil, storage.WithDiskSpaceFunc(func(string) (uint64, uint64, error) {
+		return 1 << 40, 1 << 41, nil
+	}))
+	pubURL, _ := url.Parse("https://dav.example.com")
+	h := dav.NewHandler(pubURL, dav.NewLockManager(), func(r *http.Request) (*dav.RequestMounts, error) {
+		homeFS, err := store.OpenUser("alice")
+		if err != nil {
+			return nil, err
+		}
+		qm.SetLimit("user:alice", 1000)
+		return &dav.RequestMounts{
+			PrincipalID:  "alice",
+			Mounts:       []dav.Mount{{Prefix: "/home", RootKey: "user:alice", FS: storage.NewQuotaFS(homeFS, qm, "user:alice")}},
+			QuotaManager: qm,
+			Close:        homeFS.Close,
+		}, nil
+	}, slog.New(slog.DiscardHandler))
+
+	if code := doReq(h, "MKCOL", "/dav/home/v", nil, nil).Code; code != http.StatusCreated {
+		t.Fatalf("MKCOL = %d", code)
+	}
+	if code := doReq(h, http.MethodPut, "/dav/home/v/f.txt", strings.NewReader(strings.Repeat("x", 100)), nil).Code; code != http.StatusCreated {
+		t.Fatalf("PUT = %d", code)
+	}
+	propfind := func(target, body string) string {
+		t.Helper()
+		rec := doReq(h, "PROPFIND", target, strings.NewReader(body), map[string]string{"Depth": "0"})
+		if rec.Code != http.StatusMultiStatus {
+			t.Fatalf("PROPFIND %s = %d", target, rec.Code)
+		}
+		return rec.Body.String()
+	}
+	const quotaProps = `<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:quota-available-bytes/><D:quota-used-bytes/></D:prop></D:propfind>`
+	const want = "<D:quota-available-bytes>900</D:quota-available-bytes><D:quota-used-bytes>100</D:quota-used-bytes>"
+
+	for _, target := range []string{"/dav/home/v", "/dav/home/v/f.txt"} {
+		if body := propfind(target, quotaProps); !strings.Contains(body, want) {
+			t.Errorf("%s quota properties missing %q: %s", target, want, body)
+		}
+	}
+
+	// Virtual collections have no account: 404, through both PROPFIND code paths.
+	for _, body := range []string{quotaProps, `<?xml version="1.0"?><D:propfind xmlns:D="DAV:" xmlns:Z="urn:z"><D:prop><D:quota-used-bytes/><Z:dead/></D:prop></D:propfind>`} {
+		got := propfind("/dav/", body)
+		if !strings.Contains(got, "404 Not Found") || strings.Contains(got, "200 OK") {
+			t.Errorf("virtual root quota should be 404: %s", got)
+		}
+	}
+
+	// RFC 4331: not part of allprop, but honored via include.
+	if body := propfind("/dav/home/v", `<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`); strings.Contains(body, "quota-") {
+		t.Errorf("allprop returned quota properties: %s", body)
+	}
+	if body := propfind("/dav/home/v", `<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:allprop/><D:include><D:quota-used-bytes/></D:include></D:propfind>`); !strings.Contains(body, "<D:quota-used-bytes>100</D:quota-used-bytes>") {
+		t.Errorf("allprop include missing quota-used-bytes: %s", body)
+	}
+}
+
 type sendfileSpyRecorder struct {
 	*httptest.ResponseRecorder
 	sawOSFileInReadFrom bool

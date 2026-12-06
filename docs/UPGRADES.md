@@ -96,7 +96,7 @@ The following state lives only in memory (or in transient files cleaned at start
 - **Staged uploads** (`<root>/.davd-tmp/*`): Any uncommitted `PUT` files left by an interrupted upload or crash are removed by `storage.CleanupOrphans` on startup. Committed files are atomic-renamed and fsynced before `201`/`204` is returned, so completed uploads are never lost.
 - **Coalesced metadata counters** (`users.last_seen_at`, `app_tokens.last_used_at`, `users.used_bytes`, `shares.used_bytes`): Flushed every 60 seconds and deterministically during graceful shutdown (`ShutdownHook` + `db.Close()`). On an unclean crash (`SIGKILL`), at most 60 seconds of `last_seen_at`/`last_used_at` updates may be lost; `used_bytes` drift is automatically healed by startup `storage.Reconcile`.
 - **In-memory credential cache & rate-limit windows**: Cleared on restart and repopulated on demand (`auth_epoch` is persisted in SQLite).
-- **OIDC discovery & JWKS cache**: Re-warmed asynchronously on startup. Until warm-up succeeds, `/readyz` returns `503 Service Unavailable` and browser login/OAuth authorize endpoints (`/_/login`, `/_/oauth/authorize`) return `503`. Existing `/dav/*` App Passwords and OAuth broker tokens do not depend on the IdP per request and work immediately after startup.
+- **OIDC discovery & JWKS cache**: Re-warmed asynchronously on startup. Until warm-up succeeds, browser login/OAuth authorize endpoints (`/_/login`, `/_/oauth/authorize`) return `503`; `/readyz` does not wait for the IdP ([DEPLOYMENT.md](./DEPLOYMENT.md) §6.1). Existing `/dav/*` App Passwords and OAuth broker tokens do not depend on the IdP per request and work immediately after startup.
 
 ---
 
@@ -228,7 +228,7 @@ sequenceDiagram
     Op->>New: Start davd (vN+1)
     New->>FS: Acquire davd.lock → Init (xattr probe, CleanupOrphans) → load davd.key
     New->>FS: Open davd.db (verify current == target == 3)
-    New-->>Op: /healthz 200 OK → OIDC warm-up → /readyz 200 Ready
+    New-->>Op: /healthz 200 OK → /readyz 200 Ready (OIDC warm-up continues asynchronously)
     Note over New: Background startup storage.Reconcile & retention purger run.
 ```
 

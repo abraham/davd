@@ -358,6 +358,10 @@ func TestPropfindDepthGuardsGzipAndXMLBodyLimit(t *testing.T) {
 	if rec.Header().Get("Content-Encoding") != "gzip" {
 		t.Fatalf("Content-Encoding = %q, want gzip", rec.Header().Get("Content-Encoding"))
 	}
+	// Every XML response, including 207 multistatus, uses application/xml (RFC 7303).
+	if ct := rec.Header().Get("Content-Type"); ct != "application/xml; charset=utf-8" {
+		t.Errorf("multistatus Content-Type = %q, want application/xml; charset=utf-8", ct)
+	}
 	zr, err := gzip.NewReader(rec.Body)
 	if err != nil {
 		t.Fatalf("gzip.NewReader: %v", err)

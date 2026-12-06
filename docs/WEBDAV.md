@@ -270,7 +270,7 @@ Every `COPY` and `MOVE` validates the `Destination` header in `dav.Handler` befo
 
 Request bodies for `PROPFIND`, `PROPPATCH`, and `LOCK` are wrapped in `http.MaxBytesReader` with a fixed **`1 MiB`** limit (`maxXMLBodyBytes`). Oversized bodies return `413 Content Too Large`. Go's XML decoder ignores DTDs and never resolves external entities (no XXE). The vendored `internal/xml` parser also rejects invalid empty prefixed namespace declarations (`xmlns:p=""`) per XML Namespaces 1.0 §3 (`400 Bad Request`).
 
-All XML response bodies (`207` multistatus, `LOCK` responses, and `<D:error>` bodies) use `Content-Type: application/xml; charset=utf-8` (RFC 7303; gap G18).
+All XML response bodies (`207` multistatus, `LOCK` responses, and `<D:error>` bodies) use `Content-Type: application/xml; charset=utf-8` (RFC 7303). RFC 4918 §8.2 permits either `application/xml` or `text/xml`; `davd` uses one type everywhere.
 
 #### `PROPFIND`
 
@@ -485,7 +485,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 24-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 25-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
 - **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, 14, and 16 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
@@ -516,6 +516,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 22. `PROPPATCH` exceeding the dead-property cap answers `207` with `507` for the set properties and `424` for the rest, instead of a top-level `507` (§3.8).
 23. `ErrTooManyLocks`: `LockSystem.Create` may refuse a lock for capacity reasons, which `LOCK` answers with `503` + `Retry-After` instead of `423` (§5.2).
 24. The `1,000`-level `COPY` recursion cap (`maxCopyDepth`) returns `507` instead of `500` (§3.7).
+25. `207` multistatus responses use `Content-Type: application/xml; charset=utf-8`, matching every other XML response (§3.8).
 
 ---
 
@@ -550,7 +551,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G18 | Low | All XML responses use `application/xml; charset=utf-8` (§3.8) | `207` multistatus uses `text/xml; charset=utf-8` |
 | G19 | Low | Path validation runs after NFC normalization; `.davd-tmp` matched case-insensitively (§2.2) | Validation precedes normalization; exact-case match |
 | G20 | Low | Tagged `If` URLs are canonicalized like `Destination` (§5.4) | Only the prefix is stripped; no NFC normalization or validation |
 | G22 | Low | RFC 4331 quota properties exposed (§4.1) | Not exposed |

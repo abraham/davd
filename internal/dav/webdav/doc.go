@@ -113,4 +113,6 @@
 //     Retry-After instead of 423, which clients treat as a lock conflict.
 //  24. COPY depth cap (file.go): exceeding maxCopyDepth (1,000 levels) returns
 //     507 Insufficient Storage, like the entry cap. Upstream returned 500.
+//  25. Multistatus Content-Type (xml.go): 207 responses use application/xml;
+//     charset=utf-8 like every other XML response. Upstream used text/xml.
 package webdav

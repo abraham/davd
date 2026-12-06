@@ -394,7 +394,7 @@ func (w *multistatusWriter) writeHeader() error {
 	if w.enc != nil {
 		return nil
 	}
-	w.w.Header().Add("Content-Type", "text/xml; charset=utf-8")
+	w.w.Header().Set("Content-Type", "application/xml; charset=utf-8")
 	var dst io.Writer = w.w
 	if w.useGzip {
 		w.w.Header().Set("Content-Encoding", "gzip")

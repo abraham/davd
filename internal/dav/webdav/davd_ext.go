@@ -935,3 +935,17 @@ func (h *Handler) noConflictingLockError(now time.Time, ld LockDetails, err erro
 	}
 	return &davError{condition: "no-conflicting-lock", hrefs: hrefs, err: err}
 }
+
+// allowedMethods returns the Allow header value for reqPath, as advertised by
+// OPTIONS and required on every 405 response.
+func (h *Handler) allowedMethods(ctx context.Context, reqPath string) string {
+	fi, err := h.FileSystem.Stat(ctx, reqPath)
+	switch {
+	case err != nil:
+		return "OPTIONS, LOCK, PUT, MKCOL"
+	case fi.IsDir():
+		return "OPTIONS, LOCK, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND"
+	default:
+		return "OPTIONS, LOCK, GET, HEAD, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND, PUT"
+	}
+}

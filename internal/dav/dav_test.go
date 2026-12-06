@@ -99,6 +99,24 @@ func TestVirtualRootAndOptionsAndPostRejected(t *testing.T) {
 		t.Errorf("POST status = %d, want 405", rec.Code)
 	}
 
+	// Every 405 lists the target's allowed methods (RFC 9110 §15.5.6).
+	for _, tc := range []struct {
+		method, target, want string
+	}{
+		{http.MethodPost, "/dav/home/a.txt", "OPTIONS, LOCK, PUT, MKCOL"},
+		{http.MethodGet, "/dav/home/", "OPTIONS, LOCK, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND"},
+		{"MKCOL", "/dav/home/", "OPTIONS, LOCK, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND"},
+		{"BREW", "/dav/home/a.txt", "OPTIONS, LOCK, PUT, MKCOL"},
+	} {
+		rec := doReq(h, tc.method, tc.target, nil, nil)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Errorf("%s %s status = %d, want 405", tc.method, tc.target, rec.Code)
+		}
+		if got := rec.Header().Get("Allow"); got != tc.want {
+			t.Errorf("%s %s Allow = %q, want %q", tc.method, tc.target, got, tc.want)
+		}
+	}
+
 	// OPTIONS advertises DAV: 1, 2 and MS-Author-Via: DAV and never lists POST.
 	rec = doReq(h, http.MethodOptions, "/dav/home/", nil, nil)
 	if rec.Code != http.StatusOK {

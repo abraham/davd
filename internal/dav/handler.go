@@ -70,11 +70,7 @@ func NewHandler(publicURL *url.URL, locks *LockManager, resolve MountResolver, l
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if r.Method == http.MethodPost {
-		http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
-		return
-	}
-
+	// POST is rejected by the WebDAV engine, which can compute the 405 Allow header.
 	req := r.Clone(r.Context())
 
 	// Normalize request path to Unicode NFC and reject traversal or NUL bytes up front.

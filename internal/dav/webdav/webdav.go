@@ -103,6 +103,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if status == http.StatusMethodNotAllowed {
+		// RFC 9110 §15.5.6: a 405 response MUST list the target's allowed methods.
+		if reqPath, _, err := h.stripPrefix(r.URL.Path); err == nil {
+			w.Header().Set("Allow", h.allowedMethods(r.Context(), reqPath))
+		}
+	}
 	if status != 0 {
 		var de *davError
 		if errors.As(err, &de) {
@@ -331,16 +337,7 @@ func (h *Handler) handleOptions(w http.ResponseWriter, r *http.Request) (status 
 	if err != nil {
 		return status, err
 	}
-	ctx := r.Context()
-	allow := "OPTIONS, LOCK, PUT, MKCOL"
-	if fi, err := h.FileSystem.Stat(ctx, reqPath); err == nil {
-		if fi.IsDir() {
-			allow = "OPTIONS, LOCK, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND"
-		} else {
-			allow = "OPTIONS, LOCK, GET, HEAD, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND, PUT"
-		}
-	}
-	w.Header().Set("Allow", allow)
+	w.Header().Set("Allow", h.allowedMethods(r.Context(), reqPath))
 	// http://www.webdav.org/specs/rfc4918.html#dav.compliance.classes
 	w.Header().Set("DAV", "1, 2")
 	// http://msdn.microsoft.com/en-au/library/cc250217.aspx

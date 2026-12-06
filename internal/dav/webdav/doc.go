@@ -90,4 +90,7 @@
 //     If-Match, If-Unmodified-Since, and If-None-Match in RFC 9110 §13.2.2 order
 //     for PUT, DELETE, PROPPATCH, COPY, MOVE, and LOCK; collections have no
 //     entity tag. Upstream evaluated no preconditions outside GET/HEAD.
+//  18. Allow on 405 (webdav.go, davd_ext.go): ServeHTTP adds the target's Allow
+//     header, computed by allowedMethods (shared with OPTIONS), to every 405
+//     response (RFC 9110 §15.5.6). Upstream sent Allow only on OPTIONS.
 package webdav

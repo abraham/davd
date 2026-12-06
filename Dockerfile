@@ -32,7 +32,8 @@ FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c86
 
 LABEL org.opencontainers.image.title="davd" \
       org.opencontainers.image.description="Multi-user Go WebDAV server with OIDC-native identity and strict tenant isolation" \
-      org.opencontainers.image.source="https://github.com/abraham/davd"
+      org.opencontainers.image.source="https://github.com/abraham/davd" \
+      org.opencontainers.image.licenses="MIT"
 
 COPY --from=builder /out/davd /davd
 COPY --from=builder --chown=65532:65532 /out/data /data

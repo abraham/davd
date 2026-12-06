@@ -86,4 +86,4 @@ golangci-lint run ./...
 docker compose -f deploy/docker-compose.dev.yml --profile litmus run --rm --build litmus
 ```
 
-On Linux, installing `strace` enables the syscall-count tests for `PROPFIND` and `sendfile` (CI sets `DAVD_REQUIRE_STRACE=1` so they cannot be skipped).
+On Linux, installing `strace` enables the syscall-count tests for `PROPFIND` and `sendfile` (CI sets `DAVD_REQUIRE_STRACE=1` so they cannot be skipped). See [docs/TESTING.md](./docs/TESTING.md) for the full testing and verification specification.

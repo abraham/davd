@@ -10,14 +10,14 @@ This document specifies `davd`'s testing philosophy, CI quality gates, build-tag
 
 | Layer | Mechanism | Status |
 | --- | --- | --- |
-| **Static analysis & supply-chain** | `gh actions-lock --verify`, `gofmt`, `go vet` (default + `davdtest`), `golangci-lint` v2, `govulncheck` | Implemented (`go mod tidy`/`go mod verify` drift check planned) |
-| **Unit & race suite** | `go test -race -count=1 ./...` + `-tags davdtest ./cmd/davd/...` | Partial (`-shuffle=on` planned) |
+| **Static analysis & supply-chain** | `gh actions-lock --verify`, `gofmt`, `go mod tidy -diff`/`go mod verify`, `go vet` (default + `davdtest`), `golangci-lint` v2, `govulncheck` | Implemented |
+| **Unit & race suite** | `go test -race -shuffle=on -count=1 ./...` + `-tags davdtest ./cmd/davd/...` on amd64 and native arm64, with `goleak` | Implemented |
 | **Linux syscall assertions** | `strace -f -c` verifying zero-copy `sendfile` and batched `PROPFIND` (`DAVD_REQUIRE_STRACE=1`) | Implemented |
-| **Performance & memory flatness** | 10k-entry `PROPFIND` latency test, concurrent streaming heap check, Go benchmarks | Partial (heap flatness asserted; latency/alloc targets only logged; non-race perf job and `benchstat` comparison planned) |
-| **RFC 4918 `litmus` conformance** | Live `davd` container behind Caddy TLS proxy (`basic`, `copymove`, `props`, `locks`, `http`) | Implemented (`largefile` suite planned) |
-| **Fuzz testing** | Auto-discovered `Fuzz*` targets (`20 s` each in CI) with failure corpus upload | Partial (7 targets implemented; see §5.1 for planned targets; scheduled long-running fuzz job planned) |
+| **Performance & memory flatness** | 10k-entry `PROPFIND` latency & peak-heap test, concurrent streaming heap check (asserted in the non-race `perf` job), Go benchmarks compared with `benchstat` | Implemented (`benchstat` comparison is a manual PR step) |
+| **RFC 4918 `litmus` conformance** | Live `davd` container behind Caddy TLS proxy (`basic`, `copymove`, `props`, `locks`, `http`, `largefile`) | Implemented |
+| **Fuzz testing** | Auto-discovered `Fuzz*` targets (`20 s` each in CI) with failure corpus upload | Partial (7 targets implemented; see §5.1 for planned targets) |
 | **Upgrade & migration matrix** | Historical schema upgrades, fail-closed version checks, `davd.lock`, backup/restore round-trip | Implemented |
-| **Release gating** | Release images built only from commits that passed `ci-required`; `davdtest` stub-absence verified on the shipped binary | Planned |
+| **Release artifact checks** | `davdtest` stub-absence verified on the shipped binaries | Implemented |
 | **Proxy & client integration** | `rclone` WebDAV + Nginx/Caddy streaming & `Expect: 100-continue` CI job | Planned (highest priority: `deploy/nginx.conf` has no CI coverage) |
 | **Upstream fork CVE monitoring** | Weekly diff of vendored `internal/dav/webdav` against `golang.org/x/net` | Implemented |
 
@@ -25,35 +25,34 @@ This document specifies `davd`'s testing philosophy, CI quality gates, build-tag
 
 1. **Hermetic & deterministic unit tests**: `go test ./...` MUST NOT require internet access, Docker, or external OIDC providers. Time-sensitive behavior (token expiry, 24 h staleness, 30-day retention, rate-limit windows, lock TTLs, retry grace) uses injected clocks (`now func() time.Time`). Wall-clock waiting is restricted:
    - **Allowed**: polling an observable condition until a deadline (e.g. waiting for a listener to accept, a counter to settle).
-   - **Forbidden**: sleeping to *order* goroutines or to "probably" reach a state. Use channels, hooks, or barriers (e.g. a test-injected callback that signals when a waiter is enqueued) instead.
-   - **Known deviations (to fix)**: `TestPrincipalConcurrencyLimit` (`internal/auth/ratelimit_test.go`) and `TestDiskFloorCheckAndReserveAreAtomic` (`internal/storage/quota_test.go`) sleep to order goroutines.
+   - **Forbidden**: sleeping to *order* goroutines or to "probably" reach a state. Use channels, hooks, or barriers instead. For code that blocks on channels, timers, or `sync.Cond`, run the test inside `testing/synctest` and use `synctest.Wait()` (e.g. `TestPrincipalConcurrencyLimit`). For code that blocks on a `sync.Mutex`, which `synctest` cannot observe, poll with a deadline until the goroutine is visibly parked (e.g. `TestDiskFloorCheckAndReserveAreAtomic`).
 2. **Real boundaries over mocks**: Storage tests run against real `os.Root` and real xattrs on `t.TempDir()`; store tests run against real SQLite WAL databases; HTTP/OIDC tests run against `httptest.Server` / `httptest.NewTLSServer`.
 3. **Zero silent skips in CI**: Linux CI sets `DAVD_REQUIRE_STRACE=1` so syscall assertions fail hard if `strace` is missing rather than silently skipping. The same rule applies to xattr support: CI MUST run on a filesystem with `user.*` xattrs, and xattr tests fail rather than skip when support is missing.
-4. **Order independence & race freedom**: All unit and integration suites MUST pass under `-race` with `-count=1` (no cached pass masking flakiness). **(target)** CI also runs with `-shuffle=on`; on failure, the printed `-test.shuffle` seed reproduces the order locally.
-5. **Strict `davdtest` isolation**: The `davdtest` auth stub (`cmd/davd/dav_dev.go`) is compiled ONLY when `-tags davdtest` is passed explicitly and MUST NEVER appear in release builds. **(target)** This is verified on the binary that ships, not only on a CI build (§3).
+4. **Order independence & race freedom**: All unit and integration suites MUST pass under `-race` with `-count=1` (no cached pass masking flakiness). CI also runs with `-shuffle=on`; on failure, the printed `-test.shuffle` seed reproduces the order locally.
+5. **Strict `davdtest` isolation**: The `davdtest` auth stub (`cmd/davd/dav_dev.go`) is compiled ONLY when `-tags davdtest` is passed explicitly and MUST NEVER appear in release builds. This is verified on the binaries that ship, not only on a CI build (§3).
 6. **Spec/CI consistency**: Commands and statuses in this document MUST match `.github/workflows/ci.yml`. A change to CI gates updates this document in the same PR.
 
 ---
 
 ## 2. CI Pipeline & Quality Gates (`.github/workflows/ci.yml`)
 
-Every pull request, push to `main`, and merge-group run executes four parallel jobs gated by a single `ci-required` aggregator (which fails if any upstream job fails, cancels, or skips):
+Every pull request, push to `main`, and merge-group run executes six parallel jobs gated by a single `ci-required` aggregator (which fails if any upstream job fails, cancels, or skips):
 
 ```text
 push / PR / merge_group
-  ├── lint      (actions-lock, gofmt, go vet, golangci-lint v2 [default + davdtest], govulncheck)
-  ├── test      (strace install, go test -race, davdtest tests, static amd64/arm64 build)
-  ├── litmus    (Docker Compose Caddy TLS + davd [davdtest] + litmus basic/copymove/props/locks/http)
-  ├── fuzz      (all Fuzz* targets × 20s; uploads testdata/fuzz on failure)
-  ├── [planned] perf        (non-race perf assertions, §4.2)
-  ├── [planned] test-arm64  (unit suite on a native arm64 runner)
+  ├── lint        (actions-lock, gofmt, go mod tidy/verify, go vet, golangci-lint v2 [default + davdtest], govulncheck)
+  ├── test        (strace install, go test -race -shuffle=on, davdtest tests, static amd64/arm64 build + stub-absence check)
+  ├── test-arm64  (same race/shuffle suite on a native ubuntu-24.04-arm runner)
+  ├── perf        (non-race timing & heap assertions, §4.2)
+  ├── litmus      (Docker Compose Caddy TLS + davd [davdtest] + litmus basic/copymove/props/locks/http/largefile)
+  ├── fuzz        (all Fuzz* targets × 20s; uploads testdata/fuzz on failure)
   └── [planned] integration (rclone + curl through Caddy & Nginx proxies, §7.1)
         │
         ▼
    ci-required  (branch protection gate)
 ```
 
-A scheduled (nightly) workflow additionally runs long fuzzing (§5) **(target)**. Supported test platform: Linux (`ubuntu-latest`) on a filesystem with `user.*` xattr support. macOS is supported for local iteration only; Linux-only tests (`*_linux_test.go`) do not run there.
+Supported test platforms: Linux (`ubuntu-latest` amd64 and `ubuntu-24.04-arm` arm64) on a filesystem with `user.*` xattr support. macOS is supported for local iteration only; Linux-only tests (`*_linux_test.go`) do not run there.
 
 ### 2.1 Static Analysis & Toolchain Pinning (`lint`)
 
@@ -66,7 +65,7 @@ A scheduled (nightly) workflow additionally runs long fuzzing (§5) **(target)**
   - Excluded from linting/formatting: `.agents/` and vendored `internal/dav/webdav/` (which preserves upstream style to keep diffs minimal).
   - Run twice: once for the default production build and once with `--build-tags=davdtest ./cmd/davd/...`.
 - **Vulnerability scanning**: `govulncheck ./...` runs against the pinned `go.mod` toolchain; vendored `internal/dav/webdav/` is covered separately by `.github/workflows/upstream-webdav-diff.yml` (see [WEBDAV.md](./WEBDAV.md) §8.1).
-- **Module hygiene (target)**: `go mod tidy -diff` and `go mod verify` fail the job if `go.mod`/`go.sum` are untidy or module contents do not match `go.sum`.
+- **Module hygiene**: `go mod tidy -diff` and `go mod verify` fail the job if `go.mod`/`go.sum` are untidy or module contents do not match `go.sum`.
 - **Test-file lint exclusions**: `errcheck`, `gosec`, `noctx`, and `bodyclose` are disabled for `_test.go`. The cleanup and leak rules in §8.1 are therefore enforced by review and `goleak`, not by the linter.
 
 ### 2.2 Unit, Race & Release-Build Checks (`test`)
@@ -74,22 +73,15 @@ A scheduled (nightly) workflow additionally runs long fuzzing (§5) **(target)**
 CI executes:
 
 ```sh
-DAVD_REQUIRE_STRACE=1 go test -race -count=1 ./...
-go test -tags davdtest -race -count=1 ./cmd/davd/...
+DAVD_REQUIRE_STRACE=1 go test -race -shuffle=on -count=1 ./...
+go test -tags davdtest -race -shuffle=on -count=1 ./cmd/davd/...
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/davd ./cmd/davd
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/davd-arm64 ./cmd/davd
+scripts/check-no-davdtest.sh /tmp/davd /tmp/davd-arm64
 ```
 
-- **Shuffled ordering (target)**: Both `go test` invocations add `-shuffle=on`.
-- **Native arm64 tests (target)**: The arm64 binary is currently only cross-compiled. A native arm64 runner executes the unit suite so xattr, `sendfile`, and atomics behavior is tested on both shipped architectures.
-- **Stub-absence check on the CI build (target)**: After building `/tmp/davd`, CI asserts both that the recorded build settings carry no `davdtest` tag and that the stub marker string is absent:
-
-  ```sh
-  ! go version -m /tmp/davd | grep -Eq -- '-tags=.*\bdavdtest\b'
-  ! grep -aFq 'davdtest_basic' /tmp/davd
-  ```
-
-  The build-info check catches the tag even if the stub's strings change; the marker grep is a belt-and-braces check. The same check also runs on the release artifact (§3).
+- **Native arm64 tests (`test-arm64`)**: The same two `go test` invocations (with `strace` required) run on a native `ubuntu-24.04-arm` runner, so xattr, `sendfile`, and atomics behavior is tested on both shipped architectures.
+- **Stub-absence check**: `scripts/check-no-davdtest.sh` fails if a binary's recorded build settings (`go version -m`) carry the `davdtest` tag or the binary contains the stub marker `davdtest_basic`. The build-info check catches the tag even if the stub's strings change; the marker grep is a belt-and-braces check. The same script runs on the release artifacts (§3).
 
 ---
 
@@ -105,8 +97,7 @@ To allow `litmus` and local reverse-proxy integration tests to run without an ex
 Rules for `davdtest`:
 - MUST still run behind `RequireHTTPS`, `TrustedProxy`, `os.Root` confinement, vault-root lifecycle protection, and full WebDAV hardening (it replaces only credential verification).
 - `Dockerfile` defaults to `ARG BUILD_TAGS=""`; `.github/workflows/release.yml` MUST NEVER pass `BUILD_TAGS=davdtest`.
-- **Shipped-binary guard (target)**: Because release images are built through the `Dockerfile` (not the CI `go build`), `release.yml` verifies the binary inside each published platform image with the §2.2 stub-absence check before pushing. A Dockerfile-internal check alone is insufficient because the dev stack intentionally builds with `BUILD_TAGS=davdtest`.
-- **Release gating (target)**: `release.yml` refuses to publish unless the tagged commit is on `main` and its `ci-required` check succeeded.
+- **Shipped-binary guard**: Because release images are built through the `Dockerfile` (not the CI `go build`), `release.yml` first builds every platform to a local directory, runs `scripts/check-no-davdtest.sh` on each platform's `/davd`, and only then builds and pushes. The push reuses the builder cache, so the published layers contain the verified binaries. A Dockerfile-internal check alone is insufficient because the dev stack intentionally builds with `BUILD_TAGS=davdtest`.
 
 ---
 
@@ -122,7 +113,8 @@ docker compose -f deploy/docker-compose.dev.yml --profile litmus run --rm --buil
 
 - Runs `davd` (`BUILD_TAGS=davdtest`) in a `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, non-root container behind a Caddy TLS reverse proxy (`deploy/Caddyfile.dev`).
 - Targets `https://caddy:8443/dav/home/litmus-vault/` (pre-created via `MKCOL`), respecting the vault lifecycle invariant ([AUTH.md](./AUTH.md) §5.1) so `litmus` can create and delete its own sub-collection.
-- Runs suites: **`basic`**, **`copymove`**, **`props`** (verifying xattr dead properties), **`locks`** (verifying Class 2 exclusive/shared locks and `If` headers), and **`http`**. **(target)** Add **`largefile`** to exercise streaming `PUT`/`GET` (> 2 GiB) through the proxy.
+- Runs suites: **`basic`**, **`copymove`**, **`props`** (verifying xattr dead properties), **`locks`** (verifying Class 2 exclusive/shared locks and `If` headers), **`http`**, and **`largefile`** (streaming `PUT`/`GET` beyond 2 GiB through the proxy).
+- `litmus` is built from the pinned upstream release in `tests/litmus/Dockerfile` (version + SHA-256), because Debian's package omits the `largefile` suite.
 - Fails the CI job if `litmus` exits non-zero **or** prints `FAIL` or `<N> failed` in stdout.
 
 ### 4.2 Syscall & Performance Invariants
@@ -131,15 +123,15 @@ docker compose -f deploy/docker-compose.dev.yml --profile litmus run --rm --buil
 | --- | --- | --- | --- |
 | **Batched `PROPFIND` syscalls** | `internal/dav/syscall_linux_test.go` (`strace -f -c`) | Zero per-entry `openat` calls during `PROPFIND Depth: 1` | **Asserted**; mandatory in Linux CI (`DAVD_REQUIRE_STRACE=1`) |
 | **Zero-copy `GET` (`sendfile`)** | `internal/dav/syscall_linux_test.go` (`strace -f -c`) | `GET` through full `server.New` middleware invokes kernel `sendfile` | **Asserted**; mandatory in Linux CI (`DAVD_REQUIRE_STRACE=1`) |
-| **Constant-memory streaming I/O** | `TestConcurrentLargeTransfersMemoryFlatness` (`internal/dav/perf_test.go`) | Live `HeapAlloc < 32 MiB` under concurrent multi-MiB `PUT` & `GET` | **Asserted** in `go test` (skipped only under `-short`) |
+| **Constant-memory streaming I/O** | `TestConcurrentLargeTransfersMemoryFlatness` (`internal/dav/perf_test.go`) | Live `HeapAlloc < 32 MiB` under concurrent multi-MiB `PUT` & `GET` | **Asserted** in non-race runs (`perf` job); logged under `-race` |
 | **Constant RSS at scale** | — | `< 64 MiB` RSS under 50 × 1 GiB concurrent transfers | **Design target**; not tested (candidate for §7.1 integration job) |
-| **10,000-entry `PROPFIND Depth: 1`** | `TestPropfind10kP99Latency` & `BenchmarkPropfind10kDepth1` | `< 100 ms` p99, `< 2 MiB` heap allocs/request | **Logged only**; (target) asserted in the non-race `perf` job |
+| **10,000-entry `PROPFIND Depth: 1`** | `TestPropfind10kP99Latency` & `BenchmarkPropfind10kDepth1` | `< 100 ms` p99 (100 runs after warm-up), `< 2 MiB` peak live heap while the response streams | **Asserted** in non-race runs (`perf` job) at `< 250 ms` / `< 4 MiB`; logged under `-race`. Cumulative `B/op` is tracked by the benchmark via `benchstat` |
 | **Streaming `PUT` throughput** | `BenchmarkPutStreaming32MiB` | Near disk/line rate with flat pooled `64 KiB` buffer allocations | Benchmark; compared with `benchstat` on storage/WebDAV changes |
 | **Auth hot path** | `BenchmarkAppPasswordAuthenticateCached` | Sub-microsecond mean `ns/op` for cached HMAC verify | Benchmark; compared with `benchstat` on auth changes |
 
 Rules for performance checks:
 
-- **Never assert timing or heap thresholds under `-race`.** The race detector slows execution 5–10× and inflates allocations. Timing/alloc assertions run in a dedicated non-race `perf` job **(target)**; under `-race` they log only (gate via a `//go:build race` constant such as `raceEnabled`).
+- **Never assert timing or heap thresholds under `-race`.** The race detector slows execution 5–10× and inflates allocations. Timing/alloc assertions run in the dedicated non-race `perf` job; under `-race` they log only, gated by the `raceEnabled` constant (`internal/dav/race_on_test.go` / `race_off_test.go`).
 - **Percentiles need samples.** A "p99" requires ≥ 100 measured runs after warm-up; with fewer runs, report and assert on the median or maximum and name it as such. Thresholds should include headroom for shared CI runners (assert well above the target, e.g. 2–3×, and track the real value in logs).
 - **Benchmarks are compared, not eyeballed.** Run `-count=10` on the base and the change and compare with `benchstat`; a statistically significant regression in `ns/op`, `B/op`, or `allocs/op` must be justified in the PR. Go benchmarks report means, so latency percentiles are asserted by tests, not benchmarks.
 
@@ -149,7 +141,7 @@ Rules for performance checks:
 
 Every untrusted parser and path/header canonicalizer MUST have a Go fuzz target. CI discovers all `Fuzz*` functions dynamically across `go list ./...`, runs each for `-fuzztime 20s`, and uploads `**/testdata/fuzz/**` artifacts whenever a crash or invariant violation is found.
 
-The 20 s PR run starts from the committed seed corpus each time, so it is a **regression smoke test**, not a bug hunt. **(target)** A scheduled nightly workflow runs each target for several minutes, persisting the generated corpus (`$(go env GOCACHE)/fuzz`) between runs via the Actions cache so coverage accumulates over time.
+The 20 s PR run starts from the committed seed corpus each time, so it is a **regression smoke test**, not a bug hunt. `davd` has no scheduled CI jobs; deeper fuzzing is run locally (e.g. `-fuzztime 10m`, §8.2) when changing a parser or canonicalizer covered by §5.1.
 
 Invariants should go beyond "no panic" wherever an oracle exists: round-trip (parse → encode → parse yields the same value), idempotence (normalizing twice equals normalizing once), and differential checks against a simpler reference implementation.
 
@@ -227,7 +219,7 @@ Before cutting a minor or major release (`vX.Y.0`), verify against a real TLS-pr
 - Test **behavior and failure modes** (concurrency races, boundary conditions, security denials, crash/abort recovery); avoid tests that restate implementation internals or test trivial getters/constants.
 - Guard expensive load/10k-entry tests with `if testing.Short() { t.Skip(...) }` so `go test -short ./...` stays fast during iterative development while full CI always runs them.
 - Never swallow cleanup errors silently in tests where resource leaks (unclosed files, unclosed SQLite connections, leaked goroutines) would hide bugs. `errcheck` is disabled for `_test.go` (§2.1), so check `Close`/`Shutdown` errors in `t.Cleanup` explicitly where they matter.
-- Packages that start background goroutines (revalidator, audit relay, quota/counter flushers, servers) use `goleak.VerifyTestMain` (as `internal/auth` does), with narrowly scoped `IgnoreTopFunction` entries for known third-party goroutines.
+- Packages that start background goroutines (revalidator, audit relay, quota/counter flushers, servers) use `goleak.VerifyTestMain` (currently `internal/auth`, `internal/authz`, `internal/dav`, `internal/server`, `internal/storage`, `internal/store`, and `cmd/davd`), with narrowly scoped `IgnoreTopFunction` entries for known third-party goroutines.
 - Do not use `time.Sleep` to order goroutines (Invariant 1). Synchronize on channels or test hooks; poll only for externally observable conditions, always with a deadline.
 - Timing and allocation assertions belong in the non-race `perf` job, never in `-race` runs (§4.2).
 
@@ -237,12 +229,18 @@ Before cutting a minor or major release (`vX.Y.0`), verify against a real TLS-pr
 # Fast targeted iteration
 go test -race -count=1 ./internal/dav/...
 
-# Full local test suite (CI commands plus order shuffling, which CI will adopt)
+# Full local test suite (matches CI)
 go test -race -shuffle=on -count=1 ./...
 go test -tags davdtest -race -shuffle=on -count=1 ./cmd/davd/...
 
 # Linux syscall assertions (requires strace; Linux only)
 DAVD_REQUIRE_STRACE=1 go test -race -count=1 ./internal/dav/...
+
+# Non-race performance assertions (matches the CI perf job)
+go test -count=1 -v -run '^(TestPropfind10kP99Latency|TestConcurrentLargeTransfersMemoryFlatness)$' ./internal/dav/
+
+# Release-binary stub check
+scripts/check-no-davdtest.sh /tmp/davd
 
 # Syscall assertions from macOS (syscall_linux_test.go is not compiled on macOS)
 docker run --rm --cap-add SYS_PTRACE --security-opt seccomp=unconfined \

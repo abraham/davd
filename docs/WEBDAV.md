@@ -538,9 +538,9 @@ Changes to `internal/dav/` or `internal/dav/webdav/` MUST satisfy all four verif
      - `MOVE` of a locked file to an unlocked destination with only the source token MUST succeed.
    - **Litmus caveat**: `litmus` exercises none of the scenarios above, so passing the `locks` suite is not evidence that they are handled.
 2. **RFC 4918 `litmus` suite (`tests/litmus/run.sh`)**:
-   - Runs `basic`, `copymove`, `props`, `locks`, and `http` suites in CI against a live `davd` instance behind the Caddy TLS proxy targeting `/dav/home/litmus-vault/` (inside a vault so `litmus` can freely create and delete its test collection).
+   - Runs `basic`, `copymove`, `props`, `locks`, `http`, and `largefile` suites in CI against a live `davd` instance behind the Caddy TLS proxy targeting `/dav/home/litmus-vault/` (inside a vault so `litmus` can freely create and delete its test collection).
 3. **Performance & syscall invariants** (`internal/dav/perf_test.go`, `internal/dav/syscall_linux_test.go`):
-   - **10,000-entry `PROPFIND Depth: 1`**: `< 100 ms` p99, `< 2 MiB` heap allocation per request, and `strace` assertion (mandatory in Linux CI via `DAVD_REQUIRE_STRACE=1`) proving entries are not re-opened per file.
+   - **10,000-entry `PROPFIND Depth: 1`**: `< 100 ms` p99, `< 2 MiB` peak live heap per request while the response streams, and `strace` assertion (mandatory in Linux CI via `DAVD_REQUIRE_STRACE=1`) proving entries are not re-opened per file.
    - **Zero-copy `GET`**: `strace` assertion verifying `GET` through the full HTTP middleware chain uses `sendfile`.
    - **Memory flatness**: Concurrent multi-megabyte `PUT` and `GET` transfers maintain flat RSS (`< 64 MiB` target under 50 concurrent 1 GiB transfers).
 4. **Fuzz targets**:

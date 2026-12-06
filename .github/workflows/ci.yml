@@ -33,6 +33,10 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
+      - name: Check module hygiene
+        run: |
+          go mod tidy -diff
+          go mod verify
       - name: Run go vet
         run: |
           go vet ./...
@@ -66,12 +70,49 @@ jobs:
         env:
           DAVD_REQUIRE_STRACE: '1'
         run: |
-          go test -race -count=1 ./...
-          go test -tags davdtest -race -count=1 ./cmd/davd/...
+          go test -race -shuffle=on -count=1 ./...
+          go test -tags davdtest -race -shuffle=on -count=1 ./cmd/davd/...
       - name: Verify release build compiles cleanly
         run: |
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/davd ./cmd/davd
           GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /tmp/davd-arm64 ./cmd/davd
+      - name: Verify release builds exclude the davdtest stub
+        run: scripts/check-no-davdtest.sh /tmp/davd /tmp/davd-arm64
+
+  test-arm64:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install strace
+        run: command -v strace || { sudo apt-get update -qq && sudo apt-get install -y -qq strace; }
+      - name: Run unit and race tests (native arm64)
+        env:
+          DAVD_REQUIRE_STRACE: '1'
+        run: |
+          go test -race -shuffle=on -count=1 ./...
+          go test -tags davdtest -race -shuffle=on -count=1 ./cmd/davd/...
+
+  perf:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      # Timing and heap thresholds are asserted only without -race (TESTING.md §4.2).
+      - name: Run performance assertions
+        run: go test -count=1 -v -run '^(TestPropfind10kP99Latency|TestConcurrentLargeTransfersMemoryFlatness)$' ./internal/dav/
 
   litmus:
     runs-on: ubuntu-latest
@@ -124,7 +165,7 @@ jobs:
 
   ci-required:
     if: ${{ !cancelled() }}
-    needs: [lint, test, litmus, fuzz]
+    needs: [lint, test, test-arm64, perf, litmus, fuzz]
     runs-on: ubuntu-latest
     permissions: {}
     steps:

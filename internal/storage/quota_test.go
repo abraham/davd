@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -743,7 +744,16 @@ func TestDiskFloorCheckAndReserveAreAtomic(t *testing.T) {
 	go func() { _, err := qm.Reserve("user:a", 1_000); results <- err }()
 	<-entered
 	go func() { _, err := qm.Reserve("user:b", 1_000); results <- err }()
-	time.Sleep(50 * time.Millisecond)
+	// Hold the first check open until the second Reserve is provably racing it:
+	// parked on the floor lock (correct) or inside the floor check (broken).
+	deadline := time.Now().Add(10 * time.Second)
+	for calls.Load() < 2 && !goroutineBlockedIn("sync.Mutex.Lock", "storage.(*QuotaManager).Reserve") {
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatal("second Reserve never reached the disk floor check")
+		}
+		time.Sleep(time.Millisecond)
+	}
 	close(release)
 
 	var ok int
@@ -795,4 +805,17 @@ func TestQuotaRenameCreditsReplacedBytesWhenNotDurable(t *testing.T) {
 	if got := qm.Used("user:a"); got != 10 {
 		t.Errorf("Used after not-durable rename over a file = %d, want 10 visible bytes", got)
 	}
+}
+
+// goroutineBlockedIn reports whether any goroutine is parked with wait reason
+// reason (e.g. "sync.Mutex.Lock") while frame is on its stack.
+func goroutineBlockedIn(reason, frame string) bool {
+	buf := make([]byte, 1<<20)
+	buf = buf[:runtime.Stack(buf, true)]
+	for g := range strings.SplitSeq(string(buf), "\n\n") {
+		if strings.Contains(g, "["+reason) && strings.Contains(g, frame) {
+			return true
+		}
+	}
+	return false
 }

@@ -214,6 +214,8 @@ func TestPathTraversalAndInvalidPathsBlocked(t *testing.T) {
 		{"/.davd-tmp", storage.ErrForbiddenPath},
 		{"/.davd-tmp/abc.tmp", storage.ErrForbiddenPath},
 		{"/sub/.davd-tmp/abc.tmp", storage.ErrForbiddenPath},
+		{"/.DAVD-TMP/abc.tmp", storage.ErrForbiddenPath},
+		{"/sub/.Davd-Tmp", storage.ErrForbiddenPath},
 	}
 
 	for _, tc := range badPaths {

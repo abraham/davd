@@ -65,7 +65,7 @@ This specification is normative. Where the current implementation does not yet m
 Before resolving mounts, `dav.Handler` canonicalizes `r.URL.Path`, the `Destination` URL path (for `COPY`/`MOVE`), and every tagged resource URL in the `If` header (§5.4):
 
 1. Normalize the path to **Unicode NFC** (`storage.NormalizePath`), so that NFD paths sent by macOS clients resolve to the same names as NFC paths sent by Linux/Windows clients.
-2. Then reject with `403 Forbidden` if the normalized path contains a NUL byte (`\x00`), any `..` segment, or any segment equal to `.davd-tmp` under **case-insensitive** comparison. Validation MUST run on the final normalized form so no input can normalize into a forbidden segment, and the case-insensitive match keeps the staging directory unreachable on case-insensitive filesystems (gap G19).
+2. Then reject with `403 Forbidden` if the normalized path contains a NUL byte (`\x00`), any `..` segment, or any segment equal to `.davd-tmp` under **case-insensitive** comparison. Validation MUST run on the final normalized form so no input can normalize into a forbidden segment, and the case-insensitive match keeps the staging directory unreachable on case-insensitive filesystems (such as APFS), where `.DAVD-TMP` would otherwise resolve to it. The same `storage.IsStagingDirName` check applies to `Destination` paths, storage-layer path cleaning, directory listings (which hide every case variant), and App Password `path_prefix` values. As a consequence, names that differ from `.davd-tmp` only in case cannot be created, and any that already exist on case-sensitive storage are hidden and unreachable over WebDAV.
 
 Normalization policy:
 
@@ -551,7 +551,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G19 | Low | Path validation runs after NFC normalization; `.davd-tmp` matched case-insensitively (§2.2) | Validation precedes normalization; exact-case match |
 | G20 | Low | Tagged `If` URLs are canonicalized like `Destination` (§5.4) | Only the prefix is stripped; no NFC normalization or validation |
 | G22 | Low | RFC 4331 quota properties exposed (§4.1) | Not exposed |
 | G23 | Low | `GET`/`HEAD` send `Cross-Origin-Resource-Policy: same-origin` (§3.4) | Not sent |

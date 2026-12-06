@@ -121,7 +121,7 @@ func NormalizeTokenPathPrefix(raw string) (string, error) {
 		if seg == ".." {
 			return "", &appPasswordInputError{msg: "path_prefix must not contain traversal segments"}
 		}
-		if seg == storage.StagingDirName {
+		if storage.IsStagingDirName(seg) {
 			return "", &appPasswordInputError{msg: fmt.Sprintf("path_prefix must not reference %s", storage.StagingDirName)}
 		}
 	}

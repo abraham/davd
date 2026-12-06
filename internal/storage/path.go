@@ -19,6 +19,13 @@ func NormalizePath(p string) string {
 	return norm.NFC.String(p)
 }
 
+// IsStagingDirName reports whether a path segment names the staging directory.
+// The match is case-insensitive so the directory stays unreachable on
+// case-insensitive filesystems.
+func IsStagingDirName(seg string) bool {
+	return strings.EqualFold(seg, StagingDirName)
+}
+
 // cleanRelPath validates and NFC-normalizes a slash-separated path into a
 // relative path suitable for os.Root. The root directory itself returns ".".
 func cleanRelPath(name string) (string, error) {
@@ -42,9 +49,10 @@ func cleanRelPath(name string) (string, error) {
 			continue
 		case "..":
 			return "", ErrPathTraversal
-		case StagingDirName:
-			return "", ErrForbiddenPath
 		default:
+			if IsStagingDirName(seg) {
+				return "", ErrForbiddenPath
+			}
 			cleaned = append(cleaned, seg)
 		}
 	}

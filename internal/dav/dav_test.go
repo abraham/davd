@@ -1241,6 +1241,37 @@ func TestAllowAndSupportedLockReflectPermissions(t *testing.T) {
 	}
 }
 
+func TestStagingDirUnreachableInAnyCase(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupDAVEnv(t)
+
+	if code := doReq(h, "MKCOL", "/dav/home/v", nil, nil).Code; code != http.StatusCreated {
+		t.Fatalf("MKCOL vault = %d", code)
+	}
+	if code := doReq(h, http.MethodPut, "/dav/home/v/f.txt", strings.NewReader("x"), nil).Code; code != http.StatusCreated {
+		t.Fatalf("PUT = %d", code)
+	}
+	for _, name := range []string{".davd-tmp", ".DAVD-TMP", ".Davd-Tmp"} {
+		for _, tc := range []struct {
+			method, target string
+			headers        map[string]string
+		}{
+			{http.MethodPut, "/dav/home/" + name + "/x", nil},
+			{"PROPFIND", "/dav/home/" + name, map[string]string{"Depth": "0"}},
+			{"MKCOL", "/dav/home/v/" + name, nil},
+			{"COPY", "/dav/home/v/f.txt", map[string]string{"Destination": "https://dav.example.com/dav/home/v/" + name}},
+		} {
+			if code := doReq(h, tc.method, tc.target, strings.NewReader(""), tc.headers).Code; code != http.StatusForbidden {
+				t.Errorf("%s %s (Destination %q) = %d, want 403", tc.method, tc.target, tc.headers["Destination"], code)
+			}
+		}
+	}
+	listing := doReq(h, "PROPFIND", "/dav/home/", nil, map[string]string{"Depth": "1"}).Body.String()
+	if strings.Contains(strings.ToLower(listing), ".davd-tmp") {
+		t.Errorf("staging directory listed: %s", listing)
+	}
+}
+
 type sendfileSpyRecorder struct {
 	*httptest.ResponseRecorder
 	sawOSFileInReadFrom bool

@@ -690,7 +690,7 @@ func (d *filteredDir) statEntries(raw []os.DirEntry) ([]os.DirEntry, error) {
 		var st unix.Stat_t
 		for _, e := range raw {
 			name := e.Name()
-			if name == StagingDirName || e.Type()&fs.ModeSymlink != 0 {
+			if IsStagingDirName(name) || e.Type()&fs.ModeSymlink != 0 {
 				continue
 			}
 			if err := unix.Fstatat(int(dirFD), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {

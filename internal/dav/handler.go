@@ -73,12 +73,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// POST is rejected by the WebDAV engine, which can compute the 405 Allow header.
 	req := r.Clone(r.Context())
 
-	// Normalize request path to Unicode NFC and reject traversal or NUL bytes up front.
+	// Normalize the request path to Unicode NFC first, then reject traversal, NUL
+	// bytes, and staging segments in the form that will actually be resolved.
+	req.URL.Path = storage.NormalizePath(req.URL.Path)
 	if err := validateRawPath(req.URL.Path); err != nil {
 		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 		return
 	}
-	req.URL.Path = storage.NormalizePath(req.URL.Path)
 
 	// Validate and normalize Destination header on COPY/MOVE against public_url,
 	// then rewrite to a path-only value so upstream's r.Host comparison never fails
@@ -145,11 +146,10 @@ func (h *Handler) validateAndRewriteDestination(r *http.Request) (int, bool) {
 		}
 	}
 
-	if err := validateRawPath(u.Path); err != nil {
+	normPath := storage.NormalizePath(u.Path)
+	if err := validateRawPath(normPath); err != nil {
 		return http.StatusForbidden, false
 	}
-
-	normPath := storage.NormalizePath(u.Path)
 	cleanPath := path.Clean(normPath)
 	if cleanPath != h.prefix && !strings.HasPrefix(cleanPath, h.prefix+"/") {
 		return http.StatusForbidden, false
@@ -184,7 +184,7 @@ func validateRawPath(p string) error {
 		if seg == ".." {
 			return storage.ErrPathTraversal
 		}
-		if seg == storage.StagingDirName {
+		if storage.IsStagingDirName(seg) {
 			return storage.ErrForbiddenPath
 		}
 	}

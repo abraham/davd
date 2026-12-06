@@ -6,7 +6,7 @@ This document specifies every authentication mechanism supported by `davd`, the 
 
 ## 1. Overview & Security Invariants
 
-`davd` uses a single configured **OpenID Connect (OIDC) provider** as its sole identity authority and supports three authentication mechanisms across its HTTP surfaces:
+`davd` uses a single configured **OpenID Connect (OIDC) provider**—primarily [Pocket ID](https://pocket-id.org), though any standards-compliant provider works (§7)—as its sole identity authority and supports three authentication mechanisms across its HTTP surfaces:
 
 | Surface | Path Prefix | Auth Method | Status |
 | --- | --- | --- | --- |
@@ -318,7 +318,7 @@ Because App Passwords do not present a fresh IdP token on each request, `davd` t
 - On every interactive portal login, `davd` persists the user's `groups` snapshot and encrypts the IdP `refresh_token` at rest with AES-256-GCM (keyed via HKDF from `davd.key`).
 - Every **1 hour**, a background worker refreshes each user who has active App Passwords or OAuth grants using `grant_type=refresh_token`, updating `groups_snapshot`, `identity_validated_at`, and any rotated refresh token. Groups come from the same sources as at login: the `groups` claim of the refreshed ID token (verified for signature, `iss`, `aud`, `exp`, and an unchanged `sub`, per OIDC Core §12.2) if the IdP returns one, otherwise `userinfo` (whose `sub` MUST be present and match).
 - **Missing groups are not removal**: If neither source carries a `groups` claim, membership cannot be confirmed, so the attempt counts as a failed revalidation (no offboarding) and the fail-closed staleness window below applies. The exception is a user with no `required_group` configured and an empty `groups_snapshot`, who has nothing to confirm.
-- **Immediate offboarding**: If the IdP returns `invalid_grant`, or the user is removed from `required_group`, `davd` disables the user and immediately invalidates all caches so App Passwords stop working.
+- **Immediate offboarding**: If the refresh fails with `invalid_grant` (user disabled or deleted at the IdP) or `access_denied` (IdP refuses the user, e.g. Pocket ID after removal from the client's allowed groups), or the user is removed from `required_group`, `davd` disables the user and immediately invalidates all caches so App Passwords stop working.
 - **Fail-closed staleness**: If `identity_validated_at` is older than **24 hours** (e.g., prolonged IdP outage or IdP not issuing refresh tokens), App Passwords for that user are rejected with `401 Unauthorized` until the next successful revalidation or interactive login.
 - **Staleness visibility**: Because native clients only see a generic `401`, the portal shows a banner on `/_/account` and every vault page whenever the user has active credentials and `identity_validated_at` is older than 2 hours (revalidation runs hourly, so at least one attempt failed): "Your app passwords and connected apps will stop working within N hours … sign in again to keep them active". Operators can alert on the `davd_revalidation_lagging_users` gauge (count of such users; a count rather than a per-user label keeps metric cardinality bounded). The most common cause is an IdP offline-session / refresh-token lifetime shorter than davd's credential lifetimes (§7).
 
@@ -345,7 +345,7 @@ sequenceDiagram
 
     B->>D: GET /_/login
     Note over D: Generate CSPRNG state, nonce, PKCE verifier (S256),<br/>store in encrypted __Host-davd-login cookie (10m).
-    D-->>B: 302 Found → <auth_endpoint>?response_type=code&client_id=...<br/>&redirect_uri=https://dav.example.com/_/callback<br/>&scope=openid+profile+email+offline_access<br/>&state=...&nonce=...&code_challenge=...&code_challenge_method=S256
+    D-->>B: 302 Found → <auth_endpoint>?response_type=code&client_id=...<br/>&redirect_uri=https://dav.example.com/_/callback<br/>&scope=openid+profile+email+groups+offline_access<br/>&state=...&nonce=...&code_challenge=...&code_challenge_method=S256
 
     B->>I: Interactive login (SSO / MFA)
     I-->>B: 302 Found → /_/callback?code=...&state=...
@@ -463,15 +463,46 @@ Credential-less `401` probes (standard native WebDAV client discovery) are **nev
 
 ---
 
-## 7. OIDC Provider Configuration Requirements
+## 7. OIDC Provider Configuration
 
-When configuring an OIDC client for `davd`:
+`davd` is built and tested against **[Pocket ID](https://pocket-id.org)** (v2), its primary OIDC provider. It uses only standard OIDC behavior and has no provider-specific settings, so any provider meeting §7.2 also works.
+
+### 7.1 Pocket ID (Primary Target)
+
+Create the client under **Administration → OIDC Clients → Add OIDC Client**:
+
+| Pocket ID setting | Value | Why |
+| --- | --- | --- |
+| **Callback URLs** | `https://<public_url>/_/callback`, exact (no `*` / `**` wildcards) | The only redirect URI `davd` uses |
+| **Public Client** | Off | `davd` is a confidential client (`client_secret_basic`) |
+| **PKCE** | On | Makes Pocket ID refuse authorization requests without a `code_challenge`; `davd` always sends `S256` |
+| **Allowed User Groups** | The groups that may use `davd` (or **All Users**) | Pocket ID enforces it at login **and on every refresh**; a client created in the admin UI allows nobody until groups are selected |
+| **Refresh token lifetime** | Default (30 days) or longer | The lifetime is sliding, and `davd` refreshes every hour, so it only matters if `davd` is offline that long |
+| **Requires Reauthentication** | Off | Otherwise every portal visit requires a passkey ceremony; `davd` already requests re-authentication itself for step-up (`max_age=600`) |
+
+Then configure `davd`:
+
+- `oidc.issuer`: Pocket ID's `APP_URL` exactly as discovery reports it, e.g. `https://id.example.com` (lowercase, **no trailing slash**, no path). The issuer is immutable once users exist (canonical user IDs derive from it; [DEPLOYMENT.md](./DEPLOYMENT.md) §2).
+- `oidc.client_id` / `oidc.client_secret_file`: the client ID and secret Pocket ID shows for the client.
+- `required_group` and `shares[].access`: Pocket ID group **names**, not friendly names.
+
+How Pocket ID behavior maps onto `davd`:
+
+- **Groups** are released only for the `groups` scope, which `davd` always requests (§7.2). Pocket ID rebuilds claims on every refresh, so group changes reach `davd` within an hour.
+- **Offboarding**: refresh returns `invalid_grant` for a disabled or deleted user and `access_denied` for a user no longer in the client's allowed groups. `davd` treats both as removal and disables the user immediately (§3.4).
+- **Step-up**: Pocket ID honors `max_age` and always includes `auth_time` in ID tokens.
+- **Signing keys**: RS256 by default; every key type `pocket-id key-rotate` can produce (RS256/384/512, ES256/384/512, Ed25519) is accepted. Rotating the Pocket ID key needs no `davd` change because `davd` refetches the JWKS on an unknown `kid`.
+- **Refresh-token rotation**: Pocket ID rotates the refresh token on every use and revokes the whole grant when a rotated-out token is reused after a 1-minute grace period. `davd` stores each rotated token, so this is transparent in normal operation. After `davd admin restore` of a backup taken before the latest hourly revalidation, the restored refresh tokens are stale: Pocket ID reports reuse, and affected users are disabled at the next revalidation. Re-enable them with `davd admin users enable` and have them sign in again.
+- **Hardening**: set `ALLOW_INSECURE_CALLBACK_URLS=false` in Pocket ID; `davd` never needs a plain-`http` callback.
+
+### 7.2 Requirements for Any OIDC Provider
 
 - **Redirect URI**: `https://<public_url>/_/callback`
-- **Grant types**: Authorization Code (PKCE `S256`) + Refresh Token (`offline_access`)
-- **Scopes**: `openid`, `profile`, `email`, `offline_access`
-- **Signing algorithm (ID tokens)**: One of `RS256`, `ES256`, `ES384`, or `EdDSA`
+- **Grant types**: Authorization Code (PKCE `S256`) + Refresh Token
+- **Scopes**: `davd` always requests `openid profile email groups offline_access`. `groups` is needed by providers that release the `groups` claim only for that scope (Pocket ID, Dex); the provider must ignore scopes it does not know rather than reject the request.
+- **Signing algorithm (ID tokens)**: One of `RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `ES512`, or `EdDSA`
 - **Refresh-token / offline-session lifetime**: Idle and absolute lifetimes MUST comfortably exceed the 1-hour revalidation interval plus the 24-hour staleness window, and SHOULD be at least as long as the longest App Password / broker grant you intend users to keep (up to 365 days). Otherwise every connected app stops working when the IdP session expires, until the user signs in again (§3.4).
 - **Access tokens**: No particular format is required; `davd` only uses the IdP access token to call `userinfo` during login and revalidation, and never accepts it on `/dav/*`.
 - **Groups**: Included in the `groups` claim of the ID token or returned from `userinfo_endpoint`, and available again on refresh (in the refreshed ID token or `userinfo`); otherwise background revalidation cannot confirm membership and credentials go stale after 24 hours (§3.4). `userinfo` responses must include `sub`.
 - **Step-up**: Honor `max_age=600` and **always** return `auth_time` in ID tokens when `max_age` is requested (OIDC Core §3.1.2.1); step-up logins without it are rejected (§4.1)
+- **Revocation on refresh**: Answer the refresh of a disabled or removed user with `invalid_grant` (or `access_denied`) so `davd` offboards immediately rather than after the 24-hour staleness window.

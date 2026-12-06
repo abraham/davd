@@ -216,6 +216,13 @@ func (r *Revalidator) RevalidateUser(ctx context.Context, u *store.User) error {
 			audit.Log(ctx, r.logger, audit.EventRevalidationInvalidGrant, "user_id", u.ID)
 			return r.disableUser(ctx, u.ID)
 		}
+		if isAccessDenied(err) {
+			// The IdP refused the refresh for this user (Pocket ID: user no longer in the
+			// client's allowed groups), which is an explicit removal, not an outage.
+			r.statGroupRemoved.Add(1)
+			audit.Log(ctx, r.logger, audit.EventRevalidationGroupRemoved, "user_id", u.ID, "idp_error", "access_denied")
+			return r.disableUser(ctx, u.ID)
+		}
 		r.statErrors.Add(1)
 		// Transient IdP outage: do not disable; 24 h staleness check fails closed if outage persists.
 		audit.Warn(ctx, r.logger, audit.EventRevalidationError, "user_id", u.ID, "error", err)
@@ -385,6 +392,12 @@ func (r *Revalidator) fetchGroups(ctx context.Context, accessToken, expectedSub 
 		return nil, false, nil
 	}
 	return nonNilGroups(*ui.Groups), true, nil
+}
+
+// isAccessDenied reports whether the token endpoint answered with error=access_denied.
+func isAccessDenied(err error) bool {
+	rErr, ok := errors.AsType[*oauth2.RetrieveError](err)
+	return ok && rErr.ErrorCode == "access_denied"
 }
 
 func isInvalidGrant(err error) bool {

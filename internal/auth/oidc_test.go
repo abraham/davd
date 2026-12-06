@@ -1,6 +1,9 @@
 package auth_test
 
 import (
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
@@ -37,6 +40,7 @@ type mockOIDCProvider struct {
 	keys          []jose.JSONWebKey
 	userInfoResp  map[string]any
 	tokenResp     map[string]any
+	tokenStatus   int // non-zero overrides the token endpoint's 200 status
 	jwksFetches   atomic.Int64
 	userInfoCalls atomic.Int64
 	badJWKSURL    string
@@ -80,9 +84,12 @@ func newMockOIDCProvider(tb testing.TB) *mockOIDCProvider {
 
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
 		m.mu.RLock()
-		resp := m.tokenResp
+		resp, status := m.tokenResp, m.tokenStatus
 		m.mu.RUnlock()
 		w.Header().Set("Content-Type", "application/json")
+		if status != 0 {
+			w.WriteHeader(status)
+		}
 		_ = json.NewEncoder(w).Encode(resp)
 	})
 
@@ -232,5 +239,47 @@ func TestOIDCReadinessAndHTTPSDiscoveryEnforcement(t *testing.T) {
 	idp.srv.Close() // Simulate IdP outage.
 	if err := svc.ReadyCheck(t.Context()); err != nil {
 		t.Errorf("ReadyCheck failed during IdP outage after startup succeeded: %v", err)
+	}
+}
+
+func TestKeySetAcceptsPocketIDSigningAlgorithms(t *testing.T) {
+	t.Parallel()
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p521, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, edKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Pocket ID signs with whichever key type the operator rotates to (pocket-id key-rotate --alg).
+	tests := []struct {
+		alg  jose.SignatureAlgorithm
+		priv any
+		pub  any
+	}{
+		{jose.RS384, rsaKey, &rsaKey.PublicKey},
+		{jose.RS512, rsaKey, &rsaKey.PublicKey},
+		{jose.ES512, p521, &p521.PublicKey},
+		{jose.EdDSA, edKey, edKey.Public()},
+	}
+	for _, tc := range tests {
+		t.Run(string(tc.alg), func(t *testing.T) {
+			t.Parallel()
+			idp := newMockOIDCProvider(t)
+			idp.setKeys(jose.JSONWebKey{Key: tc.pub, KeyID: "k", Algorithm: string(tc.alg), Use: "sig"})
+			oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), slog.New(slog.DiscardHandler))
+			if err := oidcSvc.Init(t.Context()); err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			tok := signJWT(t, tc.alg, tc.priv, "k", "JWT", map[string]any{"iss": idp.srv.URL, "sub": "s", "aud": "davd"})
+			if _, err := oidcSvc.KeySet().VerifySignature(t.Context(), tok); err != nil {
+				t.Fatalf("VerifySignature(%s): %v", tc.alg, err)
+			}
+		})
 	}
 }

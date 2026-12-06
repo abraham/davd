@@ -191,8 +191,8 @@ To enforce Invariant 1 (single-instance topology), `davd` uses an OS-enforced ad
 - After acquiring the lock, the holder truncates and writes diagnostic metadata (`pid`, `command`, `version`, `started_at`) to `davd.lock` for troubleshooting.
 - Held until the process finishes `db.Close()` and exits. Because `flock(2)` locks are tied to open file descriptions in the kernel, a `SIGKILL` or crash releases the lock automatically without leaving a stale lock file that blocks restart.
 - **Lock acquisition matrix**:
-  - **MUST acquire `LOCK_EX | LOCK_NB`**: `davd` (server), `davd admin migrate up`, `davd admin restore`, `davd admin reconcile` (a running server keeps its own usage counters and would overwrite the CLI's results at its next flush; see [STORAGE.md](./STORAGE.md) §7.5).
-  - **MUST NOT acquire `davd.lock`**: `davd healthcheck`, `davd version`, `davd admin migrate status`, `davd admin backup`, `davd admin users|tokens|quota`, `davd admin rotate-key`. (Online admin writes coordinate safely with a running server via SQLite WAL + `busy_timeout(5000)` + `auth_epoch` and `quota_epoch` triggers.)
+  - **MUST acquire `LOCK_EX | LOCK_NB`**: `davd` (server), `davd admin migrate up`, `davd admin restore`, `davd admin reconcile` (a running server keeps its own usage counters and would overwrite the CLI's results at its next flush; see [STORAGE.md](./STORAGE.md) §7.5), `davd admin rotate-key` (a running server keeps the old key in memory and would keep accepting old credentials until restart; see [OBSERVABILITY.md](./OBSERVABILITY.md) §6.2).
+  - **MUST NOT acquire `davd.lock`**: `davd healthcheck`, `davd version`, `davd admin migrate status`, `davd admin backup`, `davd admin users|tokens|quota`. (Online admin writes coordinate safely with a running server via SQLite WAL + `busy_timeout(5000)` + `auth_epoch` and `quota_epoch` triggers.)
 - **Deployment note**: `data_dir` MUST be a local POSIX filesystem where `flock(2)` works reliably (consistent with the existing local POSIX + `user.*` xattr requirement). In orchestrators such as Kubernetes, workloads MUST use `strategy.type: Recreate` (or a single-replica `StatefulSet`), never `RollingUpdate` with `maxSurge > 0`.
 
 ### 5.2 Graceful Shutdown & Upgrade Sequence
@@ -284,7 +284,7 @@ sequenceDiagram
   - Credential formats (`davd_`, `davd_oa_`, `davd_or_` base62 + CRC32) remain stable across minor versions.
   - Policy tightening on newly minted credentials (such as requiring vault-scoped `path_prefix` on new App Passwords in [AUTH.md](./AUTH.md)) MUST continue honoring previously minted unexpired credentials unless a security advisory explicitly requires forced revocation.
 - **Key rotation (`davd admin rotate-key`)**:
-  - Rotating `davd.key` is a security/incident-response action, **not** part of routine upgrades. It atomically replaces `davd.key` and invalidates all portal sessions, App Passwords, OAuth broker tokens, and stored IdP refresh tokens. Because `davd` loads `davd.key` once at startup, operators MUST restart `davd` after running `davd admin rotate-key`.
+  - Rotating `davd.key` is a security/incident-response action, **not** part of routine upgrades. It atomically replaces `davd.key` and invalidates all portal sessions, App Passwords, OAuth broker tokens, and stored IdP refresh tokens. Because `davd` loads `davd.key` once at startup, `davd admin rotate-key` acquires `davd.lock` and therefore only runs while the server is stopped (stop `davd`, rotate, start `davd`), so no window exists in which the old key is still accepted.
 
 ### 6.3 Configuration Evolution (`/etc/davd/config.yaml`)
 

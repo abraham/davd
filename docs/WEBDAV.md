@@ -2,7 +2,7 @@
 
 This document specifies `davd`'s WebDAV HTTP surface (`/dav/*`), virtual mount namespace, RFC 4918 Class 1 & 2 method semantics, locking and `If`-header evaluation, error mapping, client interoperability behavior, and vendored fork maintenance contract.
 
-This specification is normative. Where the current implementation does not yet meet a requirement, the gap is tracked in [§10 Known Conformance Gaps](#10-known-conformance-gaps) and referenced inline as **(gap G*n*)**.
+This specification is normative.
 
 ---
 
@@ -10,7 +10,7 @@ This specification is normative. Where the current implementation does not yet m
 
 `davd` exposes an **RFC 4918 Class 1 & 2** file-storage WebDAV API mounted at the fixed prefix `/dav`. CalDAV, CardDAV, WebDAV ACL/versioning extensions, and Nextcloud E2EE are out of scope for v1.
 
-> **Compliance class 3.** `DAV: 3` is not a feature set; it asserts conformance to RFC 4918 (as opposed to RFC 2518), e.g. no lock-null resources, `Overwrite` defaulting to `T`. `davd` already follows these RFC 4918 semantics. It advertises `DAV: 1, 2` and SHOULD add `3` once the Class 2 gaps in §10 are closed.
+> **Compliance class 3.** `DAV: 3` is not a feature set; it asserts conformance to RFC 4918 (as opposed to RFC 2518), e.g. no lock-null resources, `Overwrite` defaulting to `T`. `davd` already follows these RFC 4918 semantics. It advertises `DAV: 1, 2`. With every Class 2 requirement met, it SHOULD also advertise `3`. That changes the `DAV` header every client sees, so it is a separate, deliberate change.
 
 | Capability | Mechanism | Status |
 | --- | --- | --- |
@@ -136,7 +136,7 @@ sequenceDiagram
 | `PUT` | Yes | Atomic staged upload with preconditions and quota reservation (`201`/`204`); `Content-Range` rejected (`400`) |
 | `DELETE` | Yes | Recursive delete (`204`, or `207` on partial failure); refuses virtual dirs, mount roots, `path_prefix` root, vault roots (`403`); destroys locks rooted at or below the target |
 | `MKCOL` | Yes | Any request body rejected (`415`); creates collection (`201`) |
-| `COPY` | Yes | `Depth: 0` or `infinity` (omitted = `infinity`); 100k entry cap; partial cleanup on failure |
+| `COPY` | Yes | `Depth: 0` or `infinity` (omitted = `infinity`); 100k entry and 1,000-level depth caps (`507`); atomic file-onto-file overwrite; partial cleanup on failure, otherwise `207` (`201`/`204`/`207`) |
 | `MOVE` | Yes | Same-root atomic rename or cross-mount copy + delete (`201`/`204`/`207`); source locks destroyed, destination locks kept |
 | `PROPFIND` | Yes | `Depth: 0` or `1` only (`infinity`/omitted → `403`); streaming XML + optional `gzip` |
 | `PROPPATCH` | Yes | Atomic xattr dead-property update (`207`); `3 KiB` cap (`507` propstat) |
@@ -487,7 +487,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 - **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 29-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
-- **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
+- **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Any new behavior change inside the fork adds a divergence and MUST update the list in `doc.go` and §8.2 in the same pull request.
 - **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, 14, and 16 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
 
 ### 8.2 Tracked Divergences from Upstream
@@ -546,14 +546,3 @@ Changes to `internal/dav/` or `internal/dav/webdav/` MUST satisfy all four verif
 4. **Fuzz targets**:
    - `FuzzDestinationValidation` (`internal/dav/fuzz_test.go`)
    - `FuzzReadPropfind`, `FuzzReadProppatch`, `FuzzReadLockInfo`, `FuzzParseIfHeader` (`internal/dav/webdav/fuzz_test.go`)
-
----
-
-## 10. Known Conformance Gaps
-
-This section lists every place where the implementation does not yet meet this specification. Each entry is referenced inline as **(gap G*n*)**. Remove an entry, along with its inline references, in the pull request that closes it. Entries are ordered by severity.
-
-There are currently no known conformance gaps. When a new gap is identified, add a row to this table using the next unused ID (G27 onward); do not reuse retired IDs.
-
-| ID | Severity | Requirement | Current behavior |
-| --- | --- | --- | --- |

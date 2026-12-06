@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net/http"
@@ -564,17 +565,79 @@ var errPartialPut = errors.New("webdav: partial PUT with Content-Range is not su
 
 var errSourceChildOfDestination = errors.New("webdav: overwritten destination contains source")
 
-type partialMoveError struct {
+// memberFailure is one resource that a DELETE, COPY, or MOVE could not process.
+type memberFailure struct {
 	path   string
 	status int
-	err    error
 }
 
-func (e *partialMoveError) Error() string {
-	return "webdav: cross-mount MOVE copied destination but failed deleting source: " + e.err.Error()
+// partialError reports a DELETE, COPY, or MOVE that changed some resources but
+// failed on others; the handler answers 207 Multi-Status listing the failures.
+type partialError struct {
+	failures []memberFailure
+	err      error
 }
 
-func (e *partialMoveError) Unwrap() error { return e.err }
+func (e *partialError) Error() string {
+	return "webdav: operation partially failed: " + e.err.Error()
+}
+
+func (e *partialError) Unwrap() error { return e.err }
+
+func (h *Handler) writePartialFailure(w http.ResponseWriter, pe *partialError) {
+	mw := multistatusWriter{w: w}
+	for _, f := range pe.failures {
+		_ = mw.write(&response{
+			Href:   []string{h.href(f.path)},
+			Status: fmt.Sprintf("HTTP/1.1 %d %s", f.status, StatusText(f.status)),
+		})
+	}
+	_ = mw.close()
+}
+
+// isPolicyRefusal reports whether err is a permission or method refusal that a
+// FileSystem returns before changing anything, as opposed to an I/O failure that
+// may have happened partway through.
+func isPolicyRefusal(err error) bool {
+	return errors.Is(err, ErrForbidden) || errors.Is(err, ErrMethodNotAllowed)
+}
+
+// deleteRemaining removes what is left of name after a failed RemoveAll, member
+// by member. Members that still cannot be removed are returned; their ancestors
+// are kept and not reported (RFC 4918 §9.6.1). removed reports whether name is gone.
+func deleteRemaining(ctx context.Context, fs FileSystem, name string) (failed []memberFailure, removed bool) {
+	fi, err := fs.Stat(ctx, name)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, true
+		}
+		return []memberFailure{{path: name, status: mapFSError(err, http.StatusInternalServerError)}}, false
+	}
+	if fi.IsDir() {
+		f, err := fs.OpenFile(ctx, name, os.O_RDONLY, 0)
+		if err != nil {
+			return []memberFailure{{path: name, status: mapFSError(err, http.StatusInternalServerError)}}, false
+		}
+		children, err := f.Readdir(-1)
+		_ = f.Close()
+		if err != nil {
+			return []memberFailure{{path: name, status: mapFSError(err, http.StatusInternalServerError)}}, false
+		}
+		allRemoved := true
+		for _, c := range children {
+			childFailed, childRemoved := deleteRemaining(ctx, fs, path.Join(name, c.Name()))
+			failed = append(failed, childFailed...)
+			allRemoved = allRemoved && childRemoved
+		}
+		if !allRemoved {
+			return failed, false
+		}
+	}
+	if err := fs.RemoveAll(ctx, name); err != nil && !os.IsNotExist(err) {
+		return append(failed, memberFailure{path: name, status: mapFSError(err, http.StatusInternalServerError)}), false
+	}
+	return failed, true
+}
 
 // submittedTokens returns every positive lock token appearing anywhere in the If
 // header. RFC 4918 treats a token as submitted regardless of which list carries it.

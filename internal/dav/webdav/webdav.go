@@ -415,7 +415,25 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status i
 		return pStatus, pErr
 	}
 	if err := h.FileSystem.RemoveAll(ctx, reqPath); err != nil {
-		return mapFSError(err, http.StatusMethodNotAllowed), err
+		// A policy refusal (vault root, scope, read-only mount) happens before
+		// anything is removed and must not fall back to deleting members.
+		if isPolicyRefusal(err) {
+			return mapFSError(err, http.StatusMethodNotAllowed), err
+		}
+		// Retry member by member so a collection DELETE reports exactly which
+		// members could not be removed (RFC 4918 §9.6.1).
+		failed, removed := deleteRemaining(ctx, h.FileSystem, reqPath)
+		switch {
+		case removed:
+			// The retry removed everything; fall through to success.
+		case len(failed) == 1 && failed[0].path == reqPath:
+			return failed[0].status, err
+		case len(failed) == 0:
+			return mapFSError(err, http.StatusMethodNotAllowed), err
+		default:
+			h.writePartialFailure(w, &partialError{failures: failed, err: err})
+			return 0, err
+		}
 	}
 	h.removeLocks(reqPath, true)
 	return http.StatusNoContent, nil
@@ -659,6 +677,11 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 			}
 		}
 		st, err := copyFiles(ctx, h.FileSystem, src, dst, overwrite, depth, h.maxCopyEntries())
+		var pe *partialError
+		if st == StatusMulti && errors.As(err, &pe) {
+			h.writePartialFailure(w, pe)
+			return 0, err
+		}
 		if err == nil && (st == http.StatusCreated || st == http.StatusNoContent) {
 			// Locks rooted at dst survive and cover the copy (RFC 4918 §7.5); locks
 			// on members of an overwritten destination went away with them.
@@ -686,15 +709,9 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 	}
 	// RFC 4918 §9.9.3: omitted Overwrite defaults to "T".
 	st, mvErr := moveFilesWithLimit(ctx, h.FileSystem, src, dst, overwrite, h.maxCopyEntries())
-	var pme *partialMoveError
-	if st == StatusMulti && errors.As(mvErr, &pme) {
-		mw := multistatusWriter{w: w}
-		href := (&url.URL{Path: path.Join(h.Prefix, pme.path)}).EscapedPath()
-		_ = mw.write(&response{
-			Href:   []string{href},
-			Status: fmt.Sprintf("HTTP/1.1 %d %s", pme.status, StatusText(pme.status)),
-		})
-		_ = mw.close()
+	var pe *partialError
+	if st == StatusMulti && errors.As(mvErr, &pe) {
+		h.writePartialFailure(w, pe)
 		return 0, mvErr
 	}
 	if mvErr == nil && (st == http.StatusCreated || st == http.StatusNoContent) {

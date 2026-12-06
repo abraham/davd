@@ -99,4 +99,9 @@
 //     optional AccessReporter lets the FileSystem report Writable/Removable, so
 //     Allow omits methods the caller cannot use and DAV:supportedlock is empty
 //     where LOCK is rejected. Upstream derived both from resource type alone.
+//  21. Partial DELETE/COPY failures (webdav.go, file.go, davd_ext.go): a DELETE
+//     whose RemoveAll fails with an I/O error retries member by member and
+//     answers 207 listing the members that remain (never after a policy refusal).
+//     A COPY that modified an existing destination, or could not clean up a new
+//     one, answers 207 naming the failed member. Upstream returned one status.
 package webdav

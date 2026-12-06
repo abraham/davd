@@ -421,3 +421,134 @@ func TestPutRequest(t *testing.T) {
 		}
 	}
 }
+
+// partialFailFS fails RemoveAll on failRemove (removing everything else under an
+// ancestor first, like os.RemoveAll), refuses RemoveAll on refuseRemove before
+// touching anything (like a vault-root guard), and fails creating failCreate.
+type partialFailFS struct {
+	FileSystem
+	failRemove, refuseRemove, failCreate string
+}
+
+func (f partialFailFS) RemoveAll(ctx context.Context, name string) error {
+	name = slashClean(name)
+	if name == f.refuseRemove {
+		return ErrForbidden
+	}
+	if name == f.failRemove {
+		return os.ErrPermission
+	}
+	if f.failRemove != "" && strings.HasPrefix(f.failRemove, name+"/") {
+		dir, err := f.FileSystem.OpenFile(ctx, name, os.O_RDONLY, 0)
+		if err != nil {
+			return err
+		}
+		children, _ := dir.Readdir(-1)
+		_ = dir.Close()
+		for _, c := range children {
+			_ = f.RemoveAll(ctx, name+"/"+c.Name())
+		}
+		return os.ErrPermission
+	}
+	return f.FileSystem.RemoveAll(ctx, name)
+}
+
+func (f partialFailFS) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (File, error) {
+	if flag&os.O_CREATE != 0 && slashClean(name) == f.failCreate {
+		return nil, os.ErrPermission
+	}
+	return f.FileSystem.OpenFile(ctx, name, flag, perm)
+}
+
+func TestPartialDeleteAndCopyFailuresReturnMultiStatus(t *testing.T) {
+	ctx := context.Background()
+	build := func(t *testing.T, paths ...string) FileSystem {
+		t.Helper()
+		fs := NewMemFS()
+		for _, p := range paths {
+			if strings.HasSuffix(p, "/") {
+				if err := fs.Mkdir(ctx, p, 0777); err != nil {
+					t.Fatalf("mkdir %s: %v", p, err)
+				}
+				continue
+			}
+			f, err := fs.OpenFile(ctx, p, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0666)
+			if err != nil {
+				t.Fatalf("create %s: %v", p, err)
+			}
+			_ = f.Close()
+		}
+		return fs
+	}
+	serve := func(fs FileSystem, method, target string, hdr ...string) *httptest.ResponseRecorder {
+		h := &Handler{FileSystem: fs, LockSystem: NewMemLS()}
+		req := httptest.NewRequest(method, target, nil)
+		for i := 0; i+1 < len(hdr); i += 2 {
+			req.Header.Set(hdr[i], hdr[i+1])
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	exists := func(fs FileSystem, name string) bool {
+		_, err := fs.Stat(ctx, name)
+		return err == nil
+	}
+
+	t.Run("DELETE collection with one undeletable member", func(t *testing.T) {
+		mem := build(t, "/dir/", "/dir/a.txt", "/dir/sub/", "/dir/sub/b.txt", "/dir/sub/c.txt")
+		rec := serve(partialFailFS{FileSystem: mem, failRemove: "/dir/sub/b.txt"}, http.MethodDelete, "/dir")
+		if rec.Code != StatusMulti {
+			t.Fatalf("status = %d, want 207: %s", rec.Code, rec.Body.String())
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "<D:href>/dir/sub/b.txt</D:href>") || !strings.Contains(body, "403 Forbidden") {
+			t.Errorf("207 body does not report the failed member: %s", body)
+		}
+		if strings.Contains(body, "<D:href>/dir</D:href>") || strings.Contains(body, "<D:href>/dir/sub</D:href>") {
+			t.Errorf("207 body lists ancestors of the failed member: %s", body)
+		}
+		if exists(mem, "/dir/a.txt") || exists(mem, "/dir/sub/c.txt") || !exists(mem, "/dir/sub/b.txt") {
+			t.Errorf("unexpected tree after partial DELETE")
+		}
+	})
+
+	t.Run("DELETE refused by policy removes no members", func(t *testing.T) {
+		mem := build(t, "/vault/", "/vault/a.txt", "/vault/sub/", "/vault/sub/b.txt")
+		if rec := serve(partialFailFS{FileSystem: mem, refuseRemove: "/vault"}, http.MethodDelete, "/vault"); rec.Code != http.StatusForbidden {
+			t.Errorf("status = %d, want 403", rec.Code)
+		}
+		if !exists(mem, "/vault/a.txt") || !exists(mem, "/vault/sub/b.txt") {
+			t.Errorf("refused DELETE removed members")
+		}
+	})
+
+	t.Run("DELETE single file failure is a plain status", func(t *testing.T) {
+		mem := build(t, "/x.txt")
+		if rec := serve(partialFailFS{FileSystem: mem, failRemove: "/x.txt"}, http.MethodDelete, "/x.txt"); rec.Code != http.StatusForbidden {
+			t.Errorf("status = %d, want 403", rec.Code)
+		}
+	})
+
+	t.Run("COPY over existing collection failing on a member", func(t *testing.T) {
+		mem := build(t, "/s/", "/s/a.txt", "/s/b.txt", "/t/", "/t/old.txt")
+		rec := serve(partialFailFS{FileSystem: mem, failCreate: "/t/b.txt"}, "COPY", "/s", "Destination", "/t", "Overwrite", "T")
+		if rec.Code != StatusMulti {
+			t.Fatalf("status = %d, want 207: %s", rec.Code, rec.Body.String())
+		}
+		if body := rec.Body.String(); !strings.Contains(body, "<D:href>/t/b.txt</D:href>") || !strings.Contains(body, "403 Forbidden") {
+			t.Errorf("207 body does not report the failed member: %s", body)
+		}
+	})
+
+	t.Run("COPY to new destination cleaned up after failure is a plain status", func(t *testing.T) {
+		mem := build(t, "/s/", "/s/a.txt", "/s/b.txt")
+		rec := serve(partialFailFS{FileSystem: mem, failCreate: "/t/b.txt"}, "COPY", "/s", "Destination", "/t")
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("status = %d, want 403: %s", rec.Code, rec.Body.String())
+		}
+		if exists(mem, "/t") {
+			t.Errorf("partial destination not cleaned up")
+		}
+	})
+}

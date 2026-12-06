@@ -22,12 +22,16 @@ const (
 	jwksFetchTimeout              = 10 * time.Second
 )
 
-// AllowedSignatureAlgorithms pins the asymmetric JWS algorithms accepted for OIDC Bearer tokens (§2.1, §5).
-// Explicitly excludes "none" and symmetric HS* algorithms.
+// AllowedSignatureAlgorithms pins the asymmetric JWS algorithms accepted for IdP ID tokens. It
+// covers every key type Pocket ID can sign with (RSA and ECDSA at all SHA-2 sizes, Ed25519) and
+// explicitly excludes "none" and symmetric HS* algorithms.
 var AllowedSignatureAlgorithms = []jose.SignatureAlgorithm{
 	jose.RS256,
+	jose.RS384,
+	jose.RS512,
 	jose.ES256,
 	jose.ES384,
+	jose.ES512,
 	jose.EdDSA,
 }
 

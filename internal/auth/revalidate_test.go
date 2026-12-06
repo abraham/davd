@@ -235,8 +235,9 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 	if q.Get("code_challenge_method") != "S256" || q.Get("redirect_uri") != "https://dav.example.com/_/callback" {
 		t.Fatalf("unexpected authorize params: %v", q)
 	}
-	if !strings.Contains(q.Get("scope"), "offline_access") {
-		t.Fatalf("missing offline_access scope: %q", q.Get("scope"))
+	// Pocket ID releases the groups claim only for the groups scope.
+	if scopes := strings.Fields(q.Get("scope")); !slices.Contains(scopes, "offline_access") || !slices.Contains(scopes, "groups") {
+		t.Fatalf("authorize scope = %q, want offline_access and groups", q.Get("scope"))
 	}
 	mu.Lock()
 	storedChallenge = q.Get("code_challenge")
@@ -376,7 +377,7 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 		t.Errorf("revalidated groups = %v, want [dav-users design]", uAfter.GroupsSnapshot)
 	}
 
-	// 9. When IdP returns invalid_grant (user disabled/offboarded in authentik),
+	// 9. When IdP returns invalid_grant (user disabled/offboarded in the IdP),
 	//    RevalidateAll immediately disables user and rejects app password!
 	mu.Lock()
 	refreshInvalidGrant = true
@@ -582,6 +583,68 @@ func TestRevalidationGroupSources(t *testing.T) {
 			}
 			if !slices.Equal(got.GroupsSnapshot, tc.wantGroups) {
 				t.Errorf("groups snapshot = %v, want %v", got.GroupsSnapshot, tc.wantGroups)
+			}
+		})
+	}
+}
+
+func TestRevalidationRefreshErrorClassification(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name         string
+		status       int
+		errorCode    string
+		wantDisabled bool
+	}{
+		// Pocket ID refuses refresh with access_denied once the user leaves the client's allowed groups.
+		{name: "access_denied offboards", status: http.StatusBadRequest, errorCode: "access_denied", wantDisabled: true},
+		{name: "invalid_grant offboards", status: http.StatusBadRequest, errorCode: "invalid_grant", wantDisabled: true},
+		{name: "transient error keeps user", status: http.StatusServiceUnavailable, errorCode: "temporarily_unavailable", wantDisabled: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := t.Context()
+			idp := newMockOIDCProvider(t)
+			idp.tokenStatus = tc.status
+			idp.tokenResp = map[string]any{"error": tc.errorCode}
+			logger := slog.New(slog.DiscardHandler)
+			oidcSvc := auth.NewOIDCService(idp.srv.URL, idp.srv.Client(), logger)
+			if err := oidcSvc.Init(ctx); err != nil {
+				t.Fatalf("Init: %v", err)
+			}
+			st := openTestStore(t)
+			mk, _, err := auth.LoadOrCreateMasterKey(t.TempDir())
+			if err != nil {
+				t.Fatalf("LoadOrCreateMasterKey: %v", err)
+			}
+			u, err := st.EnsureUser(ctx, store.UserIdentity{Issuer: idp.srv.URL, Subject: "dave"})
+			if err != nil {
+				t.Fatalf("EnsureUser: %v", err)
+			}
+			encRT, err := mk.EncryptRefreshToken("rt-dave")
+			if err != nil {
+				t.Fatalf("EncryptRefreshToken: %v", err)
+			}
+			if err := st.UpdateUserIdentity(ctx, u.ID, nil, time.Now(), encRT); err != nil {
+				t.Fatalf("UpdateUserIdentity: %v", err)
+			}
+			revalidator := auth.NewRevalidator(auth.RevalidatorConfig{
+				OIDC: oidcSvc, Store: st, MasterKey: mk, ClientID: "davd", ClientSecret: "secret",
+				HTTPClient: idp.srv.Client(), Logger: logger,
+			})
+
+			u, _ = st.GetUser(ctx, u.ID)
+			err = revalidator.RevalidateUser(ctx, u)
+			if tc.wantDisabled != (err == nil) {
+				t.Fatalf("RevalidateUser err = %v, want error only for transient failures", err)
+			}
+			got, err := st.GetUser(ctx, u.ID)
+			if err != nil {
+				t.Fatalf("GetUser: %v", err)
+			}
+			if got.Disabled != tc.wantDisabled {
+				t.Errorf("disabled = %v, want %v", got.Disabled, tc.wantDisabled)
 			}
 		})
 	}

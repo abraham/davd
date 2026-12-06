@@ -3,7 +3,7 @@
 [![Go Version](https://img.shields.io/github/go-mod/go-version/abraham/davd)](https://go.dev/)
 [![CI](https://img.shields.io/github/actions/workflow/status/abraham/davd/ci.yml?branch=main)](https://github.com/abraham/davd/actions/workflows/ci.yml)
 
-A small, fast, security-first multi-user WebDAV server (RFC 4918 Class 1 & 2) in Go with native OpenID Connect (OIDC) authentication, scoped App Passwords, strict `os.Root` filesystem confinement, per-account quotas, and group-based shared spaces.
+A small, fast, security-first multi-user WebDAV server (RFC 4918 Class 1 & 2) in Go with native OpenID Connect (OIDC) authentication (built and tested for [Pocket ID](https://pocket-id.org); any standards-compliant provider works), scoped App Passwords, strict `os.Root` filesystem confinement, per-account quotas, and group-based shared spaces.
 
 `davd` runs behind a TLS-terminating reverse proxy (Caddy, Nginx, Envoy, or Traefik). It never trusts proxy identity headers and requires a local POSIX `data_dir` with `user.*` xattr support.
 
@@ -32,10 +32,10 @@ listen: 127.0.0.1:8080 # or unix:/run/davd/davd.sock
 data_dir: /data
 trusted_proxies: [127.0.0.1/32, ::1/128]
 oidc:
-  issuer: https://auth.example.com/application/o/davd/
-  client_id: davd
+  issuer: https://id.example.com # Pocket ID APP_URL, exactly (no trailing slash)
+  client_id: 00000000-0000-0000-0000-000000000000 # Pocket ID client ID
   client_secret_file: /run/secrets/davd_oidc_secret
-required_group: dav-users     # optional
+required_group: dav-users     # optional; Pocket ID group name
 default_quota: 50GiB          # optional
 metrics_listen: 10.0.0.5:9090 # optional; /metrics on dedicated listener
 shares:                       # optional
@@ -44,7 +44,17 @@ shares:                       # optional
     access: { engineering: write, design: read }
 ```
 
-Configure your OIDC client with redirect URI `https://<your-public-url>/_/callback`, scopes `openid profile email offline_access`, asymmetric ID token signing (`RS256`/`ES256`/`ES384`/`EdDSA`), `auth_time` in ID tokens when `max_age` is requested, and a refresh-token lifetime well above 24 hours. Ready-to-use Docker Compose, Caddy, Nginx, and systemd manifests are in [deploy/](./deploy/).
+### Pocket ID
+
+In Pocket ID, open **Administration → OIDC Clients → Add OIDC Client**:
+
+1. **Callback URL**: `https://<your-public-url>/_/callback` (exact; no wildcards). Leave **Public Client** off and turn **PKCE** on.
+2. **Allowed User Groups**: pick the groups that may use davd (new clients allow nobody until you do).
+3. Save, then put the client ID in `oidc.client_id` and the client secret in `oidc.client_secret_file`. Set `oidc.issuer` to Pocket ID's `APP_URL` exactly.
+
+Use Pocket ID group **names** (not friendly names) in `required_group` and `shares[].access`. Pocket ID's default 30-day sliding refresh-token lifetime is enough, because davd refreshes every hour. Removing a user from the client's allowed groups, disabling them, or deleting them in Pocket ID locks them out of davd within an hour. See [docs/AUTH.md §7](./docs/AUTH.md#7-oidc-provider-configuration) for details and for other providers.
+
+Ready-to-use Docker Compose, Caddy, Nginx, and systemd manifests are in [deploy/](./deploy/).
 
 ## Connecting Clients
 

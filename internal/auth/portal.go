@@ -54,7 +54,9 @@ const (
 	maxLoginReturnBytes = 1600
 )
 
-var oidcBrowserScopes = []string{oidc.ScopeOpenID, "profile", "email", oidc.ScopeOfflineAccess}
+// oidcBrowserScopes are the fixed scopes of every portal login. Pocket ID (and Dex) release the
+// groups claim only when the groups scope is requested; providers that do not know it ignore it.
+var oidcBrowserScopes = []string{oidc.ScopeOpenID, "profile", "email", "groups", oidc.ScopeOfflineAccess}
 
 type sessionCookie struct {
 	UserID    string `json:"u"`

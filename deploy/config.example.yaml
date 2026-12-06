@@ -14,14 +14,16 @@ trusted_proxies: []
 # data_dir: /var/lib/davd
 # trusted_proxies: [127.0.0.1/32, ::1/128]   # never 0.0.0.0/0 or ::/0
 
+# Pocket ID (docs/AUTH.md §7.1): issuer is Pocket ID's APP_URL exactly (no trailing slash);
+# client_id and the secret come from Administration -> OIDC Clients.
 oidc:
-  issuer: https://auth.example.com/application/o/davd/
-  client_id: davd
+  issuer: https://id.example.com
+  client_id: 00000000-0000-0000-0000-000000000000
   # Compose secret (owner 65532, mode 0400). systemd: /etc/davd/oidc_client_secret (root:davd, 0440).
   client_secret_file: /run/secrets/davd_oidc_secret
 
 # Optional settings (uncomment as needed):
-# required_group: dav-users
+# required_group: dav-users   # Pocket ID group name (not the friendly name)
 # default_quota: 50GiB
 # metrics_listen: 127.0.0.1:9090
 # auto_migrate: false # set true for unattended single-node deploys (operator manages backups)

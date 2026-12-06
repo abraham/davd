@@ -6,6 +6,6 @@ trusted_proxies:
   - 172.16.0.0/12
   - 192.168.0.0/16
 oidc:
-  issuer: https://auth.example.invalid/application/o/davd/
+  issuer: https://id.example.invalid
   client_id: davd-dev
   client_secret_file: /run/secrets/davd_oidc_secret

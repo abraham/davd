@@ -118,7 +118,7 @@ Every audit entry is emitted with `msg="audit event"`, `audit=true`, and `event=
 | `auth_stale_identity` | `WARN` | `auth_method`, `key_id` | Credential rejected because user's `identity_validated_at` exceeds `24 h` |
 | `revalidation_success` | `INFO` | `user_id` | Hourly background IdP refresh + group snapshot update succeeded |
 | `revalidation_invalid_grant` | `INFO` | `user_id` | IdP returned `invalid_grant`; user disabled and all tokens invalidated |
-| `revalidation_group_removed` | `INFO` | `user_id` | User no longer belongs to `required_group`; user disabled immediately |
+| `revalidation_group_removed` | `INFO` | `user_id`, `idp_error` (only when the IdP refused the refresh) | User no longer belongs to `required_group`, or the IdP answered the refresh with `access_denied` (Pocket ID: removed from the client's allowed groups); user disabled immediately |
 | `revalidation_error` | `WARN` | `user_id`, `stage` / `error` | Transient IdP refresh failure or refresh-token decryption failure |
 | `revalidation_userinfo_error` | `WARN` | `user_id`, `error` | `userinfo` fetch failed during revalidation (falls back to existing groups until 24 h staleness) |
 

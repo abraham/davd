@@ -120,6 +120,20 @@ jobs:
       - name: Run performance assertions
         run: go test -count=1 -v -run '^(TestPropfind10kP99Latency|TestConcurrentLargeTransfersMemoryFlatness)$' ./internal/dav/
 
+  authz-matrix:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Run HTTP authorization matrix tests
+        run: go test -race -shuffle=on -count=1 -v -run '^TestAuthorizationMatrix' ./cmd/davd/
+
   litmus:
     runs-on: ubuntu-latest
     permissions:
@@ -171,7 +185,7 @@ jobs:
 
   ci-required:
     if: ${{ !cancelled() }}
-    needs: [lint, test, test-arm64, perf, litmus, fuzz]
+    needs: [lint, test, test-arm64, perf, authz-matrix, litmus, fuzz]
     runs-on: ubuntu-latest
     permissions: {}
     steps:

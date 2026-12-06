@@ -33,6 +33,7 @@ type LockMount struct {
 
 type tokenRecord struct {
 	rootKey     string
+	relRoot     string
 	rawToken    string
 	principalID string
 	expiry      time.Time
@@ -178,6 +179,18 @@ func (c *compositeLockSystem) mountPrefixForRoot(rootKey string) string {
 	return ""
 }
 
+func (c *compositeLockSystem) canWriteLock(rec *tokenRecord) bool {
+	for _, mt := range c.mounts {
+		if mt.RootKey == rec.rootKey {
+			if mt.ReadOnly {
+				return false
+			}
+			return c.inScope(path.Join(mt.Prefix, rec.relRoot))
+		}
+	}
+	return false
+}
+
 func (c *compositeLockSystem) Create(now time.Time, details webdav.LockDetails) (string, error) {
 	if !c.inScope(details.Root) {
 		return "", webdav.ErrForbidden
@@ -225,6 +238,7 @@ func (c *compositeLockSystem) Create(now time.Time, details webdav.LockDetails) 
 	}
 	c.mgr.tokens[extToken] = &tokenRecord{
 		rootKey:     mt.RootKey,
+		relRoot:     relRoot,
 		rawToken:    rawToken,
 		principalID: c.principalID,
 		expiry:      now.Add(d),
@@ -253,6 +267,10 @@ func (c *compositeLockSystem) Refresh(now time.Time, token string, duration time
 	if rec.principalID != c.principalID {
 		c.mgr.mu.Unlock()
 		return webdav.LockDetails{}, webdav.ErrNoSuchLock
+	}
+	if !c.canWriteLock(rec) {
+		c.mgr.mu.Unlock()
+		return webdav.LockDetails{}, webdav.ErrForbidden
 	}
 	store := c.mgr.getStoreLocked(rec.rootKey)
 	rootKey := rec.rootKey
@@ -291,7 +309,7 @@ func (c *compositeLockSystem) Unlock(now time.Time, token string) error {
 		c.mgr.mu.Unlock()
 		return webdav.ErrNoSuchLock
 	}
-	if rec.principalID != c.principalID {
+	if rec.principalID != c.principalID || !c.canWriteLock(rec) {
 		c.mgr.mu.Unlock()
 		return webdav.ErrForbidden
 	}

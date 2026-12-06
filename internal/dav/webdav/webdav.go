@@ -768,6 +768,9 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 			if err == ErrNoSuchLock {
 				return http.StatusPreconditionFailed, err
 			}
+			if errors.Is(err, ErrForbidden) {
+				return http.StatusForbidden, err
+			}
 			return http.StatusInternalServerError, err
 		}
 

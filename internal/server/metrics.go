@@ -448,6 +448,11 @@ func NewMetricsServer(listenAddr string, metrics *Metrics, logger *slog.Logger) 
 	}
 }
 
+// Handler returns the HTTP handler served by the metrics listener.
+func (ms *MetricsServer) Handler() http.Handler {
+	return ms.httpServer.Handler
+}
+
 // Addr returns the bound listener address once Run has bound it.
 func (ms *MetricsServer) Addr() net.Addr {
 	ms.mu.Lock()

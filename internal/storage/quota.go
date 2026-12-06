@@ -19,7 +19,7 @@ import (
 
 const (
 	// MinFreeSpacePercent is the fixed filesystem free-space floor (1%) below which
-	// all writes are rejected with 507 Insufficient Storage so SQLite cannot be starved (§4.2).
+	// all writes are rejected with 507 Insufficient Storage so SQLite cannot be starved (STORAGE.md §7.3).
 	MinFreeSpacePercent = 1
 )
 
@@ -58,7 +58,7 @@ type quotaAccount struct {
 }
 
 // QuotaManager tracks per-account (user home and shared space) disk usage with
-// atomic in-memory counters, in-flight reservations, and the 1% filesystem free-space floor (§4.2).
+// atomic in-memory counters, in-flight reservations, and the 1% filesystem free-space floor (STORAGE.md §7.2–§7.3).
 type QuotaManager struct {
 	dataDir   string
 	recorder  UsageRecorder
@@ -184,7 +184,7 @@ type AccountUsage struct {
 	UsedBytes int64
 }
 
-// QuotaSnapshot holds aggregate quota metrics plus top-N accounts (avoiding label cardinality explosion, §7).
+// QuotaSnapshot holds aggregate quota metrics plus top-N accounts (avoiding label cardinality explosion, STORAGE.md §7.4).
 type QuotaSnapshot struct {
 	TotalUsed     int64
 	TotalReserved int64

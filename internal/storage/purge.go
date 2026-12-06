@@ -14,7 +14,7 @@ import (
 )
 
 // DeletedUserRetention is the fixed 30-day retention window before soft-deleted users
-// and their home directories are permanently purged (§4.6).
+// and their home directories are permanently purged (STORAGE.md §8).
 const DeletedUserRetention = 30 * 24 * time.Hour
 
 // PurgeExpiredDeletedUsers permanently removes home directories and DB rows (including
@@ -61,7 +61,7 @@ func PurgeExpiredDeletedUsers(ctx context.Context, localStore *LocalStore, st st
 	return purged, errors.Join(errs...)
 }
 
-// RunRetentionPurger runs a startup purge check and repeats daily until ctx is cancelled (§4.6).
+// RunRetentionPurger runs a startup purge check and repeats daily until ctx is cancelled (STORAGE.md §8).
 func RunRetentionPurger(ctx context.Context, localStore *LocalStore, st store.Store, quotaMgr *QuotaManager, logger *slog.Logger) {
 	if logger == nil {
 		logger = slog.Default()

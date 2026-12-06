@@ -571,6 +571,7 @@ func mapStorageErr(err error) error {
 		errors.Is(err, storage.ErrQuotaExceeded),
 		errors.Is(err, syscall.ENOSPC),
 		errors.Is(err, syscall.EDQUOT):
+		storage.RecordRejection(err)
 		return fmtErrWrap(webdav.ErrInsufficientStorage, err)
 	case errors.Is(err, syscall.ENAMETOOLONG):
 		return fmtErrWrap(webdav.ErrBadRequest, err)

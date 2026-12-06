@@ -175,9 +175,7 @@ type Server struct {
 
 // New constructs a configured HTTP/1.1 server with chi/v5 routing and middleware.
 func New(cfg *config.Config, logger *slog.Logger, opts ...Option) *Server {
-	if logger == nil {
-		logger = slog.Default()
-	}
+	logger = WithRequestContext(logger)
 	s := &Server{
 		cfg:             cfg,
 		logger:          logger,
@@ -229,6 +227,7 @@ func New(cfg *config.Config, logger *slog.Logger, opts ...Option) *Server {
 				}
 				return "unix", nil
 			},
+			httprate.WithLimitHandler(RateLimitHandler(LimiterIP)),
 		)
 	}
 

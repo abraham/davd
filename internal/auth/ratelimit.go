@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/golang-lru/v2/expirable"
 
 	"github.com/abraham/davd/internal/authz"
+	"github.com/abraham/davd/internal/server"
 )
 
 const (
@@ -42,6 +43,7 @@ func PrincipalRateLimit(requestsPerWindow int, window time.Duration) func(http.H
 			}
 			return "anonymous", nil
 		},
+		httprate.WithLimitHandler(server.RateLimitHandler(server.LimiterPrincipal)),
 	)
 }
 
@@ -65,6 +67,7 @@ func PrincipalConcurrencyLimit(limit int, wait time.Duration) func(http.Handler)
 				if r.Context().Err() != nil {
 					return
 				}
+				server.SetRateLimited(r.Context(), server.LimiterConcurrency)
 				w.Header().Set("Retry-After", "1")
 				http.Error(w, "too many concurrent requests", http.StatusTooManyRequests)
 				return
@@ -197,18 +200,28 @@ func NewAuthFailureLimiterWithLimits(maxPerIP, maxPerKeyID int, window time.Dura
 
 // Allow reports whether a credentialed request from clientIP (and optional keyID) is permitted.
 func (l *AuthFailureLimiter) Allow(clientIP, keyID string) bool {
+	return l.Check(clientIP, keyID) == ""
+}
+
+// Check returns the limiter (server.LimiterAuthFailureIP or server.LimiterAuthFailureKey)
+// that blocks a credentialed request from clientIP and optional keyID, or "" if allowed.
+// A nil limiter allows everything.
+func (l *AuthFailureLimiter) Check(clientIP, keyID string) string {
+	if l == nil {
+		return ""
+	}
 	now := l.now()
 	if clientIP != "" {
 		if b, ok := l.ipBuckets.Get(clientIP); ok && b.count(now, l.window) >= l.maxPerIP {
-			return false
+			return server.LimiterAuthFailureIP
 		}
 	}
 	if keyID != "" {
 		if b, ok := l.keyBuckets.Get(keyID); ok && b.count(now, l.window) >= l.maxPerKeyID {
-			return false
+			return server.LimiterAuthFailureKey
 		}
 	}
-	return true
+	return ""
 }
 
 // RecordFailure records an authentication failure against clientIP and optional keyID.

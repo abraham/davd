@@ -50,6 +50,8 @@ type Config struct {
 	DefaultQuota   int64 // 0 means unlimited
 	MetricsListen  string
 	AutoMigrate    bool
+	LogLevel       slog.Level
+	LogFormat      string // LogFormatAuto, LogFormatJSON, or LogFormatText
 	Shares         []ShareConfig
 	// Warnings lists non-fatal configuration issues the caller should log at startup.
 	Warnings []string
@@ -94,6 +96,8 @@ type rawConfig struct {
 	DefaultQuota   *string          `yaml:"default_quota"`
 	MetricsListen  string           `yaml:"metrics_listen"`
 	AutoMigrate    bool             `yaml:"auto_migrate"`
+	LogLevel       string           `yaml:"log_level"`
+	LogFormat      string           `yaml:"log_format"`
 	Shares         []rawShareConfig `yaml:"shares"`
 }
 
@@ -245,6 +249,11 @@ func validate(raw *rawConfig) (*Config, error) {
 		}
 	}
 
+	logLevel, logFormat, err := parseLogging(raw.LogLevel, raw.LogFormat)
+	if err != nil {
+		return nil, err
+	}
+
 	shares, err := validateShares(raw.Shares)
 	if err != nil {
 		return nil, err
@@ -262,9 +271,42 @@ func validate(raw *rawConfig) (*Config, error) {
 		DefaultQuota:   defaultQuota,
 		MetricsListen:  metricsListen,
 		AutoMigrate:    raw.AutoMigrate,
+		LogLevel:       logLevel,
+		LogFormat:      logFormat,
 		Shares:         shares,
 		Warnings:       warnings,
 	}, nil
+}
+
+// Log formats accepted by log_format.
+const (
+	LogFormatAuto = "auto"
+	LogFormatJSON = "json"
+	LogFormatText = "text"
+)
+
+func parseLogging(level, format string) (slog.Level, string, error) {
+	var lvl slog.Level
+	switch level {
+	case "", "info":
+		lvl = slog.LevelInfo
+	case "debug":
+		lvl = slog.LevelDebug
+	case "warn":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		return 0, "", fmt.Errorf("log_level: %q must be one of debug, info, warn, error", level)
+	}
+	switch format {
+	case "":
+		format = LogFormatAuto
+	case LogFormatAuto, LogFormatJSON, LogFormatText:
+	default:
+		return 0, "", fmt.Errorf("log_format: %q must be one of auto, json, text", format)
+	}
+	return lvl, format, nil
 }
 
 func validateOIDC(raw *rawOIDCConfig) (OIDCConfig, []string, error) {

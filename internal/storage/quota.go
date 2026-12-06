@@ -31,6 +31,10 @@ const (
 var (
 	// ErrQuotaExceeded is returned when a write would exceed the account quota or a disk floor.
 	ErrQuotaExceeded = errors.New("storage: quota or disk space exceeded")
+	// ErrAccountQuota is the ErrQuotaExceeded variant for an exhausted user or share quota.
+	ErrAccountQuota = fmt.Errorf("%w: account quota", ErrQuotaExceeded)
+	// ErrDiskFloor is the ErrQuotaExceeded variant for the 1% free-space or free-inode floor.
+	ErrDiskFloor = fmt.Errorf("%w: disk floor", ErrQuotaExceeded)
 )
 
 // UsageRecorder persists coalesced used_bytes updates for users and shares.
@@ -334,7 +338,7 @@ func (m *QuotaManager) checkDiskFloor(extraBytes int64) error {
 	floor := total / (100 / MinFreeSpacePercent)
 	need := nonNegative(extraBytes) + nonNegative(pending)
 	if avail <= floor || avail-floor < need {
-		return fmt.Errorf("%w: filesystem free space below %d%% floor", ErrQuotaExceeded, MinFreeSpacePercent)
+		return fmt.Errorf("%w: filesystem free space below %d%% floor", ErrDiskFloor, MinFreeSpacePercent)
 	}
 	return nil
 }
@@ -351,7 +355,7 @@ func (m *QuotaManager) checkInodeFloor() error {
 		return nil
 	}
 	if free <= total/(100/MinFreeInodePercent) {
-		return fmt.Errorf("%w: filesystem free inodes below %d%% floor", ErrQuotaExceeded, MinFreeInodePercent)
+		return fmt.Errorf("%w: filesystem free inodes below %d%% floor", ErrDiskFloor, MinFreeInodePercent)
 	}
 	return nil
 }
@@ -396,7 +400,7 @@ func (m *QuotaManager) Reserve(accountKey string, expectedBytes int64) (*QuotaRe
 	limit := a.limit.Load()
 	if limit > 0 && a.used.Load()+a.reserved.Load()+expectedBytes > limit {
 		a.mu.Unlock()
-		return nil, fmt.Errorf("%w: account %s quota limit (%d bytes) exceeded", ErrQuotaExceeded, accountKey, limit)
+		return nil, fmt.Errorf("%w: account %s quota limit (%d bytes) exceeded", ErrAccountQuota, accountKey, limit)
 	}
 	a.reserved.Add(expectedBytes)
 	a.mu.Unlock()
@@ -430,7 +434,7 @@ func (r *QuotaReservation) Grow(extraBytes int64) error {
 	limit := r.acct.limit.Load()
 	if limit > 0 && r.acct.used.Load()+r.acct.reserved.Load()+extraBytes > limit {
 		r.acct.mu.Unlock()
-		return fmt.Errorf("%w: account %s quota limit (%d bytes) exceeded mid-stream", ErrQuotaExceeded, r.accountKey, limit)
+		return fmt.Errorf("%w: account %s quota limit (%d bytes) exceeded mid-stream", ErrAccountQuota, r.accountKey, limit)
 	}
 	r.acct.reserved.Add(extraBytes)
 	r.acct.mu.Unlock()

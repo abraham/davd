@@ -6,6 +6,7 @@ import (
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -178,4 +179,22 @@ func (m *MasterKey) DecryptRefreshToken(ciphertext []byte) (string, error) {
 		return "", fmt.Errorf("decrypt refresh token: %w", err)
 	}
 	return string(plain), nil
+}
+
+// MasterKeyFingerprint returns a non-secret identifier for <dataDir>/davd.key: the first
+// 16 hex characters of SHA-256("davd-key-fingerprint\x00" || key). It returns "" if the
+// key file does not exist.
+func MasterKeyFingerprint(dataDir string) (string, error) {
+	//nolint:gosec // path is the configured data_dir joined with the fixed MasterKeyFilename
+	raw, err := os.ReadFile(filepath.Join(dataDir, MasterKeyFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read master key: %w", err)
+	}
+	h := sha256.New()
+	_, _ = h.Write([]byte("davd-key-fingerprint\x00"))
+	_, _ = h.Write(raw)
+	return hex.EncodeToString(h.Sum(nil))[:16], nil
 }

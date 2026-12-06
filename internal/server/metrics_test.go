@@ -36,8 +36,16 @@ func TestMetricsIsolatedOnSeparateListenerAndBoundedCardinality(t *testing.T) {
 		Revalidation: func() (int64, int64, int64, int64, int64) {
 			return 12, 1, 2, 3, 4
 		},
-		LaggingUsers:  func() int64 { return 5 },
-		QuotaSnapshot: qm.Snapshot,
+		LaggingUsers:        func() int64 { return 5 },
+		QuotaSnapshot:       qm.Snapshot,
+		AuthEpochPollErrors: func() int64 { return 6 },
+		StorageRejections: func() map[string]int64 {
+			return map[string]int64{storage.RejectQuota: 3, storage.RejectDiskFloor: 1, storage.RejectXattrLimit: 0}
+		},
+		DataDirFreeRatio: func() (float64, error) { return 0.25, nil },
+		Reconcile: func() (server.ReconcileStatus, bool) {
+			return server.ReconcileStatus{LastSuccess: time.Unix(1700000000, 0), NonNFCPaths: 2}, true
+		},
 	})
 
 	logger := slog.New(slog.DiscardHandler)
@@ -45,9 +53,17 @@ func TestMetricsIsolatedOnSeparateListenerAndBoundedCardinality(t *testing.T) {
 	srv := server.New(cfg, logger,
 		server.WithMetrics(metrics),
 		server.WithDAVHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/dav/limited" {
+				server.SetRateLimited(r.Context(), server.LimiterPrincipal)
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
 			_, _ = io.Copy(io.Discard, r.Body)
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte("ok"))
+		})),
+		server.WithAccountHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte("portal-page"))
 		})),
 	)
 
@@ -63,8 +79,21 @@ func TestMetricsIsolatedOnSeparateListenerAndBoundedCardinality(t *testing.T) {
 	putReq.RemoteAddr = "127.0.0.1:12345"
 	putReq.Header.Set("X-Forwarded-Proto", "https")
 	srv.Handler().ServeHTTP(httptest.NewRecorder(), putReq)
-	metrics.RecordAuth("oidc_bearer", "success")
+	// The portal GET's body must not count as a WebDAV download; the DAV GET's must.
+	for _, path := range []string{"/_/account", "/dav/limited", "/healthz", "/dav/home/b.txt"} {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.URL.Path = path
+		req.RemoteAddr = "127.0.0.1:12345"
+		if path != "/healthz" {
+			req.Header.Set("X-Forwarded-Proto", "https")
+		}
+		srv.Handler().ServeHTTP(httptest.NewRecorder(), req)
+	}
+	metrics.RecordAuth("oauth_bearer", "success")
 	metrics.RecordAuth("app_password", "failure")
+	metrics.RecordAuth("unexpected", "success")
+	metrics.RecordAuditEvent("oauth_code_replay")
+	metrics.RecordAuditEvent("not_a_declared_event")
 
 	// 3. Start dedicated MetricsServer on 127.0.0.1:0 and scrape /metrics.
 	ms := server.NewMetricsServer("127.0.0.1:0", metrics, logger)
@@ -94,11 +123,29 @@ func TestMetricsIsolatedOnSeparateListenerAndBoundedCardinality(t *testing.T) {
 
 	wantSubstrings := []string{
 		`davd_build_info{schema_version="3",storage_format="1",version="v1.2.3"} 1`,
-		`davd_http_requests_total{method="PUT",status="201"} 1`,
-		`davd_http_request_duration_seconds_count{method="PUT",status="201"} 1`,
+		`davd_http_requests_total{handler="dav",method="PUT",status="201"} 1`,
+		`davd_http_requests_total{handler="portal",method="GET",status="200"} 1`,
+		`davd_http_requests_total{handler="probe",method="GET",status="200"} 1`,
+		`davd_http_requests_total{handler="dav",method="GET",status="429"} 1`,
+		`davd_http_request_duration_seconds_count{handler="dav",method="PUT",status_class="2xx"} 1`,
+		`davd_http_request_duration_seconds_bucket{handler="dav",method="PUT",status_class="2xx",le="300"} 1`,
+		`davd_http_requests_in_flight{handler="dav"} 0`,
 		`davd_bytes_uploaded_total 11`,
-		`davd_auth_total{method="oidc_bearer",outcome="success"} 1`,
+		`davd_bytes_downloaded_total 2`,
+		`davd_rate_limited_total{limiter="principal"} 1`,
+		`davd_rate_limited_total{limiter="ip"} 0`,
+		`davd_auth_total{method="oauth_bearer",outcome="success"} 1`,
 		`davd_auth_total{method="app_password",outcome="failure"} 1`,
+		`davd_auth_total{method="other",outcome="success"} 1`,
+		`davd_audit_events_total{event="oauth_code_replay"} 1`,
+		`davd_audit_events_total{event="other"} 1`,
+		`davd_audit_events_total{event="oauth_refresh_reuse"} 0`,
+		`davd_auth_epoch_poll_errors_total 6`,
+		`davd_storage_rejections_total{reason="quota"} 3`,
+		`davd_storage_rejections_total{reason="disk_floor"} 1`,
+		`davd_data_dir_free_ratio 0.25`,
+		`davd_reconcile_last_success_timestamp_seconds 1.7e+09`,
+		`davd_reconcile_non_nfc_paths 2`,
 		`davd_active_locks 7`,
 		`davd_jwks_ready 1`,
 		`davd_jwks_fetch_errors_total 2`,

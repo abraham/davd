@@ -63,3 +63,20 @@ func TestLogAndWarnEmitStructuredAuditFields(t *testing.T) {
 		})
 	}
 }
+
+func TestEmitNotifiesCounter(t *testing.T) {
+	var got []string
+	audit.SetCounter(func(event string) { got = append(got, event) })
+	t.Cleanup(func() { audit.SetCounter(nil) })
+
+	logger := slog.New(slog.DiscardHandler)
+	audit.Log(t.Context(), logger, audit.EventVaultCreated)
+	audit.Warn(t.Context(), logger, "undeclared_event")
+
+	if len(got) != 2 || got[0] != audit.EventVaultCreated || got[1] != "undeclared_event" {
+		t.Fatalf("counter observed %v", got)
+	}
+	if audit.MetricLabel(got[1]) != audit.OtherEvent || audit.MetricLabel(got[0]) != audit.EventVaultCreated {
+		t.Errorf("MetricLabel does not bound undeclared events")
+	}
+}

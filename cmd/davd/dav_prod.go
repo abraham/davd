@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/abraham/davd/internal/audit"
 	"github.com/abraham/davd/internal/auth"
 	"github.com/abraham/davd/internal/authz"
 	"github.com/abraham/davd/internal/buildinfo"
@@ -61,6 +62,7 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 	}
 
 	locks := dav.NewLockManager()
+	epochWatcher := auth.NewAuthEpochWatcher(db, appPasswords, logger)
 
 	var (
 		metrics       *server.Metrics
@@ -86,9 +88,17 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 				st := revalidator.Stats()
 				return st.Success, st.InvalidGrant, st.GroupRemoved, st.Errors, st.StaleUsers
 			},
-			LaggingUsers:  func() int64 { return revalidator.Stats().LaggingUsers },
-			QuotaSnapshot: quotaMgr.Snapshot,
+			LaggingUsers:        func() int64 { return revalidator.Stats().LaggingUsers },
+			QuotaSnapshot:       quotaMgr.Snapshot,
+			AuthEpochPollErrors: epochWatcher.PollErrors,
+			StorageRejections:   storage.RejectionCounts,
+			DataDirFreeRatio:    func() (float64, error) { return storage.FreeRatio(cfg.DataDir) },
+			Reconcile: func() (server.ReconcileStatus, bool) {
+				st, ok := storage.LastReconcile()
+				return server.ReconcileStatus{LastSuccess: st.At, NonNFCPaths: st.NonNFCCount}, ok
+			},
 		})
+		audit.SetCounter(metrics.RecordAuditEvent)
 		metricsServer = server.NewMetricsServer(cfg.MetricsListen, metrics, logger)
 	}
 
@@ -149,7 +159,7 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 	workers := []func(context.Context){
 		oidcSvc.Run,
 		revalidator.Run,
-		auth.NewAuthEpochWatcher(db, appPasswords, logger).Run,
+		epochWatcher.Run,
 		func(ctx context.Context) {
 			auth.RunOAuthJanitor(ctx, db, time.Now, logger)
 		},

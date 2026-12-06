@@ -518,30 +518,46 @@ func clientIPFromRequest(r *http.Request) string {
 
 func (p *PortalHandler) handleOAuthToken(w http.ResponseWriter, r *http.Request) {
 	clientIP := clientIPFromRequest(r)
-	if p.failureLimiter != nil && !p.failureLimiter.Allow(clientIP, "") {
+	if limiter := p.failureLimiter.Check(clientIP, ""); limiter != "" {
+		server.SetRateLimited(r.Context(), limiter)
 		w.Header().Set("Retry-After", "60")
 		writeOAuthError(w, http.StatusTooManyRequests, "slow_down", "too many failed requests")
 		return
 	}
-	fail := func(status int, code, desc string) {
+	var (
+		clientID  string
+		grantType string
+	)
+	fail := func(status int, oerr *oauthTokenError) {
 		if p.failureLimiter != nil {
 			p.failureLimiter.RecordFailure(clientIP, "")
 		}
 		p.recordOAuthAuth("failure")
-		writeOAuthError(w, status, code, desc)
+		if !oerr.audited {
+			audit.Warn(r.Context(), p.logger, audit.EventOAuthTokenFailed,
+				"client_id", clientID,
+				"grant_type", grantType,
+				"error", oerr.code,
+				"reason", oerr.reason,
+			)
+		}
+		writeOAuthError(w, status, oerr.code, oerr.desc)
 	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, maxPortalFormBytes)
 	if err := r.ParseForm(); err != nil {
-		fail(http.StatusBadRequest, "invalid_request", "malformed form body")
+		fail(http.StatusBadRequest, &oauthTokenError{code: "invalid_request", reason: "malformed", desc: "malformed form body"})
 		return
 	}
 	form := r.PostForm
+	grantType = boundedGrantType(form.Get("grant_type"))
 	client, err := p.store.GetOAuthClient(r.Context(), form.Get("client_id"))
 	if err != nil {
-		fail(http.StatusUnauthorized, "invalid_client", "unknown client_id")
+		// An unregistered client_id is attacker-controlled, so it is not logged.
+		fail(http.StatusUnauthorized, &oauthTokenError{code: "invalid_client", reason: "unknown_client", desc: "unknown client_id"})
 		return
 	}
+	clientID = client.ClientID
 
 	var (
 		resp  *oauthTokenResponse
@@ -554,7 +570,7 @@ func (p *PortalHandler) handleOAuthToken(w http.ResponseWriter, r *http.Request)
 	case "refresh_token":
 		resp, oerr = p.exchangeRefreshToken(r.Context(), client, form, start)
 	default:
-		oerr = &oauthTokenError{code: "unsupported_grant_type", desc: "grant_type must be authorization_code or refresh_token"}
+		oerr = &oauthTokenError{code: "unsupported_grant_type", reason: "unsupported_grant_type", desc: "grant_type must be authorization_code or refresh_token"}
 	}
 	if oerr != nil {
 		if oerr.internal != nil {
@@ -562,7 +578,7 @@ func (p *PortalHandler) handleOAuthToken(w http.ResponseWriter, r *http.Request)
 			writeOAuthError(w, http.StatusInternalServerError, "server_error", "")
 			return
 		}
-		fail(http.StatusBadRequest, oerr.code, oerr.desc)
+		fail(http.StatusBadRequest, oerr)
 		return
 	}
 	p.recordOAuthAuth("success")
@@ -570,34 +586,50 @@ func (p *PortalHandler) handleOAuthToken(w http.ResponseWriter, r *http.Request)
 }
 
 type oauthTokenError struct {
-	code     string
-	desc     string
+	code string
+	desc string
+	// reason is the bounded oauth_token_failed reason (docs/OBSERVABILITY.md §3.3).
+	reason string
+	// audited marks failures already reported by a dedicated event (code replay, refresh reuse).
+	audited  bool
 	internal error
 }
 
-func invalidGrant(desc string) *oauthTokenError {
-	return &oauthTokenError{code: "invalid_grant", desc: desc}
+func invalidGrant(reason, desc string) *oauthTokenError {
+	return &oauthTokenError{code: "invalid_grant", reason: reason, desc: desc}
+}
+
+// boundedGrantType keeps the logged grant_type to the supported values.
+func boundedGrantType(gt string) string {
+	switch gt {
+	case "authorization_code", "refresh_token":
+		return gt
+	case "":
+		return ""
+	default:
+		return "other"
+	}
 }
 
 func (p *PortalHandler) recordOAuthAuth(outcome string) {
 	if p.metrics != nil {
-		p.metrics.RecordAuth("oauth_token", outcome)
+		p.metrics.RecordAuth(MethodOAuthToken, outcome)
 	}
 }
 
 func (p *PortalHandler) exchangeAuthorizationCode(ctx context.Context, client *store.OAuthClient, form url.Values, now time.Time) (*oauthTokenResponse, *oauthTokenError) {
 	code, redirectURI, verifier := form.Get("code"), form.Get("redirect_uri"), form.Get("code_verifier")
 	if code == "" || redirectURI == "" || verifier == "" {
-		return nil, &oauthTokenError{code: "invalid_request", desc: "code, redirect_uri, and code_verifier are required"}
+		return nil, &oauthTokenError{code: "invalid_request", reason: "malformed", desc: "code, redirect_uri, and code_verifier are required"}
 	}
 	if !codeVerifierRE.MatchString(verifier) {
-		return nil, &oauthTokenError{code: "invalid_request", desc: "malformed code_verifier"}
+		return nil, &oauthTokenError{code: "invalid_request", reason: "malformed", desc: "malformed code_verifier"}
 	}
 
 	codeHash := p.appPasswords.hashOAuthCode(code)
 	stored, err := p.store.GetOAuthCode(ctx, codeHash)
 	if errors.Is(err, store.ErrNotFound) {
-		return nil, invalidGrant("unknown authorization code")
+		return nil, invalidGrant("code_unknown", "unknown authorization code")
 	}
 	if err != nil {
 		return nil, &oauthTokenError{internal: err}
@@ -652,21 +684,29 @@ func (p *PortalHandler) revokeReplayedCode(ctx context.Context, client *store.OA
 	}
 	p.appPasswords.InvalidateTokens(keys)
 	audit.Warn(ctx, p.logger, audit.EventOAuthCodeReplay, "client_id", client.ClientID, "grant_id", code.GrantID, "tokens_revoked", len(keys))
-	return invalidGrant("authorization code already used")
+	oerr := invalidGrant("", "authorization code already used")
+	oerr.audited = true
+	return oerr
 }
 
 func (p *PortalHandler) validateCodeExchange(ctx context.Context, client *store.OAuthClient, stored *store.OAuthCode, form url.Values, redirectURI, verifier string, now time.Time) *oauthTokenError {
-	if now.After(stored.ExpiresAt) || stored.ClientID != client.ClientID || stored.RedirectURI != redirectURI {
-		return invalidGrant("authorization code is expired or was issued to a different client or redirect_uri")
+	const mismatch = "authorization code is expired or was issued to a different client or redirect_uri"
+	switch {
+	case now.After(stored.ExpiresAt):
+		return invalidGrant("code_expired", mismatch)
+	case stored.ClientID != client.ClientID:
+		return invalidGrant("client_mismatch", mismatch)
+	case stored.RedirectURI != redirectURI:
+		return invalidGrant("redirect_mismatch", mismatch)
 	}
 	sum := sha256.Sum256([]byte(verifier))
 	if subtle.ConstantTimeCompare([]byte(base64.RawURLEncoding.EncodeToString(sum[:])), []byte(stored.CodeChallenge)) != 1 {
-		return invalidGrant("code_verifier does not match code_challenge")
+		return invalidGrant("pkce_mismatch", "code_verifier does not match code_challenge")
 	}
 	if raw, ok := form["resource"]; ok {
 		vault, err := parseResource(p.publicURL, raw[0])
 		if err != nil || len(raw) != 1 || VaultResource(p.publicURL, vault) != stored.Resource {
-			return &oauthTokenError{code: "invalid_target", desc: "resource does not match the authorization"}
+			return &oauthTokenError{code: "invalid_target", reason: "target_mismatch", desc: "resource does not match the authorization"}
 		}
 	}
 	if oerr := p.requireGrantUserActive(ctx, stored.UserID); oerr != nil {
@@ -679,7 +719,7 @@ func (p *PortalHandler) validateCodeExchange(ctx context.Context, client *store.
 		return &oauthTokenError{internal: err}
 	}
 	if !exists {
-		return invalidGrant("the authorized vault no longer exists")
+		return invalidGrant("vault_missing", "the authorized vault no longer exists")
 	}
 	return nil
 }
@@ -687,17 +727,23 @@ func (p *PortalHandler) validateCodeExchange(ctx context.Context, client *store.
 func (p *PortalHandler) exchangeRefreshToken(ctx context.Context, client *store.OAuthClient, form url.Values, now time.Time) (*oauthTokenResponse, *oauthTokenError) {
 	parsed, err := ParseOAuthRefreshToken(form.Get("refresh_token"))
 	if err != nil {
-		return nil, invalidGrant("malformed refresh_token")
+		return nil, invalidGrant("malformed", "malformed refresh_token")
 	}
 	old, err := p.appPasswords.lookupCredential(ctx, parsed, store.TokenKindOAuthRefresh)
 	if err != nil {
 		if errors.Is(err, ErrInvalidAppPassword) {
-			return nil, invalidGrant("unknown refresh_token")
+			return nil, invalidGrant("refresh_unknown", "unknown refresh_token")
 		}
 		return nil, &oauthTokenError{internal: err}
 	}
-	if old.ClientID != client.ClientID || old.RevokedAt != nil || now.After(old.ExpiresAt) {
-		return nil, invalidGrant("refresh_token is revoked, expired, or was issued to a different client")
+	const unusable = "refresh_token is revoked, expired, or was issued to a different client"
+	switch {
+	case old.ClientID != client.ClientID:
+		return nil, invalidGrant("client_mismatch", unusable)
+	case old.RevokedAt != nil:
+		return nil, invalidGrant("refresh_revoked", unusable)
+	case now.After(old.ExpiresAt):
+		return nil, invalidGrant("refresh_expired", unusable)
 	}
 	// dav:write implies dav:read, so a refresh may narrow a write grant to read-only access
 	// tokens (RFC 6749 §6). The rotated refresh token keeps the original grant's scope.
@@ -709,14 +755,14 @@ func (p *PortalHandler) exchangeRefreshToken(ctx context.Context, client *store.
 		}
 		write, _, ok := parseScope(raw)
 		if !ok || slices.ContainsFunc(strings.Fields(raw), func(s string) bool { return !slices.Contains(allowed, s) }) {
-			return nil, &oauthTokenError{code: "invalid_scope", desc: "scope must name exactly one of dav:read or dav:write within the original grant"}
+			return nil, &oauthTokenError{code: "invalid_scope", reason: "scope_invalid", desc: "scope must name exactly one of dav:read or dav:write within the original grant"}
 		}
 		accessReadOnly = !write
 	}
 	if raw, ok := form["resource"]; ok {
 		vault, err := parseResource(p.publicURL, raw[0])
 		if err != nil || len(raw) != 1 || "/home/"+vault != old.PathPrefix {
-			return nil, &oauthTokenError{code: "invalid_target", desc: "resource does not match the grant"}
+			return nil, &oauthTokenError{code: "invalid_target", reason: "target_mismatch", desc: "resource does not match the grant"}
 		}
 	}
 	if oerr := p.requireGrantUserActive(ctx, old.UserID); oerr != nil {
@@ -729,7 +775,7 @@ func (p *PortalHandler) exchangeRefreshToken(ctx context.Context, client *store.
 	}
 	absolute := started.Add(OAuthRefreshMaxLifetime)
 	if !now.Before(absolute) {
-		return nil, invalidGrant("grant reached its maximum lifetime; authorize the app again")
+		return nil, invalidGrant("grant_expired", "grant reached its maximum lifetime; authorize the app again")
 	}
 	tmpl := store.AppToken{
 		UserID:     old.UserID,
@@ -749,10 +795,12 @@ func (p *PortalHandler) exchangeRefreshToken(ctx context.Context, client *store.
 	p.appPasswords.InvalidateTokens(revoked)
 	if errors.Is(err, store.ErrRefreshTokenReused) {
 		audit.Warn(ctx, p.logger, audit.EventOAuthRefreshReuse, "user_id", old.UserID, "client_id", client.ClientID, "grant_id", old.GrantID, "tokens_revoked", len(revoked))
-		return nil, invalidGrant("refresh_token was already used; the grant has been revoked")
+		oerr := invalidGrant("", "refresh_token was already used; the grant has been revoked")
+		oerr.audited = true
+		return nil, oerr
 	}
 	if errors.Is(err, store.ErrNotFound) {
-		return nil, invalidGrant("refresh_token is revoked")
+		return nil, invalidGrant("refresh_revoked", "refresh_token is revoked")
 	}
 	if err != nil {
 		return nil, &oauthTokenError{internal: err}
@@ -771,13 +819,13 @@ func minTime(a, b time.Time) time.Time {
 func (p *PortalHandler) requireGrantUserActive(ctx context.Context, userID string) *oauthTokenError {
 	u, err := p.store.GetUser(ctx, userID)
 	if errors.Is(err, store.ErrNotFound) {
-		return invalidGrant("account no longer exists")
+		return invalidGrant("account_inactive", "account no longer exists")
 	}
 	if err != nil {
 		return &oauthTokenError{internal: err}
 	}
 	if u.Disabled || u.DeletedAt != nil {
-		return invalidGrant("account is disabled")
+		return invalidGrant("account_inactive", "account is disabled")
 	}
 	return nil
 }

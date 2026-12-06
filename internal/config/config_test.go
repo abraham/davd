@@ -68,6 +68,9 @@ oidc:
 	if cfg.OIDC.ClientSecret != "super-secret-value" {
 		t.Errorf("OIDC.ClientSecret = %q, want trimmed secret", cfg.OIDC.ClientSecret)
 	}
+	if cfg.LogLevel != slog.LevelInfo || cfg.LogFormat != config.LogFormatAuto {
+		t.Errorf("logging defaults = (%v, %q), want (INFO, auto)", cfg.LogLevel, cfg.LogFormat)
+	}
 	if cfg.RequiredGroup != "" || cfg.DefaultQuota != 0 || cfg.MetricsListen != "" || cfg.AutoMigrate || len(cfg.Shares) != 0 {
 		t.Errorf("unexpected optional defaults: group=%q quota=%d metrics=%q auto_migrate=%t shares=%v",
 			cfg.RequiredGroup, cfg.DefaultQuota, cfg.MetricsListen, cfg.AutoMigrate, cfg.Shares)
@@ -90,6 +93,8 @@ required_group: dav-users
 default_quota: 50GiB
 metrics_listen: 10.0.0.5:9090
 auto_migrate: true
+log_level: warn
+log_format: json
 shares:
   - name: team
     quota: 500GiB
@@ -126,6 +131,9 @@ shares:
 	}
 	if !cfg.AutoMigrate {
 		t.Errorf("AutoMigrate = false, want true")
+	}
+	if cfg.LogLevel != slog.LevelWarn || cfg.LogFormat != config.LogFormatJSON {
+		t.Errorf("logging = (%v, %q), want (WARN, json)", cfg.LogLevel, cfg.LogFormat)
 	}
 	if len(cfg.Shares) != 2 {
 		t.Fatalf("len(Shares) = %d, want 2", len(cfg.Shares))
@@ -183,6 +191,16 @@ oidc:
   audience: extra
 `, secretFile),
 			wantErr: "audience",
+		},
+		{
+			name:    "invalid log_level",
+			yaml:    validBase("log_level: verbose\n"),
+			wantErr: "log_level",
+		},
+		{
+			name:    "invalid log_format",
+			yaml:    validBase("log_format: xml\n"),
+			wantErr: "log_format",
 		},
 		{
 			name:    "trailing second yaml document",

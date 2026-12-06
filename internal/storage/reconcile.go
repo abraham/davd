@@ -132,6 +132,7 @@ func Reconcile(ctx context.Context, localStore *LocalStore, quotaMgr *QuotaManag
 	if omitted := report.NonNFCCount - len(report.NonNFCPaths); omitted > 0 {
 		logger.WarnContext(ctx, "additional non-NFC filenames omitted from reconciliation log", "omitted", omitted)
 	}
+	lastReconcile.Store(&ReconcileStatus{At: time.Now().UTC(), NonNFCCount: report.NonNFCCount})
 	audit.Log(ctx, logger, audit.EventReconcileCompleted,
 		"users_scanned", report.UsersScanned,
 		"shares_scanned", report.SharesScanned,

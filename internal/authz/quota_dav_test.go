@@ -2,12 +2,14 @@ package authz_test
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -93,6 +95,10 @@ func TestWebDAVQuotaEarly507FinderHeaderShareChargingAndTransfer(t *testing.T) {
 	}
 	if got := qm.Used("user:" + alice.UserID); got != 80 {
 		t.Fatalf("user used = %d, want 80", got)
+	}
+	// Roots open lazily: requests confined to /dav/home/ never open (or create) share roots.
+	if _, err := os.Lstat(filepath.Join(dataDir, "shares", "team")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("home-only requests opened the team share root: %v", err)
 	}
 
 	// 4. Write 120 bytes into /dav/shared/team/ -> charged to share:team (quota 150), NOT Alice (who only has 20B free)!

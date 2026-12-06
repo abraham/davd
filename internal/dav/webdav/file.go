@@ -946,22 +946,33 @@ func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, ove
 				}
 				return mapFSError(err, http.StatusForbidden), err
 			}
-			written, copyErr := io.CopyBuffer(staged, srcFile, *bufPtr)
-			if copyErr != nil {
+			if _, copyErr := io.CopyBuffer(staged, srcFile, *bufPtr); copyErr != nil {
 				_ = staged.Close()
 				return mapFSError(copyErr, http.StatusInternalServerError), copyErr
+			}
+			// Stage the source's dead properties on the new inode so content and properties
+			// replace the destination atomically in one rename.
+			propsStaged := false
+			if ds, ok := staged.(DeadPropsStager); ok {
+				props, propsErr := loadDeadProps(ctx, fs, src)
+				if propsErr == nil {
+					propsErr = ds.SetDeadProps(props)
+				}
+				if propsErr != nil {
+					_ = staged.Close()
+					return mapFSError(propsErr, http.StatusInternalServerError), propsErr
+				}
+				propsStaged = true
 			}
 			if _, _, commitErr := staged.Commit(ctx); commitErr != nil {
 				_ = staged.Close()
 				return mapFSError(commitErr, http.StatusInternalServerError), commitErr
 			}
 			limiter.touched = true
-			if quotaRes != nil {
-				quotaRes.Settle(written)
-				quotaRes = nil
-			}
-			if propsErr := copyDeadPropsByPath(ctx, fs, src, dst); propsErr != nil {
-				return mapFSError(propsErr, http.StatusInternalServerError), propsErr
+			if !propsStaged {
+				if propsErr := copyDeadPropsByPath(ctx, fs, src, dst); propsErr != nil {
+					return mapFSError(propsErr, http.StatusInternalServerError), propsErr
+				}
 			}
 		} else {
 			dstFile, err := fs.OpenFile(ctx, dst, os.O_RDWR|os.O_CREATE|os.O_TRUNC, srcPerm)
@@ -972,7 +983,7 @@ func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, ove
 				return mapFSError(err, http.StatusForbidden), err
 			}
 			limiter.touched = true
-			written, copyErr := io.CopyBuffer(dstFile, srcFile, *bufPtr)
+			_, copyErr := io.CopyBuffer(dstFile, srcFile, *bufPtr)
 			propsErr := copyProps(dstFile, srcFile)
 			closeErr := dstFile.Close()
 			if copyErr != nil {
@@ -983,10 +994,6 @@ func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, ove
 			}
 			if closeErr != nil {
 				return mapFSError(closeErr, http.StatusInternalServerError), closeErr
-			}
-			if quotaRes != nil {
-				quotaRes.Settle(written)
-				quotaRes = nil
 			}
 			if propsErr := copyDeadPropsByPath(ctx, fs, src, dst); propsErr != nil {
 				return mapFSError(propsErr, http.StatusInternalServerError), propsErr

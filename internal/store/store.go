@@ -129,6 +129,9 @@ type Store interface {
 	UpdateUserIdentity(ctx context.Context, userID string, groups []string, validatedAt time.Time, refreshTokenEnc []byte) error
 	MarkUserDeleted(ctx context.Context, userID string, deletedAt time.Time) error
 	PurgeUser(ctx context.Context, userID string) error
+	// PurgeDeletedUser deletes userID only if it is still soft-deleted with deleted_at at or
+	// before cutoff, reporting whether a row was deleted (false when re-enabled meanwhile).
+	PurgeDeletedUser(ctx context.Context, userID string, cutoff time.Time) (bool, error)
 
 	// App tokens
 	CreateAppToken(ctx context.Context, tok *AppToken) error
@@ -181,6 +184,10 @@ type Store interface {
 	// AuthEpoch returns a counter that increases whenever any process revokes a token or
 	// disables, enables, deletes, or purges a user, so in-memory auth caches can be invalidated.
 	AuthEpoch(ctx context.Context) (int64, error)
+
+	// QuotaEpoch returns a counter that increases whenever any process changes a per-user
+	// quota override, so in-memory quota limits can be reloaded.
+	QuotaEpoch(ctx context.Context) (int64, error)
 
 	// Lifecycle & maintenance
 	Backup(ctx context.Context, destDBPath string) error

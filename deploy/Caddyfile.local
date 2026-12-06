@@ -1,0 +1,23 @@
+# Local development TLS proxy (see .vscode/tasks.json). Certificates come from
+# Caddy's internal CA, stored under .devdata/caddy; nothing is installed into the
+# OS trust store.
+{
+	admin off
+	auto_https disable_redirects
+	skip_install_trust
+	storage file_system .devdata/caddy
+}
+
+# davd
+https://localhost:8443 {
+	tls internal
+	reverse_proxy 127.0.0.1:8080 {
+		flush_interval -1
+	}
+}
+
+# davd-devidp (mock OIDC provider)
+https://localhost:8444 {
+	tls internal
+	reverse_proxy 127.0.0.1:8081
+}

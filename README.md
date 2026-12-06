@@ -88,6 +88,11 @@ golangci-lint run ./...
 docker compose -f deploy/docker-compose.dev.yml --profile litmus run --rm --build litmus
 ```
 
+For a local dev server, use VS Code's Run and Debug view (`go run` fetches Caddy; nothing is installed and no CA is added to your keychain; state lives in `.devdata/`):
+
+- **davd dev server (portal)** starts a Caddy TLS proxy (`https://localhost:8443` → davd, `https://localhost:8444` → mock IdP) and the mock OIDC provider [cmd/davd-devidp](./cmd/davd-devidp), then debugs davd built with `-tags davddev` using [deploy/config.local.yaml](./deploy/config.local.yaml) and opens `https://localhost:8443/_/login` in your browser once davd is listening. Accept the browser's certificate warnings for both ports, and sign in on the mock form as any username and groups (no password). The `davddev` build trusts Caddy's local CA only for OIDC calls, via `DAVD_DEV_EXTRA_CA_FILE`.
+- **davd dev server (davdtest)** serves only `/dav` with stub Basic auth (password = username), e.g. `curl -k -u alice:alice -X MKCOL https://localhost:8443/dav/home/notes/`.
+
 On Linux, installing `strace` enables the syscall-count tests for `PROPFIND` and `sendfile` (CI sets `DAVD_REQUIRE_STRACE=1` so they cannot be skipped). See [docs/TESTING.md](./docs/TESTING.md) for the full testing and verification specification.
 
 ## License

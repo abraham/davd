@@ -1,0 +1,105 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "davd: dev proxy",
+      "detail": "Caddy TLS proxy: https://localhost:8443 -> davd, https://localhost:8444 -> dev IdP (deploy/Caddyfile.local)",
+      "type": "shell",
+      "command": "GOBIN=\"$PWD/.devdata/bin\" go install github.com/caddyserver/caddy/v2/cmd/caddy@v2.11.9 && exec .devdata/bin/caddy run --config deploy/Caddyfile.local --adapter caddyfile",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "isBackground": true,
+      "presentation": {
+        "reveal": "silent",
+        "panel": "dedicated"
+      },
+      "problemMatcher": {
+        "owner": "caddy",
+        "pattern": {
+          "regexp": "^\\b$"
+        },
+        "background": {
+          "activatesOnStart": true,
+          "beginsPattern": "^",
+          "endsPattern": "serving initial configuration"
+        }
+      }
+    },
+    {
+      "label": "davd: dev idp",
+      "detail": "Mock OIDC provider for the portal (cmd/davd-devidp) on 127.0.0.1:8081",
+      "type": "shell",
+      "command": "go build -o .devdata/bin/davd-devidp ./cmd/davd-devidp && exec .devdata/bin/davd-devidp",
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "isBackground": true,
+      "presentation": {
+        "reveal": "silent",
+        "panel": "dedicated"
+      },
+      "problemMatcher": {
+        "owner": "davd-devidp",
+        "pattern": {
+          "regexp": "^\\b$"
+        },
+        "background": {
+          "activatesOnStart": true,
+          "beginsPattern": "^",
+          "endsPattern": "devidp listening"
+        }
+      }
+    },
+    {
+      "label": "davd: dev stack",
+      "dependsOn": [
+        "davd: dev proxy",
+        "davd: dev idp"
+      ],
+      "dependsOrder": "parallel",
+      "problemMatcher": []
+    },
+    {
+      "label": "davd: stop dev proxy",
+      "type": "shell",
+      "command": "echo ${input:terminateDevProxy}",
+      "presentation": {
+        "reveal": "never"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "davd: stop dev idp",
+      "type": "shell",
+      "command": "echo ${input:terminateDevIdp}",
+      "presentation": {
+        "reveal": "never"
+      },
+      "problemMatcher": []
+    },
+    {
+      "label": "davd: stop dev stack",
+      "dependsOn": [
+        "davd: stop dev proxy",
+        "davd: stop dev idp"
+      ],
+      "dependsOrder": "sequence",
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "terminateDevProxy",
+      "type": "command",
+      "command": "workbench.action.tasks.terminate",
+      "args": "davd: dev proxy"
+    },
+    {
+      "id": "terminateDevIdp",
+      "type": "command",
+      "command": "workbench.action.tasks.terminate",
+      "args": "davd: dev idp"
+    }
+  ]
+}

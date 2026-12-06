@@ -20,7 +20,10 @@ import (
 )
 
 func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *storage.LocalStore, db store.Store, masterKey *auth.MasterKey, logger *slog.Logger) (serverRuntime, error) {
-	oidcHTTPClient := auth.NewHTTPClient(auth.DefaultHTTPTimeout)
+	oidcHTTPClient, err := newOIDCHTTPClient(logger)
+	if err != nil {
+		return serverRuntime{}, err
+	}
 	oidcSvc := auth.NewOIDCService(cfg.OIDC.Issuer.String(), oidcHTTPClient, logger)
 
 	appPasswords := auth.NewAppPasswordService(db, masterKey, cfg.RequiredGroup)

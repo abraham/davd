@@ -28,15 +28,19 @@ go.work.sum
 *.db-wal
 *.db-shm
 davd.key
+/.devdata/
 *.sock
 
 # OS & editor files
 .DS_Store
 Thumbs.db
 .idea/
-.vscode/
+.vscode/*
+!.vscode/launch.json
+!.vscode/tasks.json
 *.swp
 *~
 
 # Project working files
 scratch
+__debug_bin*

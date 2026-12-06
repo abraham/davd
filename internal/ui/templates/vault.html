@@ -36,8 +36,8 @@
     <p>Copy this password now. It will not be shown again.</p>
     <code class="token-value">{{.MintedToken.Plaintext}}</code>
     <p class="muted">
-      URL: <code>{{.MintedToken.DAVURL}}</code>
-      &middot; Suggested username: <code>{{.SuggestedUsername}}</code>
+      URL: <code>{{.MintedToken.DAVURL}}</code><br>
+      Suggested username: <code>{{.SuggestedUsername}}</code>
       {{if .MintedToken.ReadOnly}}&middot; <span class="badge">Read-only</span>{{end}}
     </p>
     <h3>Connection Snippets</h3>
@@ -61,8 +61,8 @@
       </div>
     </div>
     <p class="muted vault-url-row">
-      WebDAV URL: <code>{{.DAVURL}}</code>
-      &middot; Username: <code>{{.SuggestedUsername}}</code>
+      WebDAV URL: <code>{{.DAVURL}}</code><br>
+      Username: <code>{{.SuggestedUsername}}</code>
     </p>
     <details class="snippets-disclosure">
       <summary>Connection snippets (Finder, Windows, Linux, rclone)</summary>

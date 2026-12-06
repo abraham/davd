@@ -289,6 +289,15 @@ func (s *SQLiteStore) AuthEpoch(ctx context.Context) (int64, error) {
 	return epoch, nil
 }
 
+// QuotaEpoch returns the trigger-maintained quota limit invalidation counter.
+func (s *SQLiteStore) QuotaEpoch(ctx context.Context) (int64, error) {
+	var epoch int64
+	if err := s.reader.QueryRowContext(ctx, `SELECT epoch FROM quota_epoch WHERE id = 1`).Scan(&epoch); err != nil {
+		return 0, fmt.Errorf("read quota epoch: %w", err)
+	}
+	return epoch, nil
+}
+
 // Ping verifies both reader and writer SQLite connections are healthy.
 func (s *SQLiteStore) Ping(ctx context.Context) error {
 	if err := s.reader.PingContext(ctx); err != nil {
@@ -534,6 +543,22 @@ func (s *SQLiteStore) PurgeUser(ctx context.Context, userID string) error {
 	return requireRowsAffected(res)
 }
 
+// PurgeDeletedUser deletes a user row (cascading to app_tokens) only if it is still
+// soft-deleted at or before cutoff.
+func (s *SQLiteStore) PurgeDeletedUser(ctx context.Context, userID string, cutoff time.Time) (bool, error) {
+	res, err := s.writer.ExecContext(ctx, `
+		DELETE FROM users WHERE id = ? AND deleted_at IS NOT NULL AND deleted_at <= ?
+	`, userID, cutoff.UTC().Unix())
+	if err != nil {
+		return false, fmt.Errorf("purge deleted user: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("purge deleted user rows affected: %w", err)
+	}
+	return n > 0, nil
+}
+
 // CreateAppToken inserts a new scoped app password record.
 func (s *SQLiteStore) CreateAppToken(ctx context.Context, tok *AppToken) error {
 	if tok == nil || tok.KeyID == "" || tok.UserID == "" || tok.Name == "" || len(tok.SecretHash) == 0 || tok.ExpiresAt.IsZero() {
@@ -733,6 +758,13 @@ func (s *SQLiteStore) RecordUserUsedBytes(userID string, usedBytes int64) {
 	}
 	s.counterMu.Lock()
 	s.userBytes[userID] = usedBytes
+	s.counterMu.Unlock()
+}
+
+// ForgetUserUsedBytes drops a pending coalesced used_bytes update (e.g. for a purged user).
+func (s *SQLiteStore) ForgetUserUsedBytes(userID string) {
+	s.counterMu.Lock()
+	delete(s.userBytes, userID)
 	s.counterMu.Unlock()
 }
 

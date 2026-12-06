@@ -6,6 +6,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"slices"
 
@@ -17,7 +18,7 @@ const probeXattrName = "user.davd.probe"
 // ProbeXattrSupport verifies that dataDir's filesystem supports user.* extended attributes
 // via open file descriptors (Fsetxattr/Fgetxattr/Fremovexattr).
 func ProbeXattrSupport(dataDir string) error {
-	f, err := os.CreateTemp(dataDir, ".davd-xattr-probe-*")
+	f, err := os.CreateTemp(dataDir, xattrProbePrefix+"*")
 	if err != nil {
 		return fmt.Errorf("create xattr probe file in %q: %w", dataDir, err)
 	}
@@ -48,7 +49,9 @@ type deadPropsEnvelope struct {
 	Props []DeadProp `json:"p"`
 }
 
-func readDeadPropsFile(f *os.File) (map[xml.Name]DeadProp, error) {
+// readDeadPropsFile reads the dead properties stored on f. An undecodable envelope is treated
+// as empty (and logged) so one corrupt xattr never breaks PROPFIND; the next PROPPATCH replaces it.
+func readDeadPropsFile(f *os.File, rel string) (map[xml.Name]DeadProp, error) {
 	raw, err := fgetxattrFile(f, DeadPropXattrName)
 	if err != nil {
 		if isNoAttrErr(err) {
@@ -62,7 +65,8 @@ func readDeadPropsFile(f *os.File) (map[xml.Name]DeadProp, error) {
 
 	var env deadPropsEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, fmt.Errorf("decode dead properties xattr: %w", err)
+		slog.Warn("dead_props_corrupt", "path", rel, "error", err)
+		return map[xml.Name]DeadProp{}, nil
 	}
 	props := make(map[xml.Name]DeadProp, len(env.Props))
 	for _, p := range env.Props {

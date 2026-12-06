@@ -59,7 +59,7 @@ davd healthcheck [--config PATH]                 # probes /healthz (/readyz for 
 davd admin users list|show|disable|enable|delete <user-id>
 davd admin tokens list [--user <user-id>] | revoke <key-id>
 davd admin quota set <user-id> <size|default>
-davd admin reconcile                             # heal quota drift & report non-NFC names
+davd admin reconcile                             # heal quota drift & report non-NFC names (server stopped)
 davd admin migrate status [--check] | up         # inspect or apply forward schema migrations
 davd admin backup <dest-dir>                     # online SQLite snapshot + davd.key + davd.format
 davd admin restore [--keep-existing-key] <dir>   # offline integrity-checked backup restore

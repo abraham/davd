@@ -24,10 +24,18 @@ func NewMountResolver(localStore *storage.LocalStore, st store.Store, shares []c
 
 // NewMountResolverWithQuota returns a dav.MountResolver that mounts the authenticated principal's
 // isolated home root at /dav/home/ plus /dav/shared/<name>/ for every authorized share, wrapping
-// each root with per-account quota enforcement when quotaMgr is non-nil (§4.1, §4.2).
+// each root with per-account quota enforcement when quotaMgr is non-nil. Roots are opened lazily
+// on first use, and quota limits are read from quotaMgr's in-memory state (STORAGE.md §1, §7.1):
+// defaultQuota applies to users without a loaded override.
 func NewMountResolverWithQuota(localStore *storage.LocalStore, st store.Store, shares []config.ShareConfig, quotaMgr *storage.QuotaManager, defaultQuota int64) dav.MountResolver {
 	clonedShares := make([]config.ShareConfig, len(shares))
 	copy(clonedShares, shares)
+	if quotaMgr != nil {
+		quotaMgr.SetDefaultUserLimit(defaultQuota)
+		for _, sh := range clonedShares {
+			quotaMgr.SetLimit("share:"+sh.Name, sh.Quota)
+		}
+	}
 
 	return func(r *http.Request) (*dav.RequestMounts, error) {
 		p, ok := PrincipalFromContext(r.Context())
@@ -49,24 +57,15 @@ func NewMountResolverWithQuota(localStore *storage.LocalStore, st store.Store, s
 			return errors.Join(errs...)
 		}
 
-		homeFS, err := localStore.OpenUser(p.UserID)
+		homeFS, err := localStore.LazyUser(p.UserID)
 		if err != nil {
 			return nil, err
 		}
 		closers = append(closers, homeFS)
 
 		homeKey := "user:" + p.UserID
-		var homeUserFS storage.UserFS = homeFS
+		homeUserFS := homeFS
 		if quotaMgr != nil {
-			limit := defaultQuota
-			if st != nil {
-				if u, uErr := st.GetUser(r.Context(), p.UserID); uErr == nil {
-					if u.QuotaBytes != nil {
-						limit = *u.QuotaBytes
-					}
-				}
-			}
-			quotaMgr.SetLimit(homeKey, limit)
 			homeUserFS = storage.NewQuotaFS(homeFS, quotaMgr, homeKey)
 		}
 
@@ -78,7 +77,7 @@ func NewMountResolverWithQuota(localStore *storage.LocalStore, st store.Store, s
 		})
 
 		for _, authShare := range AuthorizedShares(p, clonedShares) {
-			shFS, err := localStore.OpenShare(authShare.Config.Name)
+			shFS, err := localStore.LazyShare(authShare.Config.Name)
 			if err != nil {
 				_ = closeAll()
 				return nil, err
@@ -86,9 +85,8 @@ func NewMountResolverWithQuota(localStore *storage.LocalStore, st store.Store, s
 			closers = append(closers, shFS)
 
 			shareKey := "share:" + authShare.Config.Name
-			var shareUserFS storage.UserFS = shFS
+			shareUserFS := shFS
 			if quotaMgr != nil {
-				quotaMgr.SetLimit(shareKey, authShare.Config.Quota)
 				shareUserFS = storage.NewQuotaFS(shFS, quotaMgr, shareKey)
 			}
 

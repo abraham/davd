@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/abraham/davd/internal/auth"
+	"github.com/abraham/davd/internal/storage"
 	"github.com/abraham/davd/internal/store"
 )
 
@@ -165,6 +166,20 @@ func TestAdminUsersTokensAndRotateKey(t *testing.T) {
 	}
 	if !strings.Contains(errBuf.String(), `"audit":true`) {
 		t.Errorf("expected audit=true log on reconcile: %s", errBuf.String())
+	}
+
+	// Reconciliation is offline-only: it refuses to run while a server holds davd.lock.
+	lock, err := storage.AcquireDataDirLock(dataDir, "serve", "test")
+	if err != nil {
+		t.Fatalf("AcquireDataDirLock: %v", err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run(ctx, []string{"admin", "--config", cfgPath, "reconcile"}, &out, &errBuf); code == 0 {
+		t.Errorf("admin reconcile succeeded while davd.lock was held")
+	}
+	if err := lock.Release(); err != nil {
+		t.Fatalf("Release: %v", err)
 	}
 
 	// 6. davd admin rotate-key

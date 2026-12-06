@@ -10,6 +10,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"golang.org/x/text/unicode/norm"
@@ -20,18 +21,32 @@ import (
 // ReconcileInterval is the fixed daily reconciliation cadence (STORAGE.md §7.5).
 const ReconcileInterval = 24 * time.Hour
 
+// MaxReportedNonNFC caps how many non-NFC paths a single reconciliation pass logs and reports
+// individually; the remainder are reported only as a count.
+const MaxReportedNonNFC = 100
+
 // ReconcileReport summarizes a quota & Unicode NFC reconciliation scan.
 type ReconcileReport struct {
 	UsersScanned  int
 	SharesScanned int
 	TotalBytes    int64
 	AccountBytes  map[string]int64
-	NonNFCPaths   []string
+	// NonNFCPaths holds at most MaxReportedNonNFC paths; NonNFCCount is the full count.
+	NonNFCPaths []string
+	NonNFCCount int
+}
+
+func (r *ReconcileReport) addNonNFC(paths []string) {
+	r.NonNFCCount += len(paths)
+	if room := MaxReportedNonNFC - len(r.NonNFCPaths); room > 0 {
+		r.NonNFCPaths = append(r.NonNFCPaths, paths[:min(room, len(paths))]...)
+	}
 }
 
 // Reconcile walks all user homes (users/*) and shared spaces (shares/*) under localStore,
 // heals any quota drift in quotaMgr + persisted usage counters, and reports any non-NFC
-// filenames created out-of-band (STORAGE.md §7.5).
+// filenames created out-of-band (STORAGE.md §7.5). Each account's usage is replaced only by a
+// scan that no concurrent write overlapped. Known accounts whose root does not exist are set to 0.
 func Reconcile(ctx context.Context, localStore *LocalStore, quotaMgr *QuotaManager, flusher func(context.Context) error, logger *slog.Logger) (*ReconcileReport, error) {
 	if logger == nil {
 		logger = slog.Default()
@@ -39,6 +54,7 @@ func Reconcile(ctx context.Context, localStore *LocalStore, quotaMgr *QuotaManag
 	report := &ReconcileReport{
 		AccountBytes: make(map[string]int64),
 	}
+	seen := make(map[string]bool)
 
 	scanCategory := func(dirName, keyPrefix string) (int, error) {
 		base := filepath.Join(localStore.DataDir(), dirName)
@@ -55,23 +71,34 @@ func Reconcile(ctx context.Context, localStore *LocalStore, quotaMgr *QuotaManag
 			if ctx.Err() != nil {
 				return scanned, ctx.Err()
 			}
-			if !entry.IsDir() {
+			name := entry.Name()
+			// Dot-prefixed names (e.g. .davd-purge-*) are internal and never storage roots.
+			if !entry.IsDir() || validateRootID(dirName, name) != nil {
 				continue
 			}
-			name := entry.Name()
+			acctKey := keyPrefix + name
+			seen[acctKey] = true
 			rootPath := filepath.Join(base, name)
-			bytesUsed, nonNFC, err := scanRootUsage(ctx, rootPath, path.Join(dirName, name))
+
+			var nonNFC []string
+			scan := func() (int64, error) {
+				total, paths, err := scanRootUsage(ctx, rootPath, path.Join(dirName, name))
+				nonNFC = paths
+				return total, err
+			}
+			var bytesUsed int64
+			if quotaMgr != nil {
+				bytesUsed, err = quotaMgr.reconcileAccount(acctKey, scan)
+			} else {
+				bytesUsed, err = scan()
+			}
 			if err != nil {
 				logger.WarnContext(ctx, "reconcile root scan error", "root", rootPath, "error", err)
 				continue
 			}
-			acctKey := keyPrefix + name
 			report.AccountBytes[acctKey] = bytesUsed
 			report.TotalBytes += bytesUsed
-			report.NonNFCPaths = append(report.NonNFCPaths, nonNFC...)
-			if quotaMgr != nil {
-				quotaMgr.SetUsed(acctKey, bytesUsed)
-			}
+			report.addNonNFC(nonNFC)
 			scanned++
 		}
 		return scanned, nil
@@ -89,6 +116,10 @@ func Reconcile(ctx context.Context, localStore *LocalStore, quotaMgr *QuotaManag
 	}
 	report.SharesScanned = sharesScanned
 
+	if quotaMgr != nil {
+		zeroMissingRoots(ctx, localStore, quotaMgr, seen, logger)
+	}
+
 	if flusher != nil {
 		if err := flusher(ctx); err != nil {
 			return report, fmt.Errorf("flush reconciled usage: %w", err)
@@ -98,13 +129,44 @@ func Reconcile(ctx context.Context, localStore *LocalStore, quotaMgr *QuotaManag
 	for _, p := range report.NonNFCPaths {
 		logger.WarnContext(ctx, "non-NFC filename detected in storage during reconciliation", "path", p)
 	}
+	if omitted := report.NonNFCCount - len(report.NonNFCPaths); omitted > 0 {
+		logger.WarnContext(ctx, "additional non-NFC filenames omitted from reconciliation log", "omitted", omitted)
+	}
 	audit.Log(ctx, logger, audit.EventReconcileCompleted,
 		"users_scanned", report.UsersScanned,
 		"shares_scanned", report.SharesScanned,
 		"total_bytes", report.TotalBytes,
-		"non_nfc_count", len(report.NonNFCPaths),
+		"non_nfc_count", report.NonNFCCount,
 	)
 	return report, nil
+}
+
+// zeroMissingRoots sets known accounts whose storage root does not exist to 0 used bytes.
+func zeroMissingRoots(ctx context.Context, localStore *LocalStore, quotaMgr *QuotaManager, seen map[string]bool, logger *slog.Logger) {
+	for _, key := range quotaMgr.Keys() {
+		if seen[key] {
+			continue
+		}
+		var rootPath string
+		if id, ok := strings.CutPrefix(key, "user:"); ok {
+			rootPath = filepath.Join(localStore.DataDir(), UsersDirName, id)
+		} else if name, ok := strings.CutPrefix(key, "share:"); ok {
+			rootPath = filepath.Join(localStore.DataDir(), SharesDirName, name)
+		} else {
+			continue
+		}
+		if _, err := os.Lstat(rootPath); !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if _, err := quotaMgr.reconcileAccount(key, func() (int64, error) {
+			if _, err := os.Lstat(rootPath); !errors.Is(err, os.ErrNotExist) {
+				return 0, fmt.Errorf("root %s appeared during reconciliation", rootPath)
+			}
+			return 0, nil
+		}); err != nil {
+			logger.WarnContext(ctx, "reconcile missing root skipped", "account", key, "error", err)
+		}
+	}
 }
 
 // RunReconciler runs an initial startup reconciliation scan and repeats daily until ctx is cancelled (STORAGE.md §7.5).

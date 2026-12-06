@@ -39,6 +39,11 @@ var (
 	ErrNotImplemented = errors.New("not implemented")
 	// ErrIsDir is returned when attempting a file write over an existing directory.
 	ErrIsDir = errors.New("target is a directory")
+	// ErrNotDurable marks an error returned after a change (such as a rename) took effect but
+	// its parent directory fsync failed: the change is visible, its durability is unknown.
+	ErrNotDurable = errors.New("storage: change applied but not durable")
+	// ErrMultipleFilesystems is returned at startup when a storage root is not on data_dir's filesystem.
+	ErrMultipleFilesystems = errors.New("storage roots must reside on the same filesystem as data_dir")
 )
 
 // ReadFile is the handle returned by UserFS.OpenRead.
@@ -53,11 +58,19 @@ type ReadFile interface {
 }
 
 // StagedUpload represents an in-progress atomic file upload staged inside the storage root.
-// Close discards the staged file unless Commit has succeeded.
+// Close discards the staged file unless Commit has renamed it into place.
 type StagedUpload interface {
 	io.Writer
-	// Commit fsyncs the staged file, atomically renames it into place, and fsyncs the parent directory.
-	// It returns the committed resource's FileInfo and whether a file previously existed at target.
+	// SetDeadProps stages an explicit dead-property set for the new inode, overriding the
+	// default preservation of the replaced target's properties (used by COPY).
+	SetDeadProps(props map[xml.Name]DeadProp) error
+	// Sync applies dead properties to the staged inode, then fsyncs and closes the staged file.
+	// It is idempotent and must not be called while holding an account commit lock.
+	Sync(ctx context.Context) error
+	// Commit calls Sync if needed, atomically renames the staged file into place, and fsyncs the
+	// parent directory. It returns the committed resource's FileInfo and whether a file previously
+	// existed at target. info is non-nil if and only if the rename took effect, even when err is
+	// non-nil (a failed parent fsync after the rename).
 	Commit(ctx context.Context) (info *FileInfo, existed bool, err error)
 	// Close releases resources and discards any uncommitted staged file. Safe to call multiple times.
 	Close() error
@@ -76,6 +89,16 @@ type DeadProp struct {
 type DeadPropPatch struct {
 	Remove bool
 	Prop   DeadProp
+}
+
+// FileUnlinker is invoked by RemoveAllAccounted for every non-directory entry removed. It must
+// call unlink exactly once and return its error; unlink reports the removed regular file's size.
+type FileUnlinker func(unlink func() (size int64, err error)) error
+
+// AccountedRemover is implemented by UserFS backends that can report each file's size as it is
+// unlinked, so quota accounting credits exactly the bytes removed even when removal fails partway.
+type AccountedRemover interface {
+	RemoveAllAccounted(ctx context.Context, name string, perFile FileUnlinker) error
 }
 
 // UserFS is the confined per-root storage backend interface for a single user home or shared space.

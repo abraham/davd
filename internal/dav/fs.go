@@ -11,6 +11,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/abraham/davd/internal/dav/webdav"
@@ -115,8 +116,7 @@ func (c *CompositeFS) ReserveQuota(ctx context.Context, name string, expectedSiz
 
 type noopQuotaReservation struct{}
 
-func (noopQuotaReservation) Settle(int64) {}
-func (noopQuotaReservation) Release()     {}
+func (noopQuotaReservation) Release() {}
 
 type scopeRelation int
 
@@ -565,10 +565,17 @@ func mapStorageErr(err error) error {
 	if err == nil {
 		return nil
 	}
+	storage.ObserveError(err)
 	switch {
 	case errors.Is(err, storage.ErrDeadPropsTooLarge),
-		errors.Is(err, storage.ErrQuotaExceeded):
+		errors.Is(err, storage.ErrQuotaExceeded),
+		errors.Is(err, syscall.ENOSPC),
+		errors.Is(err, syscall.EDQUOT):
 		return fmtErrWrap(webdav.ErrInsufficientStorage, err)
+	case errors.Is(err, syscall.ENAMETOOLONG):
+		return fmtErrWrap(webdav.ErrBadRequest, err)
+	case errors.Is(err, syscall.EROFS), errors.Is(err, syscall.EIO):
+		return fmtErrWrap(webdav.ErrStorageFailure, err)
 	case errors.Is(err, storage.ErrIsDir):
 		return fmtErrWrap(webdav.ErrMethodNotAllowed, err)
 	case errors.Is(err, storage.ErrSymlink),
@@ -594,6 +601,15 @@ func (s *stagedWriterAdapter) Write(p []byte) (int, error) {
 		return n, mapStorageErr(err)
 	}
 	return n, nil
+}
+
+// SetDeadProps stages the given WebDAV properties on the new inode (webdav.DeadPropsStager).
+func (s *stagedWriterAdapter) SetDeadProps(props map[xml.Name]webdav.Property) error {
+	converted := make(map[xml.Name]storage.DeadProp, len(props))
+	for k, v := range props {
+		converted[k] = storage.DeadProp{XMLName: v.XMLName, Lang: v.Lang, InnerXML: v.InnerXML}
+	}
+	return mapStorageErr(s.StagedUpload.SetDeadProps(converted))
 }
 
 func (s *stagedWriterAdapter) Commit(ctx context.Context) (os.FileInfo, bool, error) {

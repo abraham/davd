@@ -14,6 +14,7 @@ import (
 
 	"github.com/abraham/davd/internal/audit"
 	"github.com/abraham/davd/internal/auth"
+	"github.com/abraham/davd/internal/buildinfo"
 	"github.com/abraham/davd/internal/config"
 	"github.com/abraham/davd/internal/storage"
 	"github.com/abraham/davd/internal/store"
@@ -392,8 +393,25 @@ func runAdminReconcile(ctx context.Context, defaultCfg string, args []string, st
 	}
 	defer closeAdminStore(db, stderr, &code)
 
+	// A running server keeps its own counters and would overwrite these results at its next
+	// flush, so reconciliation is offline-only (STORAGE.md §7.5).
+	lock, err := storage.AcquireDataDirLock(cfg.DataDir, "admin reconcile", buildinfo.Version)
+	if err != nil {
+		fmt.Fprintf(stderr, "admin reconcile: %v (stop the server first; it reconciles at startup)\n", err)
+		return 1
+	}
+	defer func() {
+		if err := lock.Release(); err != nil {
+			fmt.Fprintf(stderr, "admin reconcile: release data dir lock: %v\n", err)
+		}
+	}()
+
 	localStore := storage.NewLocalStore(cfg.DataDir)
 	quotaMgr := storage.NewQuotaManager(cfg.DataDir, db)
+	if err := preloadQuotaAccounts(ctx, db, cfg.Shares, quotaMgr); err != nil {
+		fmt.Fprintf(stderr, "admin reconcile: %v\n", err)
+		return 1
+	}
 	auditLog := newLogger(stderr)
 
 	report, err := storage.Reconcile(ctx, localStore, quotaMgr, db.FlushCounters, auditLog)
@@ -406,14 +424,33 @@ func runAdminReconcile(ctx context.Context, defaultCfg string, args []string, st
 		"users_scanned", report.UsersScanned,
 		"shares_scanned", report.SharesScanned,
 		"total_bytes", report.TotalBytes,
-		"non_nfc_count", len(report.NonNFCPaths),
+		"non_nfc_count", report.NonNFCCount,
 	)
 	fmt.Fprintf(stdout, "reconciled %d users and %d shares (%d total bytes, %d non-NFC paths)\n",
-		report.UsersScanned, report.SharesScanned, report.TotalBytes, len(report.NonNFCPaths))
+		report.UsersScanned, report.SharesScanned, report.TotalBytes, report.NonNFCCount)
 	for _, p := range report.NonNFCPaths {
 		fmt.Fprintf(stdout, "non-NFC: %s\n", p)
 	}
+	if omitted := report.NonNFCCount - len(report.NonNFCPaths); omitted > 0 {
+		fmt.Fprintf(stdout, "non-NFC: ... and %d more\n", omitted)
+	}
 	return 0
+}
+
+// preloadQuotaAccounts registers every known user and configured share with quotaMgr so
+// reconciliation can zero accounts whose storage root no longer exists.
+func preloadQuotaAccounts(ctx context.Context, db store.Store, shares []config.ShareConfig, quotaMgr *storage.QuotaManager) error {
+	users, err := db.ListUsers(ctx)
+	if err != nil {
+		return fmt.Errorf("list users: %w", err)
+	}
+	for _, u := range users {
+		quotaMgr.ConfigureAccount("user:"+u.ID, 0, nil)
+	}
+	for _, sh := range shares {
+		quotaMgr.ConfigureAccount("share:"+sh.Name, 0, nil)
+	}
+	return nil
 }
 
 func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdout, stderr io.Writer) int {

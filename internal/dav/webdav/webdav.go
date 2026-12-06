@@ -531,10 +531,6 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 			}
 			return mapFSError(commitErr, http.StatusInternalServerError), commitErr
 		}
-		if quotaRes != nil {
-			quotaRes.Settle(written)
-			quotaRes = nil
-		}
 
 		etag, err := findETag(ctx, h.FileSystem, h.LockSystem, reqPath, wrapFileInfo(h.FileSystem, fi))
 		if err != nil {
@@ -561,7 +557,7 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 		}
 		return mapFSError(err, http.StatusNotFound), err
 	}
-	written, copyErr := io.CopyBuffer(f, r.Body, *bufPtr)
+	_, copyErr := io.CopyBuffer(f, r.Body, *bufPtr)
 	fi, statErr := f.Stat()
 	closeErr := f.Close()
 	if copyErr != nil {
@@ -572,10 +568,6 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 	}
 	if closeErr != nil {
 		return mapFSError(closeErr, http.StatusInternalServerError), closeErr
-	}
-	if quotaRes != nil {
-		quotaRes.Settle(written)
-		quotaRes = nil
 	}
 	etag, err := findETag(ctx, h.FileSystem, h.LockSystem, reqPath, wrapFileInfo(h.FileSystem, fi))
 	if err != nil {

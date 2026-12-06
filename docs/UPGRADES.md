@@ -19,7 +19,7 @@ This document specifies how `davd` servers are versioned, upgraded, migrated, ba
 | **Non-mutating `davd admin`** | Admin commands never apply schema migrations implicitly; `backup` works regardless of schema version | Implemented |
 | **Online metadata backup** | `davd admin backup <dest-dir>` (`VACUUM INTO` snapshot of `davd.db` + `davd.key` + `davd.format`) | Implemented |
 | **Offline backup restore** | `davd admin restore <backup-dir>` (integrity check, WAL cleanup, atomic replace) | Implemented |
-| **Quota & NFC reconciliation** | Startup + daily `storage.Reconcile`, plus on-demand `davd admin reconcile` | Implemented |
+| **Quota & NFC reconciliation** | Startup + daily `storage.Reconcile`, plus offline `davd admin reconcile` (server stopped) | Implemented |
 | **Build & schema version CLI** | `davd version` reporting release version, commit, schema target, and storage format | Implemented |
 | **Storage format version marker** | `<data_dir>/davd.format` tracking on-disk layout and xattr schema (`version: 1`) | Implemented |
 
@@ -191,8 +191,8 @@ To enforce Invariant 1 (single-instance topology), `davd` uses an OS-enforced ad
 - After acquiring the lock, the holder truncates and writes diagnostic metadata (`pid`, `command`, `version`, `started_at`) to `davd.lock` for troubleshooting.
 - Held until the process finishes `db.Close()` and exits. Because `flock(2)` locks are tied to open file descriptions in the kernel, a `SIGKILL` or crash releases the lock automatically without leaving a stale lock file that blocks restart.
 - **Lock acquisition matrix**:
-  - **MUST acquire `LOCK_EX | LOCK_NB`**: `davd` (server), `davd admin migrate up`, `davd admin restore`.
-  - **MUST NOT acquire `davd.lock`**: `davd healthcheck`, `davd version`, `davd admin migrate status`, `davd admin backup`, `davd admin users|tokens|quota|reconcile`, `davd admin rotate-key`. (Online admin writes coordinate safely with a running server via SQLite WAL + `busy_timeout(5000)` + `auth_epoch` triggers.)
+  - **MUST acquire `LOCK_EX | LOCK_NB`**: `davd` (server), `davd admin migrate up`, `davd admin restore`, `davd admin reconcile` (a running server keeps its own usage counters and would overwrite the CLI's results at its next flush; see [STORAGE.md](./STORAGE.md) §7.5).
+  - **MUST NOT acquire `davd.lock`**: `davd healthcheck`, `davd version`, `davd admin migrate status`, `davd admin backup`, `davd admin users|tokens|quota`, `davd admin rotate-key`. (Online admin writes coordinate safely with a running server via SQLite WAL + `busy_timeout(5000)` + `auth_epoch` and `quota_epoch` triggers.)
 - **Deployment note**: `data_dir` MUST be a local POSIX filesystem where `flock(2)` works reliably (consistent with the existing local POSIX + `user.*` xattr requirement). In orchestrators such as Kubernetes, workloads MUST use `strategy.type: Recreate` (or a single-replica `StatefulSet`), never `RollingUpdate` with `maxSurge > 0`.
 
 ### 5.2 Graceful Shutdown & Upgrade Sequence
@@ -420,7 +420,7 @@ Because schema migrations are forward-only, starting the previous binary against
      ```
 3. Restore the previous `config.yaml` and previous `davd` binary / container image.
 4. Start the previous `davd` release and verify `/healthz` and `/readyz`.
-5. If files were uploaded or deleted between the upgrade and rollback, run `davd admin reconcile` (or let startup reconciliation complete) to resync `used_bytes` with disk.
+5. If files were uploaded or deleted between the upgrade and rollback, run `davd admin reconcile` while the server is stopped (or let startup reconciliation complete) to resync `used_bytes` with disk.
 
 > **Security & data caveat on DB rollback**: Any user provisioning, newly minted App Passwords/OAuth grants, or token/user revocations performed *after* the pre-upgrade backup are lost when restoring the snapshot. In particular, if a token was revoked or a user disabled after the upgrade, that revocation is reverted by the rollback — operators MUST immediately re-apply any security revocations (or run `davd admin rotate-key` if credential compromise is suspected).
 

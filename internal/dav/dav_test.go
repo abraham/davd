@@ -1658,3 +1658,50 @@ func TestVaultRootsCannotBeDeletedOrReplacedOverWebDAV(t *testing.T) {
 		}
 	}
 }
+
+func TestOverwriteDeadPropsSemanticsAndLongNames(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupDAVEnv(t)
+	patch := func(target, inner string) {
+		t.Helper()
+		body := `<?xml version="1.0" encoding="utf-8"?>
+<D:propertyupdate xmlns:D="DAV:" xmlns:Z="http://example.com/ns/"><D:set><D:prop>` + inner + `</D:prop></D:set></D:propertyupdate>`
+		if rec := doReq(h, "PROPPATCH", target, strings.NewReader(body), nil); rec.Code != http.StatusMultiStatus {
+			t.Fatalf("PROPPATCH %s = %d: %s", target, rec.Code, rec.Body.String())
+		}
+	}
+	allprops := func(target string) string {
+		t.Helper()
+		rec := doReq(h, "PROPFIND", target, strings.NewReader(`<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>`), map[string]string{"Depth": "0"})
+		if rec.Code != http.StatusMultiStatus {
+			t.Fatalf("PROPFIND %s = %d", target, rec.Code)
+		}
+		return rec.Body.String()
+	}
+
+	doReq(h, http.MethodPut, "/dav/home/src.txt", strings.NewReader("src"), nil)
+	patch("/dav/home/src.txt", `<Z:color>red</Z:color>`)
+	doReq(h, http.MethodPut, "/dav/home/dst.txt", strings.NewReader("dst"), nil)
+	patch("/dav/home/dst.txt", `<Z:color>blue</Z:color><Z:shape>square</Z:shape>`)
+
+	// COPY over an existing file replaces content and dead properties together.
+	rec := doReq(h, "COPY", "/dav/home/src.txt", nil, map[string]string{"Destination": "https://dav.example.com/dav/home/dst.txt"})
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("COPY = %d, want 204: %s", rec.Code, rec.Body.String())
+	}
+	if body := allprops("/dav/home/dst.txt"); !strings.Contains(body, ">red<") || strings.Contains(body, "blue") || strings.Contains(body, "square") {
+		t.Errorf("COPY destination props should equal the source's: %s", body)
+	}
+
+	// PUT over an existing file keeps its dead properties (RFC 4918 §9.7.1).
+	if rec := doReq(h, http.MethodPut, "/dav/home/dst.txt", strings.NewReader("new"), nil); rec.Code != http.StatusNoContent {
+		t.Fatalf("overwrite PUT = %d", rec.Code)
+	}
+	if body := allprops("/dav/home/dst.txt"); !strings.Contains(body, ">red<") {
+		t.Errorf("PUT overwrite dropped dead properties: %s", body)
+	}
+
+	if rec := doReq(h, http.MethodPut, "/dav/home/"+strings.Repeat("n", 300), strings.NewReader("x"), nil); rec.Code != http.StatusBadRequest {
+		t.Errorf("PUT with a name longer than NAME_MAX = %d, want 400", rec.Code)
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"go.uber.org/goleak"
+	"golang.org/x/sys/unix"
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/abraham/davd/internal/storage"
@@ -765,5 +766,203 @@ func TestStagedCommitRespectsCanceledContext(t *testing.T) {
 	}
 	if _, err := lfs.Stat(t.Context(), "/canceled.txt"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected target file not to exist after canceled Commit, got err=%v", err)
+	}
+}
+
+func TestIntermediateSymlinksRefusedForEveryOperation(t *testing.T) {
+	t.Parallel()
+	lfs, rootDir := openTestFS(t)
+	ctx := t.Context()
+	if err := lfs.Mkdir(ctx, "/real"); err != nil {
+		t.Fatalf("Mkdir: %v", err)
+	}
+	commitFile(t, lfs, "/real/f.txt", []byte("keep"))
+	if err := os.Symlink("real", filepath.Join(rootDir, "link")); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	ops := map[string]func() error{
+		"Stat":     func() error { _, err := lfs.Stat(ctx, "/link/f.txt"); return err },
+		"OpenRead": func() error { _, err := lfs.OpenRead(ctx, "/link/f.txt"); return err },
+		"StageWrite": func() error {
+			u, err := lfs.StageWrite(ctx, "/link/new.txt")
+			if u != nil {
+				_ = u.Close()
+			}
+			return err
+		},
+		"Mkdir":        func() error { return lfs.Mkdir(ctx, "/link/sub") },
+		"RemoveAll":    func() error { return lfs.RemoveAll(ctx, "/link/f.txt") },
+		"RenameSource": func() error { return lfs.Rename(ctx, "/link/f.txt", "/moved.txt") },
+		"RenameTarget": func() error { return lfs.Rename(ctx, "/real/f.txt", "/link/moved.txt") },
+		"DeadProps":    func() error { _, err := lfs.DeadProps(ctx, "/link/f.txt"); return err },
+		"PatchDeadProps": func() error {
+			return lfs.PatchDeadProps(ctx, "/link/f.txt", []storage.DeadPropPatch{{Prop: storage.DeadProp{XMLName: xml.Name{Space: "urn:x", Local: "p"}}}})
+		},
+	}
+	for name, op := range ops {
+		if err := op(); !errors.Is(err, storage.ErrSymlink) {
+			t.Errorf("%s through intermediate symlink = %v, want ErrSymlink", name, err)
+		}
+	}
+	if got := readAllFile(t, lfs, "/real/f.txt"); string(got) != "keep" {
+		t.Errorf("target modified through symlink: %q", got)
+	}
+	if _, err := os.Lstat(filepath.Join(rootDir, "real", "sub")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("Mkdir through symlink created real/sub: %v", err)
+	}
+}
+
+func TestSpecialFilesRefusedWithoutBlockingAndHidden(t *testing.T) {
+	t.Parallel()
+	lfs, rootDir := openTestFS(t)
+	ctx := t.Context()
+	commitFile(t, lfs, "/visible.txt", []byte("x"))
+	if err := unix.Mkfifo(filepath.Join(rootDir, "pipe"), 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+
+	// Opening a FIFO without O_NONBLOCK blocks until a writer appears, so bound the wait.
+	done := make(chan error, 1)
+	go func() {
+		rf, err := lfs.OpenRead(ctx, "/pipe")
+		if rf != nil {
+			_ = rf.Close()
+		}
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if !errors.Is(err, os.ErrPermission) {
+			t.Errorf("OpenRead(fifo) = %v, want os.ErrPermission", err)
+		}
+	case <-time.After(5 * time.Second):
+		// Unblock the stuck open so the goroutine can exit before goleak runs.
+		if w, err := os.OpenFile(filepath.Join(rootDir, "pipe"), os.O_WRONLY, 0); err == nil {
+			_ = w.Close()
+		}
+		<-done
+		t.Fatal("OpenRead(fifo) blocked")
+	}
+
+	if _, err := lfs.Stat(ctx, "/pipe"); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("Stat(fifo) = %v, want os.ErrPermission", err)
+	}
+	if u, err := lfs.StageWrite(ctx, "/pipe"); !errors.Is(err, os.ErrPermission) {
+		if u != nil {
+			_ = u.Close()
+		}
+		t.Errorf("StageWrite(fifo) = %v, want os.ErrPermission", err)
+	}
+
+	dir, err := lfs.OpenRead(ctx, "/")
+	if err != nil {
+		t.Fatalf("OpenRead root: %v", err)
+	}
+	defer dir.Close()
+	entries, err := dir.ReadDir(-1)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if !slices.Equal(names, []string{"visible.txt"}) {
+		t.Errorf("listing = %v, want only visible.txt (FIFO hidden)", names)
+	}
+}
+
+func TestOverwriteDeadPropsPreservedOrReplaced(t *testing.T) {
+	t.Parallel()
+	lfs, _ := openTestFS(t)
+	ctx := t.Context()
+	prop := storage.DeadProp{XMLName: xml.Name{Space: "urn:x", Local: "color"}, InnerXML: []byte("blue")}
+
+	commitFile(t, lfs, "/doc.txt", []byte("v1"))
+	if err := lfs.PatchDeadProps(ctx, "/doc.txt", []storage.DeadPropPatch{{Prop: prop}}); err != nil {
+		t.Fatalf("PatchDeadProps: %v", err)
+	}
+
+	// RFC 4918 §9.7.1: a PUT over an existing resource leaves its dead properties unaffected.
+	commitFile(t, lfs, "/doc.txt", []byte("v2"))
+	props, err := lfs.DeadProps(ctx, "/doc.txt")
+	if err != nil {
+		t.Fatalf("DeadProps: %v", err)
+	}
+	if got := props[prop.XMLName]; string(got.InnerXML) != "blue" {
+		t.Errorf("dead property after overwrite = %q, want preserved \"blue\"", got.InnerXML)
+	}
+
+	// An explicit property set (COPY) replaces the destination's properties.
+	u, err := lfs.StageWrite(ctx, "/doc.txt")
+	if err != nil {
+		t.Fatalf("StageWrite: %v", err)
+	}
+	defer u.Close()
+	if err := u.SetDeadProps(nil); err != nil {
+		t.Fatalf("SetDeadProps: %v", err)
+	}
+	if _, _, err := u.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	props, err = lfs.DeadProps(ctx, "/doc.txt")
+	if err != nil {
+		t.Fatalf("DeadProps: %v", err)
+	}
+	if len(props) != 0 {
+		t.Errorf("dead properties after explicit empty set = %v, want none", props)
+	}
+}
+
+func TestCorruptDeadPropsTreatedAsEmptyAndReplaced(t *testing.T) {
+	t.Parallel()
+	lfs, rootDir := openTestFS(t)
+	ctx := t.Context()
+	commitFile(t, lfs, "/doc.txt", []byte("x"))
+	if err := unix.Setxattr(filepath.Join(rootDir, "doc.txt"), storage.DeadPropXattrName, []byte("{not json"), 0); err != nil {
+		t.Fatalf("Setxattr: %v", err)
+	}
+
+	props, err := lfs.DeadProps(ctx, "/doc.txt")
+	if err != nil || len(props) != 0 {
+		t.Fatalf("DeadProps on corrupt xattr = (%v, %v), want (empty, nil)", props, err)
+	}
+	prop := storage.DeadProp{XMLName: xml.Name{Space: "urn:x", Local: "p"}, InnerXML: []byte("v")}
+	if err := lfs.PatchDeadProps(ctx, "/doc.txt", []storage.DeadPropPatch{{Prop: prop}}); err != nil {
+		t.Fatalf("PatchDeadProps over corrupt xattr: %v", err)
+	}
+	props, err = lfs.DeadProps(ctx, "/doc.txt")
+	if err != nil || string(props[prop.XMLName].InnerXML) != "v" {
+		t.Errorf("DeadProps after replacing corrupt xattr = (%v, %v)", props, err)
+	}
+}
+
+func TestInitRemovesStaleXattrProbes(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	stale := filepath.Join(dataDir, ".davd-xattr-probe-123")
+	if err := os.WriteFile(stale, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := storage.NewLocalStore(dataDir).Init(); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if _, err := os.Lstat(stale); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("stale xattr probe survived Init: %v", err)
+	}
+}
+
+func TestStorageIOErrorsFailHealthCheck(t *testing.T) {
+	if err := storage.HealthCheck(t.Context()); err != nil {
+		t.Fatalf("HealthCheck before failure = %v, want nil", err)
+	}
+	storage.ObserveError(&os.PathError{Op: "write", Path: "x", Err: unix.ENOENT})
+	if err := storage.HealthCheck(t.Context()); err != nil {
+		t.Fatalf("HealthCheck after benign error = %v, want nil", err)
+	}
+	storage.ObserveError(&os.PathError{Op: "write", Path: "x", Err: unix.EIO})
+	if err := storage.HealthCheck(t.Context()); err == nil {
+		t.Fatal("HealthCheck after EIO = nil, want failure")
 	}
 }

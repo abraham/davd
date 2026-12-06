@@ -38,6 +38,7 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 	})
 
 	quotaMgr := storage.NewQuotaManager(cfg.DataDir, db)
+	quotaMgr.SetDefaultUserLimit(cfg.DefaultQuota)
 	users, err := db.ListUsers(ctx)
 	if err != nil {
 		return serverRuntime{}, fmt.Errorf("preload user quotas: %w", err)
@@ -132,6 +133,7 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 
 	opts := []server.Option{
 		server.WithReadyCheck("data_dir", server.DirWritableCheck(cfg.DataDir)),
+		server.WithReadyCheck("storage", storage.HealthCheck),
 		server.WithReadyCheck("sqlite", db.Ping),
 		server.WithReadyCheck("oidc", oidcSvc.ReadyCheck),
 		server.WithIPRateLimit(server.DefaultIPRateLimit, server.DefaultIPRateLimitWindow),
@@ -154,6 +156,7 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 		func(ctx context.Context) {
 			auth.RunOAuthJanitor(ctx, db, time.Now, logger)
 		},
+		storage.NewQuotaLimitWatcher(db, quotaMgr, cfg.DefaultQuota, logger).Run,
 		func(ctx context.Context) {
 			storage.RunReconciler(ctx, localStore, quotaMgr, db.FlushCounters, logger)
 		},

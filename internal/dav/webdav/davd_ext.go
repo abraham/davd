@@ -45,6 +45,10 @@ var (
 	ErrCrossMount = errors.New("webdav: cross-mount rename")
 	// ErrMethodNotAllowed maps to HTTP 405 Method Not Allowed.
 	ErrMethodNotAllowed = errors.New("webdav: method not allowed")
+	// ErrBadRequest maps to HTTP 400 Bad Request (e.g. a name longer than the filesystem allows).
+	ErrBadRequest = errors.New("webdav: bad request")
+	// ErrStorageFailure maps to HTTP 500 Internal Server Error for failing or read-only storage.
+	ErrStorageFailure = errors.New("webdav: storage failure")
 )
 
 // FileInfoWrapper allows a FileSystem to attach ETager/ContentTyper wrappers to
@@ -60,6 +64,12 @@ type StagedWriter interface {
 	Commit(ctx context.Context) (fi os.FileInfo, existed bool, err error)
 	Close() error
 	Size() int64
+}
+
+// DeadPropsStager is optionally implemented by a StagedWriter that can apply an explicit
+// dead-property set to the staged resource so COPY replaces content and properties atomically.
+type DeadPropsStager interface {
+	SetDeadProps(props map[xml.Name]Property) error
 }
 
 // StagedFileSystem supports atomic committed PUT/COPY writes.
@@ -87,9 +97,9 @@ func removeCreatedTree(ctx context.Context, fs FileSystem, name string) error {
 	return fs.RemoveAll(ctx, name)
 }
 
-// QuotaReservation is acquired before streaming an upload and settled or released afterward.
+// QuotaReservation is acquired before streaming an upload. The FileSystem settles it when the
+// upload commits; handlers only Release it (a no-op after settlement) and never settle it.
 type QuotaReservation interface {
-	Settle(actualDelta int64)
 	Release()
 }
 
@@ -212,6 +222,10 @@ func mapFSError(err error, fallback int) int {
 		return http.StatusRequestEntityTooLarge
 	case errors.Is(err, ErrInsufficientStorage):
 		return StatusInsufficientStorage
+	case errors.Is(err, ErrBadRequest):
+		return http.StatusBadRequest
+	case errors.Is(err, ErrStorageFailure):
+		return http.StatusInternalServerError
 	case errors.Is(err, ErrMethodNotAllowed):
 		return http.StatusMethodNotAllowed
 	case errors.Is(err, ErrForbidden), errors.Is(err, os.ErrPermission):

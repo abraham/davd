@@ -2,12 +2,16 @@ package storage_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -310,5 +314,485 @@ func TestQuotaAvailableHonorsLimitAndDiskFloor(t *testing.T) {
 	}))
 	if got := unknown.Available("user:bob"); got != -1 {
 		t.Errorf("Available with no limit and no disk info = %d, want -1", got)
+	}
+}
+
+func newQuotaTestFS(t *testing.T, opts ...storage.QuotaOption) (*storage.LocalFS, *storage.QuotaManager, string) {
+	t.Helper()
+	rootDir := t.TempDir()
+	lfs, err := storage.OpenLocalFS(rootDir)
+	if err != nil {
+		t.Fatalf("OpenLocalFS: %v", err)
+	}
+	t.Cleanup(func() { _ = lfs.Close() })
+	return lfs, storage.NewQuotaManager(rootDir, nil, opts...), rootDir
+}
+
+func TestQuotaChunkedGrowthStepsAndExactFallback(t *testing.T) {
+	t.Parallel()
+	var statfsCalls atomic.Int64
+	lfs, qm, _ := newQuotaTestFS(t, storage.WithDiskSpaceFunc(func(string) (uint64, uint64, error) {
+		statfsCalls.Add(1)
+		return 1 << 40, 1 << 41, nil
+	}))
+	ctx := t.Context()
+
+	qfs := storage.NewQuotaFS(lfs, qm, "user:big")
+	u, err := qfs.StageWrite(ctx, "/big.bin")
+	if err != nil {
+		t.Fatalf("StageWrite: %v", err)
+	}
+	chunk := make([]byte, 64<<10)
+	const total = 20 << 20
+	statfsCalls.Store(0)
+	for written := 0; written < total; written += len(chunk) {
+		if _, err := u.Write(chunk); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	// One growth per 8 MiB step, not one per 64 KiB chunk.
+	if got := statfsCalls.Load(); got > total/storage.QuotaGrowStep+1 {
+		t.Errorf("statfs calls for %d chunked bytes = %d, want <= %d", total, got, total/storage.QuotaGrowStep+1)
+	}
+	if _, _, err := u.Commit(ctx); err != nil {
+		t.Fatalf("Commit: %v", err)
+	}
+	_ = u.Close()
+	if got := qm.Used("user:big"); got != total {
+		t.Errorf("Used = %d, want %d", got, total)
+	}
+
+	// A full step would exceed a tiny quota, but the exact deficit fits and must succeed.
+	qm.ConfigureAccount("user:small", 100, nil)
+	small := storage.NewQuotaFS(lfs, qm, "user:small")
+	u2, err := small.StageWrite(ctx, "/small.bin")
+	if err != nil {
+		t.Fatalf("StageWrite small: %v", err)
+	}
+	defer u2.Close()
+	if _, err := u2.Write(bytes.Repeat([]byte("s"), 60)); err != nil {
+		t.Fatalf("Write within quota after step fallback: %v", err)
+	}
+}
+
+func TestDiskFloorCountsPendingReservationsAcrossAccounts(t *testing.T) {
+	t.Parallel()
+	// 2,000 free of 10,000 total: 1,900 bytes above the 1% floor.
+	_, qm, _ := newQuotaTestFS(t, storage.WithDiskSpaceFunc(func(string) (uint64, uint64, error) {
+		return 2_000, 10_000, nil
+	}))
+
+	resA, err := qm.Reserve("user:a", 1_000)
+	if err != nil {
+		t.Fatalf("Reserve a: %v", err)
+	}
+	if _, err := qm.Reserve("user:b", 1_000); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Fatalf("Reserve b while a is pending = %v, want ErrQuotaExceeded", err)
+	}
+	if got := qm.Available("user:b"); got != 900 {
+		t.Errorf("Available(b) with a pending = %d, want 900", got)
+	}
+	resA.Release()
+	if got := qm.Pending(); got != 0 {
+		t.Errorf("Pending after release = %d, want 0", got)
+	}
+	resB, err := qm.Reserve("user:b", 1_000)
+	if err != nil {
+		t.Fatalf("Reserve b after a released: %v", err)
+	}
+	resB.Release()
+}
+
+func TestInodeFloorRejectsEntryCreation(t *testing.T) {
+	t.Parallel()
+	var free atomic.Uint64
+	free.Store(5)
+	lfs, qm, _ := newQuotaTestFS(t, storage.WithInodeFunc(func(string) (uint64, uint64, error) {
+		return free.Load(), 1_000, nil
+	}))
+	ctx := t.Context()
+	qfs := storage.NewQuotaFS(lfs, qm, "user:a")
+
+	if u, err := qfs.StageWrite(ctx, "/f.txt"); !errors.Is(err, storage.ErrQuotaExceeded) {
+		if u != nil {
+			_ = u.Close()
+		}
+		t.Errorf("StageWrite below inode floor = %v, want ErrQuotaExceeded", err)
+	}
+	if err := qfs.Mkdir(ctx, "/d"); !errors.Is(err, storage.ErrQuotaExceeded) {
+		t.Errorf("Mkdir below inode floor = %v, want ErrQuotaExceeded", err)
+	}
+
+	free.Store(500)
+	if err := qfs.Mkdir(ctx, "/d"); err != nil {
+		t.Errorf("Mkdir above inode floor: %v", err)
+	}
+}
+
+func TestQuotaRemoveAllCreditsExactlyOnPartialFailure(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	lfs, qm, rootDir := newQuotaTestFS(t)
+	ctx := t.Context()
+	qfs := storage.NewQuotaFS(lfs, qm, "user:a")
+
+	for _, d := range []string{"/tree", "/tree/locked"} {
+		if err := qfs.Mkdir(ctx, d); err != nil {
+			t.Fatalf("Mkdir %s: %v", d, err)
+		}
+	}
+	for name, size := range map[string]int{"/tree/a.bin": 10, "/tree/b.bin": 20, "/tree/locked/c.bin": 40} {
+		u, err := qfs.StageWrite(ctx, name)
+		if err != nil {
+			t.Fatalf("StageWrite %s: %v", name, err)
+		}
+		_, _ = u.Write(bytes.Repeat([]byte("x"), size))
+		if _, _, err := u.Commit(ctx); err != nil {
+			t.Fatalf("Commit %s: %v", name, err)
+		}
+		_ = u.Close()
+	}
+	lockedDir := filepath.Join(rootDir, "tree", "locked")
+	if err := os.Chmod(lockedDir, 0o500); err != nil {
+		t.Fatalf("Chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o700) })
+
+	if err := qfs.RemoveAll(ctx, "/tree"); err == nil {
+		t.Fatal("RemoveAll with an undeletable member = nil, want error")
+	}
+	var remaining int64
+	_ = filepath.WalkDir(rootDir, func(_ string, d os.DirEntry, _ error) error {
+		if d != nil && d.Type().IsRegular() {
+			fi, _ := d.Info()
+			remaining += fi.Size()
+		}
+		return nil
+	})
+	if got := qm.Used("user:a"); got != remaining {
+		t.Errorf("Used after partial RemoveAll = %d, want %d bytes still on disk", got, remaining)
+	}
+}
+
+// postRenameFailFS simulates a parent-directory fsync failure after a successful rename.
+type postRenameFailFS struct {
+	*storage.LocalFS
+}
+
+type postRenameFailUpload struct {
+	storage.StagedUpload
+}
+
+func (f postRenameFailFS) StageWrite(ctx context.Context, name string) (storage.StagedUpload, error) {
+	u, err := f.LocalFS.StageWrite(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	return postRenameFailUpload{u}, nil
+}
+
+func (u postRenameFailUpload) Commit(ctx context.Context) (*storage.FileInfo, bool, error) {
+	fi, existed, err := u.StagedUpload.Commit(ctx)
+	if err != nil {
+		return fi, existed, err
+	}
+	return fi, existed, errors.New("fsync parent directory: input/output error")
+}
+
+func TestQuotaSettlesVisibleBytesWhenCommitFailsAfterRename(t *testing.T) {
+	t.Parallel()
+	lfs, qm, _ := newQuotaTestFS(t)
+	ctx := t.Context()
+	qfs := storage.NewQuotaFS(postRenameFailFS{lfs}, qm, "user:a")
+
+	u, err := qfs.StageWrite(ctx, "/f.bin")
+	if err != nil {
+		t.Fatalf("StageWrite: %v", err)
+	}
+	defer u.Close()
+	_, _ = u.Write(bytes.Repeat([]byte("x"), 30))
+	if _, _, err := u.Commit(ctx); err == nil {
+		t.Fatal("Commit = nil, want the post-rename failure")
+	}
+	if got := qm.Used("user:a"); got != 30 {
+		t.Errorf("Used after post-rename failure = %d, want 30 visible bytes", got)
+	}
+}
+
+func TestReconcileRetriesScansRacedByCommits(t *testing.T) {
+	t.Parallel()
+	lfs, qm, rootDir := newQuotaTestFS(t)
+	ctx := t.Context()
+	qfs := storage.NewQuotaFS(lfs, qm, "user:a")
+
+	put := func(name string) {
+		t.Helper()
+		u, err := qfs.StageWrite(ctx, name)
+		if err != nil {
+			t.Fatalf("StageWrite: %v", err)
+		}
+		defer u.Close()
+		_, _ = u.Write(bytes.Repeat([]byte("x"), 10))
+		if _, _, err := u.Commit(ctx); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+	}
+	diskBytes := func() int64 {
+		var total int64
+		entries, _ := os.ReadDir(rootDir)
+		for _, e := range entries {
+			if e.Type().IsRegular() {
+				fi, _ := e.Info()
+				total += fi.Size()
+			}
+		}
+		return total
+	}
+
+	// Each optimistic scan is raced by a commit, so its total is stale by the time it would
+	// be applied; the final scan holds the commit lock and must be exact.
+	scans := 0
+	got, err := qm.ReconcileAccountForTest("user:a", func() (int64, error) {
+		scans++
+		total := diskBytes()
+		if scans <= 3 {
+			put(fmt.Sprintf("/f%d.bin", scans))
+		}
+		return total, nil
+	})
+	if err != nil {
+		t.Fatalf("reconcileAccount: %v", err)
+	}
+	if scans != 4 {
+		t.Errorf("scans = %d, want 3 raced optimistic scans + 1 locked scan", scans)
+	}
+	if want := diskBytes(); got != want || qm.Used("user:a") != want {
+		t.Errorf("reconciled = %d, Used = %d, want %d on disk", got, qm.Used("user:a"), want)
+	}
+}
+
+func TestReconcileZeroesMissingRootsAndCapsNonNFC(t *testing.T) {
+	t.Parallel()
+	dataDir := t.TempDir()
+	localStore := storage.NewLocalStore(dataDir)
+	if _, err := localStore.Init(); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	qm := storage.NewQuotaManager(dataDir, nil)
+	stale := int64(500)
+	qm.ConfigureAccount("user:ghost", 0, &stale)
+
+	teamDir := filepath.Join(dataDir, "shares", "team")
+	if err := os.MkdirAll(teamDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	const nonNFC = storage.MaxReportedNonNFC + 5
+	for i := range nonNFC {
+		_ = os.WriteFile(filepath.Join(teamDir, norm.NFD.String(fmt.Sprintf("cafe\u0301-%d", i))), nil, 0o600)
+	}
+
+	report, err := storage.Reconcile(t.Context(), localStore, qm, nil, slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if got := qm.Used("user:ghost"); got != 0 {
+		t.Errorf("Used for account without a root = %d, want 0", got)
+	}
+	entries, _ := os.ReadDir(teamDir)
+	if len(entries) == 0 || norm.NFC.IsNormalString(entries[0].Name()) {
+		t.Skip("filesystem normalizes filenames; non-NFC cap not observable")
+	}
+	if report.NonNFCCount != nonNFC || len(report.NonNFCPaths) != storage.MaxReportedNonNFC {
+		t.Errorf("non-NFC report = (count %d, %d paths), want (%d, %d)",
+			report.NonNFCCount, len(report.NonNFCPaths), nonNFC, storage.MaxReportedNonNFC)
+	}
+}
+
+// reenablingStore re-enables the user just before the conditional purge, simulating
+// `davd admin users enable` racing the retention purger.
+type reenablingStore struct {
+	*store.SQLiteStore
+}
+
+func (s reenablingStore) PurgeDeletedUser(ctx context.Context, userID string, cutoff time.Time) (bool, error) {
+	if err := s.SetUserDisabled(ctx, userID, false); err != nil {
+		return false, err
+	}
+	return s.SQLiteStore.PurgeDeletedUser(ctx, userID, cutoff)
+}
+
+func TestPurgeRaceWithReenableAndCrashRecovery(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	localStore := storage.NewLocalStore(dataDir)
+	if _, err := localStore.Init(); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	db, err := store.OpenSQLite(ctx, filepath.Join(dataDir, "davd.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer db.Close()
+	now := time.Date(2026, 11, 29, 21, 0, 0, 0, time.UTC)
+	usersDir := filepath.Join(dataDir, "users")
+	logger := slog.New(slog.DiscardHandler)
+
+	newDeleted := func(subject string) *store.User {
+		u, err := db.EnsureUser(ctx, store.UserIdentity{Issuer: "https://auth.example.com/", Subject: subject})
+		if err != nil {
+			t.Fatalf("EnsureUser: %v", err)
+		}
+		if err := db.MarkUserDeleted(ctx, u.ID, now.Add(-31*24*time.Hour)); err != nil {
+			t.Fatalf("MarkUserDeleted: %v", err)
+		}
+		return u
+	}
+
+	// A re-enable racing the purge keeps the row and restores the home.
+	raced := newDeleted("raced")
+	racedHome := filepath.Join(usersDir, raced.ID)
+	_ = os.MkdirAll(racedHome, 0o700)
+	_ = os.WriteFile(filepath.Join(racedHome, "keep.txt"), []byte("keep"), 0o600)
+	qm := storage.NewQuotaManager(dataDir, db)
+	purged, err := storage.PurgeExpiredDeletedUsers(ctx, localStore, reenablingStore{db}, qm, now, logger)
+	if err != nil || purged != 0 {
+		t.Fatalf("purge racing re-enable = (%d, %v), want (0, nil)", purged, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(racedHome, "keep.txt")); err != nil || string(data) != "keep" {
+		t.Errorf("re-enabled user's home not restored: %q, %v", data, err)
+	}
+
+	// Crash recovery: trash for a purged row is removed, trash for a re-enabled user is
+	// restored, and trash for a still-deleted user is finished by the purge.
+	gone := filepath.Join(usersDir, ".davd-purge-"+strings.Repeat("a", 64))
+	_ = os.MkdirAll(gone, 0o700)
+	revived, _ := db.EnsureUser(ctx, store.UserIdentity{Issuer: "https://auth.example.com/", Subject: "revived"})
+	revivedTrash := filepath.Join(usersDir, ".davd-purge-"+revived.ID)
+	_ = os.MkdirAll(revivedTrash, 0o700)
+	_ = os.WriteFile(filepath.Join(revivedTrash, "back.txt"), []byte("back"), 0o600)
+	pending := newDeleted("pending")
+	pendingTrash := filepath.Join(usersDir, ".davd-purge-"+pending.ID)
+	_ = os.MkdirAll(pendingTrash, 0o700)
+	qm.ConfigureAccount("user:"+pending.ID, 0, nil)
+
+	purged, err = storage.PurgeExpiredDeletedUsers(ctx, localStore, db, qm, now, logger)
+	if err != nil || purged != 1 {
+		t.Fatalf("recovery purge = (%d, %v), want (1, nil)", purged, err)
+	}
+	for _, p := range []string{gone, revivedTrash, pendingTrash} {
+		if _, err := os.Lstat(p); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s survived recovery: %v", filepath.Base(p), err)
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(usersDir, revived.ID, "back.txt")); err != nil || string(data) != "back" {
+		t.Errorf("re-enabled user's interrupted purge not restored: %q, %v", data, err)
+	}
+	if _, err := db.GetUser(ctx, pending.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Errorf("pending user row = %v, want purged", err)
+	}
+	if slices.Contains(qm.Keys(), "user:"+pending.ID) {
+		t.Error("purged account still tracked by QuotaManager")
+	}
+}
+
+func TestQuotaLimitWatcherReloadsOverrides(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	dataDir := t.TempDir()
+	db, err := store.OpenSQLite(ctx, filepath.Join(dataDir, "davd.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer db.Close()
+	u, _ := db.EnsureUser(ctx, store.UserIdentity{Issuer: "https://auth.example.com/", Subject: "q"})
+
+	qm := storage.NewQuotaManager(dataDir, nil)
+	w := storage.NewQuotaLimitWatcher(db, qm, 1_000, slog.New(slog.DiscardHandler))
+	w.Poll(ctx)
+	if got := qm.Limit("user:" + u.ID); got != 1_000 {
+		t.Fatalf("Limit without override = %d, want default 1000", got)
+	}
+	override := int64(50)
+	if err := db.SetUserQuota(ctx, u.ID, &override); err != nil {
+		t.Fatalf("SetUserQuota: %v", err)
+	}
+	w.Poll(ctx)
+	if got := qm.Limit("user:" + u.ID); got != 50 {
+		t.Errorf("Limit after override change = %d, want 50", got)
+	}
+}
+
+func TestDiskFloorCheckAndReserveAreAtomic(t *testing.T) {
+	t.Parallel()
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int64
+	_, qm, _ := newQuotaTestFS(t, storage.WithDiskSpaceFunc(func(string) (uint64, uint64, error) {
+		// Hold the first floor check open so a second reservation races it.
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		return 1_600, 10_000, nil // 1,500 bytes above the 1% floor
+	}))
+
+	results := make(chan error, 2)
+	go func() { _, err := qm.Reserve("user:a", 1_000); results <- err }()
+	<-entered
+	go func() { _, err := qm.Reserve("user:b", 1_000); results <- err }()
+	time.Sleep(50 * time.Millisecond)
+	close(release)
+
+	var ok int
+	for range 2 {
+		if err := <-results; err == nil {
+			ok++
+		} else if !errors.Is(err, storage.ErrQuotaExceeded) {
+			t.Fatalf("Reserve: %v", err)
+		}
+	}
+	if ok != 1 {
+		t.Errorf("%d of 2 racing 1,000-byte reservations passed a 1,500-byte floor margin, want 1", ok)
+	}
+}
+
+// notDurableRenameFS simulates a rename that took effect but whose parent fsync failed.
+type notDurableRenameFS struct {
+	*storage.LocalFS
+}
+
+func (f notDurableRenameFS) Rename(ctx context.Context, oldName, newName string) error {
+	if err := f.LocalFS.Rename(ctx, oldName, newName); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: fsync: input/output error", storage.ErrNotDurable)
+}
+
+func TestQuotaRenameCreditsReplacedBytesWhenNotDurable(t *testing.T) {
+	t.Parallel()
+	lfs, qm, _ := newQuotaTestFS(t)
+	ctx := t.Context()
+	put := storage.NewQuotaFS(lfs, qm, "user:a")
+	for name, size := range map[string]int{"/src.bin": 10, "/dst.bin": 20} {
+		u, err := put.StageWrite(ctx, name)
+		if err != nil {
+			t.Fatalf("StageWrite: %v", err)
+		}
+		_, _ = u.Write(bytes.Repeat([]byte("x"), size))
+		if _, _, err := u.Commit(ctx); err != nil {
+			t.Fatalf("Commit: %v", err)
+		}
+		_ = u.Close()
+	}
+
+	qfs := storage.NewQuotaFS(notDurableRenameFS{lfs}, qm, "user:a")
+	if err := qfs.Rename(ctx, "/src.bin", "/dst.bin"); !errors.Is(err, storage.ErrNotDurable) {
+		t.Fatalf("Rename = %v, want ErrNotDurable", err)
+	}
+	if got := qm.Used("user:a"); got != 10 {
+		t.Errorf("Used after not-durable rename over a file = %d, want 10 visible bytes", got)
 	}
 }

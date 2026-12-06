@@ -63,10 +63,10 @@ davd admin reconcile                             # heal quota drift & report non
 davd admin migrate status [--check] | up         # inspect or apply forward schema migrations
 davd admin backup <dest-dir>                     # online SQLite snapshot + davd.key + davd.format
 davd admin restore [--keep-existing-key] <dir>   # offline integrity-checked backup restore
-davd admin rotate-key                            # replace davd.key (invalidates tokens/sessions)
+davd admin rotate-key                            # replace davd.key (server stopped; invalidates tokens/sessions)
 ```
 
-See [docs/UPGRADES.md](./docs/UPGRADES.md) for the server upgrades, schema migrations, and backup/restore specification, [docs/STORAGE.md](./docs/STORAGE.md) for the storage engine, confinement, and quota specification, and [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md) for the deployment, reverse-proxy, and configuration specification.
+See [docs/UPGRADES.md](./docs/UPGRADES.md) for server upgrades, schema migrations, and backup/restore; [docs/STORAGE.md](./docs/STORAGE.md) for the storage engine, confinement, and quotas; [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md) for deployment, reverse-proxy trust, and configuration; and [docs/OBSERVABILITY.md](./docs/OBSERVABILITY.md) for logging, audit events, Prometheus metrics, and operational CLI behavior.
 
 ## Development
 

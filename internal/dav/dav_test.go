@@ -450,6 +450,28 @@ func TestDestinationValidationOverwriteAndCopyMove(t *testing.T) {
 		t.Errorf("http Destination status = %d, want 502", rec.Code)
 	}
 
+	// Userinfo, queries, and fragments are malformed Destinations (400), while
+	// percent-encoded '?' and '#' are ordinary path characters.
+	for _, bad := range []string{
+		"https://user:pass@dav.example.com/dav/home/out.txt",
+		"https://dav.example.com/dav/home/out.txt?x=1",
+		"https://dav.example.com/dav/home/out.txt?",
+		"https://dav.example.com/dav/home/out.txt#frag",
+	} {
+		if rec := doReq(h, "COPY", "/dav/home/src.txt", nil, map[string]string{"Destination": bad}); rec.Code != http.StatusBadRequest {
+			t.Errorf("COPY to %q status = %d, want 400", bad, rec.Code)
+		}
+	}
+	rec = doReq(h, "COPY", "/dav/home/src.txt", nil, map[string]string{
+		"Destination": "https://dav.example.com/dav/home/q%3Fh%23.txt",
+	})
+	if rec.Code != http.StatusCreated {
+		t.Errorf("COPY to encoded ?/# name status = %d, want 201", rec.Code)
+	}
+	if got := doReq(h, http.MethodGet, "/dav/home/q%3Fh%23.txt", nil, nil).Body.String(); got != "alpha" {
+		t.Errorf("COPY with encoded ?/# wrote %q, want alpha", got)
+	}
+
 	// MOVE with Overwrite: F fails with 412.
 	rec = doReq(h, "MOVE", "/dav/home/src.txt", nil, map[string]string{
 		"Destination": "https://dav.example.com:443/dav/home/dst.txt",

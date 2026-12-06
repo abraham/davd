@@ -131,8 +131,11 @@ func (h *Handler) validateAndRewriteDestination(r *http.Request) (int, bool) {
 	if err != nil {
 		return http.StatusBadRequest, false
 	}
-	if u.User != nil {
-		return http.StatusBadGateway, false
+	// A literal '?' or '#' always starts a query or fragment ('%3F'/'%23' are
+	// path characters). Dropping them would silently change the target, and
+	// userinfo is meaningless in a WebDAV Destination.
+	if u.User != nil || strings.ContainsAny(rawDst, "?#") {
+		return http.StatusBadRequest, false
 	}
 
 	// If an origin is specified (standard for WebDAV clients), it MUST match public_url.

@@ -220,7 +220,7 @@ The client-supplied `Content-Type` is not stored; `DAV:getcontenttype` is always
 Every `COPY` and `MOVE` validates the `Destination` header in `dav.Handler` before reaching the WebDAV engine:
 
 1. Header MUST be present and parse as a valid URL (`400 Bad Request`).
-2. URL MUST NOT contain userinfo, a query, or a fragment (`400 Bad Request`). Percent-encoded `?` and `#` in the path are permitted. Silently dropping a query or fragment would change the target resource (gap G17).
+2. URL MUST NOT contain userinfo, a query, or a fragment (`400 Bad Request`). Any literal `?` or `#` in the header is rejected, including an empty query or fragment such as a trailing `?`. Percent-encoded `%3F` and `%23` in the path are ordinary name characters. Silently dropping a query or fragment would change the target resource.
 3. If `Scheme` or `Host` is present (standard for WebDAV clients sending absolute `https://...` URLs), `Scheme` MUST match `public_url.Scheme` (`https`, case-insensitive) and `Host` MUST match `public_url.Host` (case-insensitive, with explicit `:443` normalized away). Mismatches return `502 Bad Gateway`, signalling a destination on another server (RFC 4918 §9.8.5).
 4. `u.Path` is NFC-normalized and cleaned, MUST then pass path validation (§2.2), and MUST equal `/dav` or begin with `/dav/` (`403 Forbidden`).
 5. `dav.Handler` rewrites `Destination` to the percent-escaped **path-only** form (`(&url.URL{Path: cleanPath}).EscapedPath()`). This ensures downstream parsing never fails with `502` when a reverse proxy rewrites the HTTP `Host` header.
@@ -550,7 +550,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G17 | Low | `Destination` with userinfo, query, or fragment returns `400` (§3.7) | Userinfo returns `502`; query and fragment are silently dropped |
 | G18 | Low | All XML responses use `application/xml; charset=utf-8` (§3.8) | `207` multistatus uses `text/xml; charset=utf-8` |
 | G19 | Low | Path validation runs after NFC normalization; `.davd-tmp` matched case-insensitively (§2.2) | Validation precedes normalization; exact-case match |
 | G20 | Low | Tagged `If` URLs are canonicalized like `Destination` (§5.4) | Only the prefix is stripped; no NFC normalization or validation |

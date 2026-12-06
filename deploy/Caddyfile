@@ -1,8 +1,31 @@
+# Caddy already preserves Host, appends the client IP to X-Forwarded-For, sets
+# X-Forwarded-Proto, and streams without buffering or response-header timeouts.
+# Do not override Host or X-Forwarded-Proto (docs/DEPLOYMENT.md §5.2).
 dav.example.com {
-	reverse_proxy davd:8080 {
+	# Block internal health endpoints from the public internet (defense in depth).
+	@internal path /healthz /readyz
+	respond @internal 404
+
+	# Compose topology: Unix socket on a shared volume.
+	# TCP alternative: reverse_proxy 127.0.0.1:8080 { ... }
+	reverse_proxy unix//run/davd/davd.sock {
 		# Disable response buffering for constant-memory streaming transfers.
 		flush_interval -1
-		header_up Host {http.request.host}
-		header_up X-Forwarded-Proto {http.request.scheme}
+
+		# Strip untrusted proxy identity headers (defense in depth; davd also strips them).
+		header_up -Remote-User
+		header_up -X-Remote-User
+		header_up -X-Forwarded-User
+		header_up -X-Forwarded-Email
+		header_up -X-Forwarded-Groups
+		header_up -X-Auth-Request-User
+		header_up -X-Auth-Request-Email
+		header_up -X-Auth-Request-Groups
+
+		transport http {
+			dial_timeout 10s
+			# Leave response_header_timeout unset (no limit): server-side COPY/MOVE/DELETE
+			# can legitimately take longer than 60 s before headers are written.
+		}
 	}
 }

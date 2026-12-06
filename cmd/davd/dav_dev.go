@@ -53,12 +53,11 @@ func buildServerRuntime(_ context.Context, cfg *config.Config, localStore *stora
 	return serverRuntime{
 		options: []server.Option{
 			server.WithReadyCheck("data_dir", server.DirWritableCheck(cfg.DataDir)),
+			server.WithReadyCheck("storage", storage.HealthCheck),
 			server.WithReadyCheck("sqlite", db.Ping),
 			server.WithProtectedResourceMetadata(auth.ProtectedResourceMetadataHandler(cfg.PublicURL)),
-			server.WithShutdownHook(func(ctx context.Context) error {
-				return db.FlushCounters(ctx)
-			}),
 			server.WithDAVHandler(stubAuth),
 		},
+		shutdownHooks: []func(context.Context) error{db.FlushCounters},
 	}, nil
 }

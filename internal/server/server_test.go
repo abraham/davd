@@ -111,6 +111,183 @@ func TestHealthzAndReadyz(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "data_dir") || !strings.Contains(rec.Body.String(), "db") {
 		t.Errorf("/readyz failing body = %q, want both check names", rec.Body.String())
 	}
+
+	// HEAD is served for both probes.
+	for _, path := range []string{"/healthz", "/readyz"} {
+		rec = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodHead, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Errorf("HEAD %s = %d, want 200", path, rec.Code)
+		}
+	}
+}
+
+func TestHealthEndpointsHiddenFromProxiedRequests(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
+	srv := server.New(cfg, slog.New(slog.DiscardHandler))
+
+	for _, path := range []string{"/healthz", "/readyz"} {
+		for _, hdr := range []string{"X-Forwarded-For", "X-Forwarded-Proto", "Forwarded", "X-Real-IP"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			req.RemoteAddr = "127.0.0.1:40000"
+			req.Header.Set(hdr, "https")
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, req)
+			if rec.Code != http.StatusNotFound {
+				t.Errorf("GET %s with %s = %d, want 404", path, hdr, rec.Code)
+			}
+		}
+	}
+}
+
+func TestReadyzCoalescesAndCachesChecks(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
+	var calls atomic.Int32
+	srv := server.New(cfg, slog.New(slog.DiscardHandler),
+		server.WithReadyCheck("slow", func(context.Context) error {
+			calls.Add(1)
+			time.Sleep(50 * time.Millisecond)
+			return nil
+		}),
+	)
+
+	done := make(chan int, 10)
+	for range 10 {
+		go func() {
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+			done <- rec.Code
+		}()
+	}
+	for range 10 {
+		if code := <-done; code != http.StatusOK {
+			t.Errorf("/readyz = %d, want 200", code)
+		}
+	}
+	if n := calls.Load(); n != 1 {
+		t.Errorf("readiness check ran %d times for 10 concurrent probes within 1s, want 1", n)
+	}
+}
+
+func TestWellKnownMetadataRequiresHTTPS(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
+	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
+	srv := server.New(cfg, slog.New(slog.DiscardHandler),
+		server.WithProtectedResourceMetadata(ok),
+		server.WithAuthorizationServerMetadata(ok),
+	)
+
+	for _, path := range []string{
+		"/.well-known/oauth-protected-resource",
+		"/.well-known/oauth-protected-resource/dav/home/Notes",
+		"/.well-known/oauth-authorization-server",
+	} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "127.0.0.1:40000"
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("GET %s without HTTPS = %d, want 403", path, rec.Code)
+		}
+
+		req = httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "127.0.0.1:40000"
+		req.Header.Set("X-Forwarded-Proto", "https")
+		rec = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Errorf("GET %s via HTTPS proxy = %d, want 200", path, rec.Code)
+		}
+	}
+}
+
+func TestShutdownForceClosesStalledRequestsAndRunsHooksOnFreshContext(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
+
+	started := make(chan struct{})
+	var hookCtxErr atomic.Value
+	srv := server.New(cfg, slog.New(slog.DiscardHandler),
+		server.WithDAVHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-r.Context().Done() // stalls until the connection is force-closed
+		})),
+		server.WithShutdownHook(func(ctx context.Context) error {
+			hookCtxErr.Store(fmt.Sprint(ctx.Err()))
+			return nil
+		}),
+		server.WithShutdownTimeout(100*time.Millisecond),
+	)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	runErr := make(chan error, 1)
+	go func() { runErr <- srv.Run(ctx) }()
+	addr := waitForAddr(t, srv)
+
+	reqErr := make(chan error, 1)
+	go func() {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+addr.String()+"/dav/stall", nil)
+		req.Header.Set("X-Forwarded-Proto", "https")
+		resp, err := http.DefaultClient.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		reqErr <- err
+	}()
+	<-started
+	cancel()
+
+	select {
+	case err := <-runErr:
+		if err != nil {
+			t.Fatalf("Run after forced close = %v, want nil (termination was requested)", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Run did not return after drain timeout; stalled connection was not force-closed")
+	}
+	if err := <-reqErr; err == nil {
+		t.Error("stalled request completed normally, want connection error from forced close")
+	}
+	if got := hookCtxErr.Load(); got != "<nil>" {
+		t.Errorf("shutdown hook context err = %v, want <nil> (fresh context, not the expired drain context)", got)
+	}
+}
+
+func TestMainListenerCapsRequestHeaders(t *testing.T) {
+	t.Parallel()
+	cfg := testConfig(t, "127.0.0.1:0", t.TempDir())
+	srv := server.New(cfg, slog.New(slog.DiscardHandler))
+	ctx, cancel := context.WithCancel(t.Context())
+	runErr := make(chan error, 1)
+	go func() { runErr <- srv.Run(ctx) }()
+	addr := waitForAddr(t, srv)
+	defer func() {
+		cancel()
+		if err := <-runErr; err != nil {
+			t.Errorf("Run: %v", err)
+		}
+	}()
+
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	get := func(headerBytes int) int {
+		req, _ := http.NewRequest(http.MethodGet, "http://"+addr.String()+"/healthz", nil)
+		req.Header.Set("X-Big", strings.Repeat("a", headerBytes))
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("request with %d-byte header: %v", headerBytes, err)
+		}
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := get(32 << 10); code != http.StatusOK {
+		t.Errorf("32 KiB header = %d, want 200", code)
+	}
+	if code := get(128 << 10); code != http.StatusRequestHeaderFieldsTooLarge {
+		t.Errorf("128 KiB header = %d, want 431", code)
+	}
 }
 
 func TestGracefulShutdownDrainsInFlightRequests(t *testing.T) {
@@ -234,6 +411,14 @@ func TestUnixSocketListenerAndCleanup(t *testing.T) {
 
 	waitForAddr(t, srv)
 
+	fi, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatalf("stat socket: %v", err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o660 {
+		t.Errorf("socket mode = %04o, want 0660", perm)
+	}
+
 	client := &http.Client{
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -265,6 +450,63 @@ func TestUnixSocketListenerAndCleanup(t *testing.T) {
 	// Socket file must be cleaned up on shutdown.
 	if _, err := os.Lstat(sockPath); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("expected unix socket %q to be removed on shutdown, stat err = %v", sockPath, err)
+	}
+}
+
+func TestUnixListenRefusesLiveSocket(t *testing.T) {
+	t.Parallel()
+	//nolint:usetesting // t.TempDir() path can exceed macOS 104-byte Unix socket sun_path limit
+	tmpDir, err := os.MkdirTemp("", "davd-live-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	sockPath := filepath.Join(tmpDir, "davd.sock")
+
+	live, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer live.Close()
+
+	srv := server.New(testConfig(t, "unix:"+sockPath, t.TempDir()), slog.New(slog.DiscardHandler))
+	if err := srv.Run(t.Context()); err == nil || !strings.Contains(err.Error(), "in use") {
+		t.Fatalf("Run on live socket = %v, want in-use error", err)
+	}
+	if _, err := os.Lstat(sockPath); err != nil {
+		t.Errorf("live socket was removed: %v", err)
+	}
+}
+
+func TestUnixListenRefusesUnprobeableSocket(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root bypasses socket permission checks")
+	}
+	//nolint:usetesting // t.TempDir() path can exceed macOS 104-byte Unix socket sun_path limit
+	tmpDir, err := os.MkdirTemp("", "davd-noperm-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+	sockPath := filepath.Join(tmpDir, "davd.sock")
+
+	live, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer live.Close()
+	// A live socket davd cannot connect to (EACCES) must not be mistaken for a stale one.
+	if err := os.Chmod(sockPath, 0); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+
+	srv := server.New(testConfig(t, "unix:"+sockPath, t.TempDir()), slog.New(slog.DiscardHandler))
+	if err := srv.Run(t.Context()); err == nil || !strings.Contains(err.Error(), "could not be probed") {
+		t.Fatalf("Run on unprobeable socket = %v, want probe error", err)
+	}
+	if _, err := os.Lstat(sockPath); err != nil {
+		t.Errorf("unprobeable live socket was removed: %v", err)
 	}
 }
 

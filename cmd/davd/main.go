@@ -26,12 +26,21 @@ import (
 	"github.com/abraham/davd/internal/store"
 )
 
-const healthcheckTimeout = 5 * time.Second
+const (
+	healthcheckTimeout = 5 * time.Second
+
+	// exitConfig (EX_CONFIG from sysexits.h) signals an invalid configuration so
+	// supervisors can skip restarts that can never succeed.
+	exitConfig = 78
+)
 
 type serverRuntime struct {
 	options       []server.Option
 	metricsServer *server.MetricsServer
 	workers       []func(context.Context)
+	// shutdownHooks run after HTTP drain and background workers have stopped, so
+	// no late counter update is lost.
+	shutdownHooks []func(context.Context) error
 }
 
 func main() {
@@ -55,7 +64,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		case "admin":
 			return runAdmin(ctx, args[1:], stdout, stderr)
 		default:
-			fmt.Fprintf(stderr, "unknown subcommand %q\nusage: davd [--config PATH] [--auto-migrate] | davd version | davd healthcheck [--config PATH] | davd admin ...\n", args[0])
+			fmt.Fprintf(stderr, "unknown subcommand %q\nusage: davd [--config PATH] [--auto-migrate] | davd version | davd healthcheck [--config PATH] [--ready] | davd admin ...\n", args[0])
 			return 2
 		}
 	}
@@ -84,7 +93,10 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		logger.Error("failed to load configuration", "error", err)
-		return 1
+		return exitConfig
+	}
+	for _, w := range cfg.Warnings {
+		logger.Warn("configuration warning", "warning", w)
 	}
 
 	// Acquire exclusive data_dir lock before localStore.Init() so a second server
@@ -232,6 +244,14 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 			errs = append(errs, err)
 		}
 	}
+	// Fresh context: the drain deadline may already have expired.
+	hookCtx, cancelHooks := context.WithTimeout(context.Background(), server.ShutdownHookTimeout)
+	for _, hook := range rt.shutdownHooks {
+		if err := hook(hookCtx); err != nil {
+			errs = append(errs, fmt.Errorf("shutdown hook: %w", err))
+		}
+	}
+	cancelHooks()
 	if err := errors.Join(errs...); err != nil {
 		logger.Error("server exited with error", "error", err)
 		return 1
@@ -244,6 +264,7 @@ func runHealthcheck(ctx context.Context, args []string, stderr io.Writer) int {
 	fs := flag.NewFlagSet("davd healthcheck", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", config.DefaultConfigPath, "path to YAML configuration file")
+	ready := fs.Bool("ready", false, "probe /readyz (readiness) instead of /healthz (liveness)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -283,14 +304,20 @@ func runHealthcheck(ctx context.Context, args []string, stderr io.Writer) int {
 		return 1
 	}
 
-	if err := probeHealthz(ctx, listenAddr); err != nil {
+	probePath := "/healthz"
+	if *ready {
+		probePath = "/readyz"
+	}
+	if err := probeHealth(ctx, listenAddr, probePath); err != nil {
 		fmt.Fprintf(stderr, "healthcheck failed: %v\n", err)
 		return 1
 	}
 	return 0
 }
 
-func probeHealthz(ctx context.Context, listen string) error {
+// probeHealth issues a direct GET with no forwarding headers, which the server
+// requires before answering health endpoints.
+func probeHealth(ctx context.Context, listen, path string) error {
 	network, addr, err := config.ParseListen(listen)
 	if err != nil {
 		return err
@@ -316,7 +343,7 @@ func probeHealthz(ctx context.Context, listen string) error {
 			Timeout:   healthcheckTimeout,
 			Transport: transport,
 		}
-		targetURL = "http://localhost/healthz"
+		targetURL = "http://localhost" + path
 	case "tcp":
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
@@ -329,7 +356,7 @@ func probeHealthz(ctx context.Context, listen string) error {
 			host = "::1"
 		}
 		client = &http.Client{Timeout: healthcheckTimeout}
-		targetURL = "http://" + net.JoinHostPort(host, port) + "/healthz"
+		targetURL = "http://" + net.JoinHostPort(host, port) + path
 	default:
 		return fmt.Errorf("unsupported listen network %q", network)
 	}

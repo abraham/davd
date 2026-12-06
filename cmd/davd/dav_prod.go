@@ -122,7 +122,8 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 		authz.NewMountResolverWithQuota(localStore, db, cfg.Shares, quotaMgr, cfg.DefaultQuota),
 		logger,
 	)
-	rateLimitedDAV := auth.PrincipalRateLimit(auth.DefaultPrincipalRateLimit, auth.DefaultPrincipalRateLimitWindow)(davHandler)
+	cappedDAV := auth.PrincipalConcurrencyLimit(auth.DefaultPrincipalConcurrency, auth.DefaultPrincipalConcurrencyWait)(davHandler)
+	rateLimitedDAV := auth.PrincipalRateLimit(auth.DefaultPrincipalRateLimit, auth.DefaultPrincipalRateLimitWindow)(cappedDAV)
 	protectedDAV := auth.Middleware(
 		cfg.PublicURL,
 		appPasswords,
@@ -135,15 +136,11 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 		server.WithReadyCheck("data_dir", server.DirWritableCheck(cfg.DataDir)),
 		server.WithReadyCheck("storage", storage.HealthCheck),
 		server.WithReadyCheck("sqlite", db.Ping),
-		server.WithReadyCheck("oidc", oidcSvc.ReadyCheck),
 		server.WithIPRateLimit(server.DefaultIPRateLimit, server.DefaultIPRateLimitWindow),
 		server.WithProtectedResourceMetadata(auth.ProtectedResourceMetadataHandler(cfg.PublicURL)),
 		server.WithAuthorizationServerMetadata(auth.AuthorizationServerMetadataHandler(cfg.PublicURL)),
 		server.WithAccountHandler(portal),
 		server.WithDAVHandler(protectedDAV),
-		server.WithShutdownHook(func(ctx context.Context) error {
-			return db.FlushCounters(ctx)
-		}),
 	}
 	if metrics != nil {
 		opts = append(opts, server.WithMetrics(metrics))
@@ -169,5 +166,6 @@ func buildServerRuntime(ctx context.Context, cfg *config.Config, localStore *sto
 		options:       opts,
 		metricsServer: metricsServer,
 		workers:       workers,
+		shutdownHooks: []func(context.Context) error{db.FlushCounters},
 	}, nil
 }

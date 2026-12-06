@@ -1,9 +1,13 @@
 package server_test
 
 import (
+	"bytes"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
+	"sync"
 	"testing"
 
 	"github.com/abraham/davd/internal/server"
@@ -152,6 +156,36 @@ func TestTrustedProxyMiddleware(t *testing.T) {
 			wantIP:      "198.51.100.9",
 		},
 		{
+			name:        "XFF ip:port entry from load balancer",
+			trusted:     defaultTrusted,
+			remoteAddr:  "127.0.0.1:43210",
+			xff:         []string{"203.0.113.5:51234, 10.0.0.7:443"},
+			xfp:         []string{"https"},
+			wantTrusted: true,
+			wantHTTPS:   true,
+			wantIP:      "203.0.113.5",
+		},
+		{
+			name:        "XFF bracketed IPv6 with port",
+			trusted:     defaultTrusted,
+			remoteAddr:  "127.0.0.1:43210",
+			xff:         []string{"[2001:db8::9]:8443"},
+			xfp:         []string{"https"},
+			wantTrusted: true,
+			wantHTTPS:   true,
+			wantIP:      "2001:db8::9",
+		},
+		{
+			name:        "XFF unknown token stops at leftmost trusted hop walked",
+			trusted:     defaultTrusted,
+			remoteAddr:  "127.0.0.1:43210",
+			xff:         []string{"203.0.113.5, unknown, 10.0.0.9, 10.0.0.8"},
+			xfp:         []string{"https"},
+			wantTrusted: true,
+			wantHTTPS:   true,
+			wantIP:      "10.0.0.9",
+		},
+		{
 			name:        "missing XFP from trusted peer is not HTTPS",
 			trusted:     defaultTrusted,
 			remoteAddr:  "127.0.0.1:43210",
@@ -185,7 +219,7 @@ func TestTrustedProxyMiddleware(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var got server.ClientInfo
-			h := server.TrustedProxy(tc.trusted)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h := server.TrustedProxy(tc.trusted, nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				got = server.ClientInfoFromContext(r.Context())
 				w.WriteHeader(http.StatusOK)
 			}))
@@ -235,7 +269,7 @@ func TestProxyAuthHeadersIgnoredAndStripped(t *testing.T) {
 		"X-Auth-Request-Groups",
 	}
 
-	h := server.TrustedProxy(mustPrefixes("127.0.0.1/32"))(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := server.TrustedProxy(mustPrefixes("127.0.0.1/32"), nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		for _, hdr := range headers {
 			if v := r.Header.Get(hdr); v != "" {
 				t.Errorf("expected proxy auth header %q to be stripped, got %q", hdr, v)
@@ -258,7 +292,7 @@ func TestRequireHTTPSRejectsUnverifiedCredentials(t *testing.T) {
 	t.Parallel()
 	trusted := mustPrefixes("127.0.0.1/32")
 	called := false
-	h := server.TrustedProxy(trusted)(server.RequireHTTPS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h := server.TrustedProxy(trusted, nil)(server.RequireHTTPS(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called = true
 		w.WriteHeader(http.StatusOK)
 	})))
@@ -303,5 +337,65 @@ func TestRequireHTTPSRejectsUnverifiedCredentials(t *testing.T) {
 	}
 	if !called {
 		t.Errorf("expected handler to be invoked over trusted HTTPS")
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestTrustedProxyWarnsOnceAboutUnusableXFF(t *testing.T) {
+	t.Parallel()
+	var logs syncBuffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	h := server.TrustedProxy(mustPrefixes("127.0.0.1/32"), logger)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	send := func(path, xff string) {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.RemoteAddr = "127.0.0.1:40000"
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		h.ServeHTTP(httptest.NewRecorder(), req)
+	}
+
+	send("/healthz", "")
+	if logs.String() != "" {
+		t.Fatalf("direct health probe logged a warning: %s", logs.String())
+	}
+	send("/dav/home/", "203.0.113.5")
+	if logs.String() != "" {
+		t.Fatalf("well-formed XFF logged a warning: %s", logs.String())
+	}
+
+	for range 3 {
+		send("/dav/home/", "")
+	}
+	for range 3 {
+		send("/dav/home/", "unknown")
+	}
+	out := logs.String()
+	if n := strings.Count(out, "missing X-Forwarded-For"); n != 1 {
+		t.Errorf("missing-XFF warnings = %d, want 1 (rate-limited per peer): %s", n, out)
+	}
+	if n := strings.Count(out, "malformed X-Forwarded-For entry"); n != 1 {
+		t.Errorf("malformed-XFF warnings = %d, want 1 (rate-limited per peer): %s", n, out)
+	}
+	if !strings.Contains(out, `"peer":"127.0.0.1"`) {
+		t.Errorf("warning does not identify the proxy peer: %s", out)
 	}
 }

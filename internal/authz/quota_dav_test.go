@@ -197,10 +197,9 @@ func TestHTTPRatePerIPAndPerPrincipalRateLimiting(t *testing.T) {
 	if c := send("198.51.100.5", "u9"); c != http.StatusTooManyRequests {
 		t.Fatalf("4th request from same IP = %d, want 429", c)
 	}
-	// /healthz is NOT rate limited.
+	// /healthz is NOT rate limited (direct probes carry no forwarding headers).
 	hReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	hReq.RemoteAddr = "127.0.0.1:12345"
-	hReq.Header.Set("X-Forwarded-For", "198.51.100.5")
 	hRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(hRec, hReq)
 	if hRec.Code != 200 {

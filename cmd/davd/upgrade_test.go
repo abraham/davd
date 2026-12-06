@@ -345,7 +345,7 @@ func TestOptInAutoMigrateOnStartup(t *testing.T) {
 func TestAdminRestoreCLIAndKeyPairing(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	cfgPath := writeMinimalConfig(t, "127.0.0.1:0")
+	cfgPath := writeMinimalConfig(t, "127.0.0.1:18080")
 	dataDir := filepath.Join(filepath.Dir(cfgPath), "data")
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		t.Fatalf("mkdir dataDir: %v", err)

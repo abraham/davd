@@ -15,7 +15,7 @@ import (
 
 func TestAdminUsersTokensAndRotateKey(t *testing.T) {
 	t.Parallel()
-	cfgPath := writeMinimalConfig(t, "127.0.0.1:0")
+	cfgPath := writeMinimalConfig(t, "127.0.0.1:18080")
 	dataDir := filepath.Join(filepath.Dir(cfgPath), "data")
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		t.Fatalf("mkdir dataDir: %v", err)
@@ -199,7 +199,7 @@ func TestAdminUsersTokensAndRotateKey(t *testing.T) {
 
 func TestBackupRestoreDrillAndUserDeleteRestore(t *testing.T) {
 	t.Parallel()
-	cfgPath := writeMinimalConfig(t, "127.0.0.1:0")
+	cfgPath := writeMinimalConfig(t, "127.0.0.1:18080")
 	dataDir := filepath.Join(filepath.Dir(cfgPath), "data")
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		t.Fatalf("mkdir dataDir: %v", err)
@@ -266,7 +266,7 @@ func TestBackupRestoreDrillAndUserDeleteRestore(t *testing.T) {
 	}
 
 	// 2. Restore drill into a brand new data_dir (restoring davd.db + davd.key + files).
-	restoreCfg := writeMinimalConfig(t, "127.0.0.1:0")
+	restoreCfg := writeMinimalConfig(t, "127.0.0.1:18080")
 	restoreDataDir := filepath.Join(filepath.Dir(restoreCfg), "data")
 	_ = os.MkdirAll(filepath.Join(restoreDataDir, "users", u.ID), 0o700)
 

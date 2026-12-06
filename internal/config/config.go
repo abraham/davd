@@ -51,6 +51,8 @@ type Config struct {
 	MetricsListen  string
 	AutoMigrate    bool
 	Shares         []ShareConfig
+	// Warnings lists non-fatal configuration issues the caller should log at startup.
+	Warnings []string
 }
 
 // OIDCConfig holds OpenID Connect provider settings.
@@ -159,6 +161,11 @@ func validate(raw *rawConfig) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("listen: %w", err)
 	}
+	if listenNet == "tcp" {
+		if err := rejectZeroPort(listenAddr); err != nil {
+			return nil, fmt.Errorf("listen: %w", err)
+		}
+	}
 
 	dataDir := raw.DataDir
 	if dataDir == "" {
@@ -191,13 +198,19 @@ func validate(raw *rawConfig) (*Config, error) {
 			}
 			p = netip.PrefixFrom(p.Addr().Unmap(), bits)
 		}
+		if p.Bits() == 0 {
+			return nil, fmt.Errorf("trusted_proxies: %q would trust every peer; list only your reverse proxy addresses", s)
+		}
 		trustedProxies = append(trustedProxies, p.Masked())
+	}
+	if len(trustedProxies) == 0 && listenNet == "tcp" {
+		return nil, fmt.Errorf("trusted_proxies: must not be empty with a TCP listen address (no request could pass the HTTPS check); use a unix: listener instead")
 	}
 
 	if raw.OIDC == nil {
 		return nil, fmt.Errorf("oidc: required configuration block is missing")
 	}
-	oidcCfg, err := validateOIDC(raw.OIDC)
+	oidcCfg, warnings, err := validateOIDC(raw.OIDC)
 	if err != nil {
 		return nil, err
 	}
@@ -224,8 +237,11 @@ func validate(raw *rawConfig) (*Config, error) {
 		if err := validateTCPAddr(metricsListen); err != nil {
 			return nil, fmt.Errorf("metrics_listen: %w", err)
 		}
-		if listenNet == "tcp" && metricsListen == listenAddr {
-			return nil, fmt.Errorf("metrics_listen: must not equal listen address %q", listenAddr)
+		if err := rejectZeroPort(metricsListen); err != nil {
+			return nil, fmt.Errorf("metrics_listen: %w", err)
+		}
+		if listenNet == "tcp" && tcpAddrsOverlap(metricsListen, listenAddr) {
+			return nil, fmt.Errorf("metrics_listen: %q overlaps listen address %q", metricsListen, listenAddr)
 		}
 	}
 
@@ -247,27 +263,40 @@ func validate(raw *rawConfig) (*Config, error) {
 		MetricsListen:  metricsListen,
 		AutoMigrate:    raw.AutoMigrate,
 		Shares:         shares,
+		Warnings:       warnings,
 	}, nil
 }
 
-func validateOIDC(raw *rawOIDCConfig) (OIDCConfig, error) {
+func validateOIDC(raw *rawOIDCConfig) (OIDCConfig, []string, error) {
 	issuer, err := parseHTTPSURL("oidc.issuer", raw.Issuer, true)
 	if err != nil {
-		return OIDCConfig{}, err
+		return OIDCConfig{}, nil, err
 	}
 	if strings.TrimSpace(raw.ClientID) == "" {
-		return OIDCConfig{}, fmt.Errorf("oidc.client_id: required")
+		return OIDCConfig{}, nil, fmt.Errorf("oidc.client_id: required")
 	}
 	if strings.TrimSpace(raw.ClientSecretFile) == "" {
-		return OIDCConfig{}, fmt.Errorf("oidc.client_secret_file: required")
+		return OIDCConfig{}, nil, fmt.Errorf("oidc.client_secret_file: required")
+	}
+	// Stat follows symlinks so Kubernetes-style secret mounts (symlinks to regular files) work.
+	fi, err := os.Stat(raw.ClientSecretFile)
+	if err != nil {
+		return OIDCConfig{}, nil, fmt.Errorf("oidc.client_secret_file: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return OIDCConfig{}, nil, fmt.Errorf("oidc.client_secret_file: %q is not a regular file", raw.ClientSecretFile)
+	}
+	var warnings []string
+	if fi.Mode().Perm()&0o004 != 0 {
+		warnings = append(warnings, fmt.Sprintf("oidc.client_secret_file %q is world-readable (mode %04o); restrict it to the davd service user", raw.ClientSecretFile, fi.Mode().Perm()))
 	}
 	secretBytes, err := os.ReadFile(raw.ClientSecretFile)
 	if err != nil {
-		return OIDCConfig{}, fmt.Errorf("oidc.client_secret_file: %w", err)
+		return OIDCConfig{}, nil, fmt.Errorf("oidc.client_secret_file: %w", err)
 	}
 	secret := strings.TrimSpace(string(secretBytes))
 	if secret == "" {
-		return OIDCConfig{}, fmt.Errorf("oidc.client_secret_file: file %q is empty", raw.ClientSecretFile)
+		return OIDCConfig{}, nil, fmt.Errorf("oidc.client_secret_file: file %q is empty", raw.ClientSecretFile)
 	}
 
 	return OIDCConfig{
@@ -275,7 +304,7 @@ func validateOIDC(raw *rawOIDCConfig) (OIDCConfig, error) {
 		ClientID:         raw.ClientID,
 		ClientSecretFile: raw.ClientSecretFile,
 		ClientSecret:     secret,
-	}, nil
+	}, warnings, nil
 }
 
 func validateShares(rawShares []rawShareConfig) ([]ShareConfig, error) {
@@ -384,9 +413,48 @@ func validateTCPAddr(addr string) error {
 	if err != nil {
 		return fmt.Errorf("invalid address %q: %w", addr, err)
 	}
+	// Digits only: strconv.Atoi alone would accept signed forms such as "+0" or "-0".
+	if portStr == "" || strings.TrimLeft(portStr, "0123456789") != "" {
+		return fmt.Errorf("invalid port %q in %q", portStr, addr)
+	}
 	port, err := strconv.Atoi(portStr)
-	if err != nil || port < 0 || port > 65535 {
+	if err != nil || port > 65535 {
 		return fmt.Errorf("invalid port %q in %q", portStr, addr)
 	}
 	return nil
+}
+
+func rejectZeroPort(addr string) error {
+	_, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("invalid address %q: %w", addr, err)
+	}
+	if port, err := strconv.Atoi(portStr); err != nil || port == 0 {
+		return fmt.Errorf("port must be 1-65535 (got %q in %q)", portStr, addr)
+	}
+	return nil
+}
+
+// tcpAddrsOverlap reports whether two validated TCP host:port addresses would
+// contend for the same socket: equal ports with equal or wildcard hosts.
+func tcpAddrsOverlap(a, b string) bool {
+	hostA, portA, errA := net.SplitHostPort(a)
+	hostB, portB, errB := net.SplitHostPort(b)
+	if errA != nil || errB != nil {
+		return a == b
+	}
+	pa, errA := strconv.Atoi(portA)
+	pb, errB := strconv.Atoi(portB)
+	if errA != nil || errB != nil || pa != pb {
+		return false
+	}
+	return hostA == hostB || isWildcardHost(hostA) || isWildcardHost(hostB)
+}
+
+func isWildcardHost(host string) bool {
+	switch host {
+	case "", "0.0.0.0", "::":
+		return true
+	}
+	return false
 }

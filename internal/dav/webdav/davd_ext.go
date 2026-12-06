@@ -28,6 +28,8 @@ const (
 	maxXMLBodyBytes = 1 << 20 // 1 MiB
 	// defaultMaxCopyEntries caps recursive COPY entry count.
 	defaultMaxCopyEntries = 100_000
+	// maxCopyDepth caps COPY directory recursion depth.
+	maxCopyDepth = 1000
 	// propfindDirBatchSize is the ReadDir batch size during PROPFIND walks.
 	propfindDirBatchSize = 256
 	// copyBufSize is the pooled streaming copy buffer size (64 KiB).

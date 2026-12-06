@@ -7,6 +7,7 @@ package webdav
 import (
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -1245,5 +1246,24 @@ func TestFailedOverwriteKeepsFileDestination(t *testing.T) {
 				t.Errorf("destination = %q, want %q", got, "old")
 			}
 		})
+	}
+}
+
+func TestCopyDepthLimitIsInsufficientStorage(t *testing.T) {
+	ctx := context.Background()
+	fs := NewMemFS()
+	deep := ""
+	for range maxCopyDepth + 1 {
+		deep += "/d"
+		if err := fs.Mkdir(ctx, deep, 0777); err != nil {
+			t.Fatalf("mkdir depth %d: %v", len(deep)/2, err)
+		}
+	}
+	status, err := copyFiles(ctx, fs, "/d", "/copy", false, infiniteDepth, 0)
+	if status != StatusInsufficientStorage || !errors.Is(err, errRecursionTooDeep) {
+		t.Fatalf("copyFiles too deep = (%d, %v), want (507, errRecursionTooDeep)", status, err)
+	}
+	if _, err := fs.Stat(ctx, "/copy"); !os.IsNotExist(err) {
+		t.Errorf("partial copy left behind: %v", err)
 	}
 }

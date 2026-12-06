@@ -247,7 +247,7 @@ Every `COPY` and `MOVE` validates the `Destination` header in `dav.Handler` befo
 - **`Depth` header**: Must be `0`, `infinity`, or omitted (omitted defaults to `infinity`); any other value returns `400 Bad Request`.
 - **Resource caps**:
   - Total copied entries capped at **`100,000`** (`defaultMaxCopyEntries`); exceeding returns `507 Insufficient Storage`.
-  - Directory recursion capped at **`1,000`** levels; exceeding returns `507 Insufficient Storage`. This is a resource limit, not a server fault, so it MUST NOT be reported as `500` (gap G16).
+  - Directory recursion capped at **`1,000`** levels (`maxCopyDepth`); exceeding returns `507 Insufficient Storage`. This is a resource limit, not a server fault, so it is never reported as `500`. The same cap applies to the copy phase of a cross-mount `MOVE`.
 - **Quota & dead properties**: Each copied regular file reserves quota for `srcStat.Size()`, stages through `StagedFileSystem`, and copies xattr dead properties via `DeadPropsFileSystem` (dead properties are also copied for collections).
 - **Failure cleanup**: If the top-level destination did not exist before the `COPY` and an error occurs mid-copy, `davd` performs best-effort recursive removal of the newly created destination tree via `RemoveCreatedTree` and returns the single status of the error that aborted the copy.
 - **Partial failure**: If the destination cannot be rolled back (it existed before the request and was modified, or cleanup of a new destination fails), the response is `207 Multi-Status` listing the destination href of the member that failed, with its status (RFC 4918 §9.8.5). The copy stops at the first failure, so members after it are not attempted. A partial failure is never reported as success, nor as a bare error status implying nothing changed. A failure that leaves an existing destination untouched (a refused delete, a `412`, or a failed atomic file overwrite) is a plain status.
@@ -485,7 +485,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 23-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 24-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
 - **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, 14, and 16 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
@@ -515,6 +515,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 21. `207 Multi-Status` for partial `DELETE` and `COPY` failures: `DELETE` retries a failed collection removal member by member (never after a policy refusal), and `COPY` reports the failed member when the destination was modified and cannot be rolled back (§3.6, §3.7).
 22. `PROPPATCH` exceeding the dead-property cap answers `207` with `507` for the set properties and `424` for the rest, instead of a top-level `507` (§3.8).
 23. `ErrTooManyLocks`: `LockSystem.Create` may refuse a lock for capacity reasons, which `LOCK` answers with `503` + `Retry-After` instead of `423` (§5.2).
+24. The `1,000`-level `COPY` recursion cap (`maxCopyDepth`) returns `507` instead of `500` (§3.7).
 
 ---
 
@@ -549,7 +550,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G16 | Low | `COPY` recursion cap returns `507` (§3.7) | `500` |
 | G17 | Low | `Destination` with userinfo, query, or fragment returns `400` (§3.7) | Userinfo returns `502`; query and fragment are silently dropped |
 | G18 | Low | All XML responses use `application/xml; charset=utf-8` (§3.8) | `207` multistatus uses `text/xml; charset=utf-8` |
 | G19 | Low | Path validation runs after NFC normalization; `.davd-tmp` matched case-insensitively (§2.2) | Validation precedes normalization; exact-case match |

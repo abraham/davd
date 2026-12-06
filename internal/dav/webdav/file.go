@@ -836,8 +836,9 @@ func (e *copyMemberError) Error() string { return e.err.Error() }
 func (e *copyMemberError) Unwrap() error { return e.err }
 
 func copyFilesRecursive(ctx context.Context, fs FileSystem, src, dst string, overwrite bool, depth int, recursion int, limiter *copyLimiter) (status int, err error) {
-	if recursion == 1000 {
-		return http.StatusInternalServerError, errRecursionTooDeep
+	if recursion == maxCopyDepth {
+		// A resource limit like the entry cap, not a server fault.
+		return StatusInsufficientStorage, errRecursionTooDeep
 	}
 	recursion++
 

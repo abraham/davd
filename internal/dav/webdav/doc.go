@@ -111,4 +111,6 @@
 //  23. Lock capacity (lock.go, webdav.go): ErrTooManyLocks lets a LockSystem
 //     refuse a LOCK for capacity reasons; the Handler answers 503 with
 //     Retry-After instead of 423, which clients treat as a lock conflict.
+//  24. COPY depth cap (file.go): exceeding maxCopyDepth (1,000 levels) returns
+//     507 Insufficient Storage, like the entry cap. Upstream returned 500.
 package webdav

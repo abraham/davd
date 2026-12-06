@@ -219,11 +219,16 @@ func mapFSError(err error, fallback int) int {
 	}
 }
 
-// checkPutPreconditions enforces If-Match and If-None-Match (RFC 9110 §13.1) before reading a PUT body.
-func (h *Handler) checkPutPreconditions(ctx context.Context, r *http.Request, reqPath string) (int, error) {
+// checkPreconditions evaluates If-Match, If-Unmodified-Since, and If-None-Match
+// against reqPath in RFC 9110 §13.2.2 order, before any state change. Collections
+// have no entity tag, so only "*" matches them. When ignoreIfMissing is set and
+// reqPath does not exist, the preconditions are ignored so the method can report
+// 404 (RFC 9110 §13.2.1); PUT and LOCK may create the resource and leave it unset.
+func (h *Handler) checkPreconditions(ctx context.Context, r *http.Request, reqPath string, ignoreIfMissing bool) (int, error) {
 	ifMatch := r.Header.Get("If-Match")
+	ifUnmodifiedSince := r.Header.Get("If-Unmodified-Since")
 	ifNoneMatch := r.Header.Get("If-None-Match")
-	if ifMatch == "" && ifNoneMatch == "" {
+	if ifMatch == "" && ifUnmodifiedSince == "" && ifNoneMatch == "" {
 		return 0, nil
 	}
 
@@ -232,9 +237,12 @@ func (h *Handler) checkPutPreconditions(ctx context.Context, r *http.Request, re
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return mapFSError(err, http.StatusForbidden), err
 	}
+	if !exists && ignoreIfMissing {
+		return 0, nil
+	}
 
 	var currentETag string
-	if exists {
+	if exists && !fi.IsDir() {
 		currentETag, err = findETag(ctx, h.FileSystem, h.LockSystem, reqPath, wrapFileInfo(h.FileSystem, fi))
 		if err != nil {
 			return http.StatusInternalServerError, err
@@ -246,6 +254,11 @@ func (h *Handler) checkPutPreconditions(ctx context.Context, r *http.Request, re
 			return http.StatusPreconditionFailed, errPreconditionFailed
 		}
 		if !etagHeaderMatches(ifMatch, currentETag, true) {
+			return http.StatusPreconditionFailed, errPreconditionFailed
+		}
+	} else if ifUnmodifiedSince != "" && exists {
+		// An unparsable date is ignored (RFC 9110 §13.1.4).
+		if t, err := http.ParseTime(ifUnmodifiedSince); err == nil && fi.ModTime().Truncate(time.Second).After(t) {
 			return http.StatusPreconditionFailed, errPreconditionFailed
 		}
 	}

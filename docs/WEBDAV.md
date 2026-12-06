@@ -189,7 +189,7 @@ When the target is read-only for the caller (a virtual collection, a read-only m
 1. **Collection guard**: If the target already exists and is a directory, return `405 Method Not Allowed`.
 2. **Partial-PUT guard**: If the request carries a `Content-Range` header, return `400 Bad Request` without touching the target. `davd` does not support partial `PUT`, and treating the fragment as the full representation would silently truncate the file (RFC 9110 §14.5). The check runs before lock confirmation, quota reservation, and staging, so neither an existing nor a new target is touched.
 3. **Lock confirmation**: Evaluate `If` header locks (or acquire a temporary lock) via `confirmLocks` (`412` / `423`; §5.4).
-4. **Conditional preconditions (RFC 9110 §13)**: Before reading the request body, evaluate in RFC 9110 §13.2.2 order: `If-Match` (strong comparison), then `If-Unmodified-Since` (only when `If-Match` is absent; gap G21), then `If-None-Match` (weak comparison, including `If-None-Match: *`). Any failure returns `412 Precondition Failed`.
+4. **Conditional preconditions (RFC 9110 §13)**: Before reading the request body, evaluate in RFC 9110 §13.2.2 order: `If-Match` (strong comparison), then `If-Unmodified-Since` (only when `If-Match` is absent; an unparsable date is ignored), then `If-None-Match` (weak comparison, including `If-None-Match: *`). Any failure returns `412 Precondition Failed`.
 5. **Quota pre-reservation**: Determine expected upload size from `r.ContentLength` (if `>= 0`) or, for chunked uploads (macOS Finder), the non-negative `X-Expected-Entity-Length` header (`0` if neither is present). Call `QuotaReserver.ReserveQuota` **before** reading `r.Body`, so clients sending `Expect: 100-continue` receive an immediate `507 Insufficient Storage` without transmitting the payload.
 6. **Staged streaming**: Open a per-root staged upload via `StagedFileSystem.StageWrite` (`409 Conflict` if the parent directory does not exist) and stream `r.Body` with `io.CopyBuffer` using pooled `64 KiB` buffers (`copyBufPool`).
    - Mid-stream quota or 1%-free-space-floor overflow → `507 Insufficient Storage`.
@@ -344,10 +344,11 @@ Because every committed `PUT` stages into a new temp file in `.davd-tmp/` and at
 
 #### Conditional Requests on Other Methods
 
-RFC 9110 §13 preconditions apply to every method, not only `GET`/`HEAD`/`PUT` (gap G21):
+RFC 9110 §13 preconditions apply to every method, not only `GET`/`HEAD`/`PUT`. `checkPreconditions` evaluates them for `PUT`, `DELETE`, `PROPPATCH`, `COPY`, `MOVE`, and `LOCK` (create and refresh); `GET`/`HEAD` use `http.ServeContent`:
 
 - `DELETE`, `PROPPATCH`, `LOCK`, and `MOVE` evaluate `If-Match`, `If-Unmodified-Since`, and `If-None-Match` against the request target. `COPY` and `MOVE` evaluate them against the **source**. Evaluation follows the RFC 9110 §13.2.2 order and fails with `412 Precondition Failed`.
-- Preconditions are evaluated after authorization, path validation, and lock confirmation, and before any state change.
+- Preconditions are evaluated after authorization, path validation, and lock confirmation (`LOCK` has none), and before any state change.
+- If the target of `DELETE`, `PROPPATCH`, `COPY`, or `MOVE` does not exist, preconditions are ignored and the method returns `404` (RFC 9110 §13.2.1). `PUT` and `LOCK` can create the resource, so `If-Match` on a missing target fails with `412`.
 - Collections have no ETag, so `If-Match: <etag>` never matches a collection, `If-Match: *` matches any existing resource, and `If-Unmodified-Since` uses `DAV:getlastmodified`.
 
 ---
@@ -484,7 +485,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 16-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 17-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
 - **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, 14, and 16 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
@@ -507,6 +508,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 14. Untagged `If` lists use the same two-step confirmation as tagged lists: the list is evaluated against the request's resources, then each target is confirmed separately, so locks are required only on targets that are actually locked (§5.4).
 15. Atomic file-onto-file overwrite: `COPY`/`MOVE` with `Overwrite: T` skip the up-front destination delete when neither side is a collection, relying on `rename(2)` or a staged commit to replace the destination atomically (§3.7).
 16. RFC 4918 §16 lock error bodies: `423` carries `<D:lock-token-submitted>` (lock confirmation) or `<D:no-conflicting-lock>` (`LOCK`) listing blocking lock roots, and `UNLOCK` checks the Request-URI against the lock's scope and returns `409` with `<D:lock-token-matches-request-uri/>` (§5.3, §5.4).
+17. RFC 9110 conditional requests on every mutating method: `If-Match`, `If-Unmodified-Since`, and `If-None-Match` are evaluated in §13.2.2 order for `PUT`, `DELETE`, `PROPPATCH`, `COPY`, `MOVE`, and `LOCK` (§4.3).
 
 ---
 
@@ -541,7 +543,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G21 | Medium | `If-Unmodified-Since` on `PUT`; `If-Match`/`If-Unmodified-Since`/`If-None-Match` on `DELETE`, `COPY`, `MOVE`, `PROPPATCH`, `LOCK` (§4.3) | Only `If-Match`/`If-None-Match` on `PUT` (and `GET`/`HEAD` via `http.ServeContent`) |
 | G5 | Low | Every `405` carries `Allow` (§3.2) | `Allow` is sent only on `OPTIONS` |
 | G9 | Low | Unrecognized methods return `501` (§3.2) | `405` |
 | G10 | Low | `Allow` and `DAV:supportedlock` reflect effective permissions (§3.3, §4.1) | Computed from resource type only; read-only resources advertise mutating methods and lock support |

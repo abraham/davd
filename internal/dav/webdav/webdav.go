@@ -413,6 +413,9 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request) (status i
 		}
 		return mapFSError(err, http.StatusMethodNotAllowed), err
 	}
+	if pStatus, pErr := h.checkPreconditions(ctx, r, reqPath, true); pErr != nil {
+		return pStatus, pErr
+	}
 	if err := h.FileSystem.RemoveAll(ctx, reqPath); err != nil {
 		return mapFSError(err, http.StatusMethodNotAllowed), err
 	}
@@ -440,7 +443,7 @@ func (h *Handler) handlePut(w http.ResponseWriter, r *http.Request) (status int,
 	}
 	defer release()
 
-	if pStatus, pErr := h.checkPutPreconditions(ctx, r, reqPath); pErr != nil {
+	if pStatus, pErr := h.checkPreconditions(ctx, r, reqPath, false); pErr != nil {
 		return pStatus, pErr
 	}
 
@@ -642,6 +645,9 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 			return status, err
 		}
 		defer release()
+		if pStatus, pErr := h.checkPreconditions(ctx, r, src, true); pErr != nil {
+			return pStatus, pErr
+		}
 
 		// Section 9.8.3 says that "The COPY method on a collection without a Depth
 		// header must act as if a Depth header with value "infinity" was included".
@@ -668,6 +674,9 @@ func (h *Handler) handleCopyMove(w http.ResponseWriter, r *http.Request) (status
 		return status, err
 	}
 	defer release()
+	if pStatus, pErr := h.checkPreconditions(ctx, r, src, true); pErr != nil {
+		return pStatus, pErr
+	}
 
 	// Section 9.9.2 says that "The MOVE method on a collection must act as if
 	// a "Depth: infinity" header was used on it. A client must not submit a
@@ -711,6 +720,13 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 	}
 
 	ctx := r.Context()
+	lockPath, status, err := h.stripPrefix(r.URL.Path)
+	if err != nil {
+		return status, err
+	}
+	if pStatus, pErr := h.checkPreconditions(ctx, r, lockPath, false); pErr != nil {
+		return pStatus, pErr
+	}
 	token, ld, now, created := "", LockDetails{}, time.Now(), false
 	if li == (lockInfo{}) {
 		// An empty lockInfo means to refresh the lock.
@@ -968,6 +984,9 @@ func (h *Handler) handleProppatch(w http.ResponseWriter, r *http.Request) (statu
 			return http.StatusNotFound, err
 		}
 		return mapFSError(err, http.StatusMethodNotAllowed), err
+	}
+	if pStatus, pErr := h.checkPreconditions(ctx, r, reqPath, true); pErr != nil {
+		return pStatus, pErr
 	}
 	patches, status, err := readProppatch(http.MaxBytesReader(w, r.Body, maxXMLBodyBytes))
 	if err != nil {

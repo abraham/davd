@@ -1023,6 +1023,75 @@ func TestLockErrorsCarryDAVErrorBodies(t *testing.T) {
 	}
 }
 
+func TestConditionalHeadersApplyToAllMutatingMethods(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupDAVEnv(t)
+
+	req := func(method, target string, body string, extra ...string) *httptest.ResponseRecorder {
+		t.Helper()
+		hdrs := map[string]string{}
+		for i := 0; i+1 < len(extra); i += 2 {
+			hdrs[extra[i]] = extra[i+1]
+		}
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		return doReq(h, method, target, rd, hdrs)
+	}
+	mustCode := func(rec *httptest.ResponseRecorder, want int, what string) {
+		t.Helper()
+		if rec.Code != want {
+			t.Errorf("%s = %d, want %d", what, rec.Code, want)
+		}
+	}
+	put := func(target string) string {
+		t.Helper()
+		rec := req(http.MethodPut, target, "x")
+		if rec.Code != http.StatusCreated && rec.Code != http.StatusNoContent {
+			t.Fatalf("PUT %s = %d", target, rec.Code)
+		}
+		return rec.Header().Get("ETag")
+	}
+	const past = "Mon, 01 Jan 1990 00:00:00 GMT"
+	const future = "Fri, 01 Jan 2100 00:00:00 GMT"
+	const proppatch = `<?xml version="1.0"?><D:propertyupdate xmlns:D="DAV:" xmlns:Z="urn:z"><D:set><D:prop><Z:p>v</Z:p></D:prop></D:set></D:propertyupdate>`
+	const lockBody = `<?xml version="1.0"?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockinfo>`
+
+	// PUT: If-Unmodified-Since, which If-Match overrides.
+	put("/dav/home/a.txt")
+	mustCode(req(http.MethodPut, "/dav/home/a.txt", "y", "If-Unmodified-Since", past), http.StatusPreconditionFailed, "PUT If-Unmodified-Since past")
+	mustCode(req(http.MethodPut, "/dav/home/a.txt", "y", "If-Unmodified-Since", "not a date"), http.StatusNoContent, "PUT unparsable If-Unmodified-Since")
+	etag := req(http.MethodHead, "/dav/home/a.txt", "").Header().Get("ETag")
+	mustCode(req(http.MethodPut, "/dav/home/a.txt", "z", "If-Match", etag, "If-Unmodified-Since", past), http.StatusNoContent, "PUT If-Match overrides If-Unmodified-Since")
+
+	// DELETE and PROPPATCH evaluate the Request-URI.
+	etag = put("/dav/home/b.txt")
+	mustCode(req(http.MethodDelete, "/dav/home/b.txt", "", "If-Match", `"stale"`), http.StatusPreconditionFailed, "DELETE stale If-Match")
+	mustCode(req("PROPPATCH", "/dav/home/b.txt", proppatch, "If-None-Match", "*"), http.StatusPreconditionFailed, "PROPPATCH If-None-Match *")
+	mustCode(req("PROPPATCH", "/dav/home/b.txt", proppatch, "If-Unmodified-Since", future), http.StatusMultiStatus, "PROPPATCH If-Unmodified-Since future")
+	mustCode(req(http.MethodDelete, "/dav/home/b.txt", "", "If-Match", etag), http.StatusNoContent, "DELETE current If-Match")
+	mustCode(req(http.MethodDelete, "/dav/home/b.txt", "", "If-Match", etag), http.StatusNotFound, "DELETE missing resource ignores If-Match")
+
+	// COPY and MOVE evaluate the source.
+	etag = put("/dav/home/c.txt")
+	mustCode(req("COPY", "/dav/home/c.txt", "", "Destination", "/dav/home/c2.txt", "If-Unmodified-Since", past), http.StatusPreconditionFailed, "COPY If-Unmodified-Since past")
+	mustCode(req("COPY", "/dav/home/c.txt", "", "Destination", "/dav/home/c2.txt", "If-Unmodified-Since", future), http.StatusCreated, "COPY If-Unmodified-Since future")
+	mustCode(req("MOVE", "/dav/home/c.txt", "", "Destination", "/dav/home/c3.txt", "If-Match", `"stale"`), http.StatusPreconditionFailed, "MOVE stale If-Match")
+	mustCode(req("MOVE", "/dav/home/c.txt", "", "Destination", "/dav/home/c3.txt", "If-Match", etag), http.StatusCreated, "MOVE current If-Match")
+
+	// Collections have no entity tag: only "*" matches.
+	// (Nested under a vault: top-level /home collections cannot be deleted over WebDAV.)
+	mustCode(req("MKCOL", "/dav/home/v", ""), http.StatusCreated, "MKCOL vault")
+	mustCode(req("MKCOL", "/dav/home/v/dir", ""), http.StatusCreated, "MKCOL dir")
+	mustCode(req(http.MethodDelete, "/dav/home/v/dir", "", "If-Match", `"anything"`), http.StatusPreconditionFailed, "DELETE collection with entity tag")
+	mustCode(req(http.MethodDelete, "/dav/home/v/dir", "", "If-Match", "*"), http.StatusNoContent, "DELETE collection with If-Match *")
+
+	// LOCK evaluates the Request-URI, including unmapped ones it would create.
+	mustCode(req("LOCK", "/dav/home/new.txt", lockBody, "If-Match", "*"), http.StatusPreconditionFailed, "LOCK unmapped with If-Match *")
+	mustCode(req("LOCK", "/dav/home/c3.txt", lockBody, "If-None-Match", "*"), http.StatusPreconditionFailed, "LOCK existing with If-None-Match *")
+}
+
 type sendfileSpyRecorder struct {
 	*httptest.ResponseRecorder
 	sawOSFileInReadFrom bool

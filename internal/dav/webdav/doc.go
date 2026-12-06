@@ -86,4 +86,8 @@
 //     Request-URI is within the lock's scope (LockLister.LockCovers) and returns
 //     409 <D:lock-token-matches-request-uri/>. Upstream sent plain-text bodies and
 //     released the lock even when the Request-URI was outside its scope.
+//  17. Conditional requests (webdav.go, davd_ext.go): checkPreconditions evaluates
+//     If-Match, If-Unmodified-Since, and If-None-Match in RFC 9110 §13.2.2 order
+//     for PUT, DELETE, PROPPATCH, COPY, MOVE, and LOCK; collections have no
+//     entity tag. Upstream evaluated no preconditions outside GET/HEAD.
 package webdav

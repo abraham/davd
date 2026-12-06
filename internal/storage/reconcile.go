@@ -17,7 +17,7 @@ import (
 	"github.com/abraham/davd/internal/audit"
 )
 
-// ReconcileInterval is the fixed daily reconciliation cadence (§4.2).
+// ReconcileInterval is the fixed daily reconciliation cadence (STORAGE.md §7.5).
 const ReconcileInterval = 24 * time.Hour
 
 // ReconcileReport summarizes a quota & Unicode NFC reconciliation scan.
@@ -31,7 +31,7 @@ type ReconcileReport struct {
 
 // Reconcile walks all user homes (users/*) and shared spaces (shares/*) under localStore,
 // heals any quota drift in quotaMgr + persisted usage counters, and reports any non-NFC
-// filenames created out-of-band (§4.1, §4.2).
+// filenames created out-of-band (STORAGE.md §7.5).
 func Reconcile(ctx context.Context, localStore *LocalStore, quotaMgr *QuotaManager, flusher func(context.Context) error, logger *slog.Logger) (*ReconcileReport, error) {
 	if logger == nil {
 		logger = slog.Default()
@@ -107,7 +107,7 @@ func Reconcile(ctx context.Context, localStore *LocalStore, quotaMgr *QuotaManag
 	return report, nil
 }
 
-// RunReconciler runs an initial startup reconciliation scan and repeats daily until ctx is cancelled (§4.2).
+// RunReconciler runs an initial startup reconciliation scan and repeats daily until ctx is cancelled (STORAGE.md §7.5).
 func RunReconciler(ctx context.Context, localStore *LocalStore, quotaMgr *QuotaManager, flusher func(context.Context) error, logger *slog.Logger) {
 	if logger == nil {
 		logger = slog.Default()

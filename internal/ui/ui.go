@@ -174,7 +174,7 @@ func renderTemplateStatus(w http.ResponseWriter, tmpl *template.Template, status
 	return err
 }
 
-// StaticHandler serves embedded static CSS assets under /_/static/.
+// StaticHandler serves embedded static CSS and JS assets under /_/static/.
 func StaticHandler() http.Handler {
 	sub, err := fs.Sub(content, "static")
 	if err != nil {

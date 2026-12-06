@@ -1,3 +1,10 @@
+{{define "copyButton"}}<button type="button" class="btn btn-copy" data-copy aria-label="Copy to clipboard" title="Copy to clipboard" hidden>
+  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <g class="copy-icon"><rect x="8" y="8" width="13" height="13" rx="2"></rect><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"></path></g>
+    <path class="check-icon" d="m5 12 4 4L19 6"></path>
+  </svg>
+  <span class="sr-only" data-copy-status aria-live="polite">Copy</span>
+</button>{{end}}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -5,6 +12,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{.Name}} — davd</title>
   <link rel="stylesheet" href="/_/static/style.css">
+  <script src="/_/static/copy.js" defer></script>
 </head>
 <body>
 <main>
@@ -34,21 +42,23 @@
   <section class="banner banner-success">
     <h2>New App Password Created ({{.MintedToken.Name}})</h2>
     <p>Copy this password now. It will not be shown again.</p>
-    <code class="token-value">{{.MintedToken.Plaintext}}</code>
-    <p class="muted">
-      URL: <code>{{.MintedToken.DAVURL}}</code><br>
-      Suggested username: <code>{{.SuggestedUsername}}</code>
-      {{if .MintedToken.ReadOnly}}&middot; <span class="badge">Read-only</span>{{end}}
-    </p>
+    <div class="copy-row">
+      <code class="token-value">{{.MintedToken.Plaintext}}</code>{{template "copyButton" .}}
+    </div>
+    <div class="muted copy-lines">
+      <div class="copy-row">URL: <code>{{.MintedToken.DAVURL}}</code>{{template "copyButton" .}}</div>
+      <div class="copy-row">Suggested username: <code>{{.SuggestedUsername}}</code>{{template "copyButton" .}}</div>
+      {{if .MintedToken.ReadOnly}}<div><span class="badge">Read-only</span></div>{{end}}
+    </div>
     <h3>Connection Snippets</h3>
     <p class="muted"><strong>macOS Finder</strong> (Go &rarr; Connect to Server, &#8984;K):</p>
-    <pre>{{.MintedToken.DAVURL}}</pre>
+    <div class="copy-row"><pre>{{.MintedToken.DAVURL}}</pre>{{template "copyButton" .}}</div>
     <p class="muted"><strong>Windows File Explorer</strong> (Map Network Drive):</p>
-    <pre>net use Z: "{{.MintedToken.DAVURL}}" /user:{{.SuggestedUsername}} "{{.MintedToken.Plaintext}}"</pre>
+    <div class="copy-row"><pre>net use Z: "{{.MintedToken.DAVURL}}" /user:{{.SuggestedUsername}} "{{.MintedToken.Plaintext}}"</pre>{{template "copyButton" .}}</div>
     <p class="muted"><strong>Linux (davfs2 / GNOME Files)</strong>:</p>
-    <pre>{{.MintedToken.DAVURL}}</pre>
+    <div class="copy-row"><pre>{{.MintedToken.DAVURL}}</pre>{{template "copyButton" .}}</div>
     <p class="muted"><strong>rclone</strong>:</p>
-    <pre>rclone config create davd webdav url="{{.MintedToken.DAVURL}}" vendor=other user="{{.SuggestedUsername}}" pass="$(rclone obscure '{{.MintedToken.Plaintext}}')"</pre>
+    <div class="copy-row"><pre>rclone config create davd webdav url="{{.MintedToken.DAVURL}}" vendor=other user="{{.SuggestedUsername}}" pass="$(rclone obscure '{{.MintedToken.Plaintext}}')"</pre>{{template "copyButton" .}}</div>
   </section>
   {{end}}
 
@@ -60,20 +70,20 @@
         <span class="badge">{{.ActiveTokenCount}} {{if eq .ActiveTokenCount 1}}active app password{{else}}active app passwords{{end}}</span>
       </div>
     </div>
-    <p class="muted vault-url-row">
-      WebDAV URL: <code>{{.DAVURL}}</code><br>
-      Username: <code>{{.SuggestedUsername}}</code>
-    </p>
+    <div class="muted copy-lines vault-url-row">
+      <div class="copy-row">WebDAV URL: <code>{{.DAVURL}}</code>{{template "copyButton" .}}</div>
+      <div class="copy-row">Username: <code>{{.SuggestedUsername}}</code>{{template "copyButton" .}}</div>
+    </div>
     <details class="snippets-disclosure">
       <summary>Connection snippets (Finder, Windows, Linux, rclone)</summary>
       <h3>macOS Finder</h3>
-      <pre>{{.DAVURL}}</pre>
+      <div class="copy-row"><pre>{{.DAVURL}}</pre>{{template "copyButton" .}}</div>
       <h3>Windows</h3>
-      <pre>net use Z: "{{.DAVURL}}" /user:{{.SuggestedUsername}} *</pre>
+      <div class="copy-row"><pre>net use Z: "{{.DAVURL}}" /user:{{.SuggestedUsername}} *</pre>{{template "copyButton" .}}</div>
       <h3>Linux (GNOME Files / KDE Dolphin)</h3>
-      <pre>{{.DAVURL}}</pre>
+      <div class="copy-row"><pre>{{.DAVURL}}</pre>{{template "copyButton" .}}</div>
       <h3>rclone</h3>
-      <pre>rclone config create davd webdav url="{{.DAVURL}}" vendor=other user="{{.SuggestedUsername}}"</pre>
+      <div class="copy-row"><pre>rclone config create davd webdav url="{{.DAVURL}}" vendor=other user="{{.SuggestedUsername}}"</pre>{{template "copyButton" .}}</div>
     </details>
   </section>
 

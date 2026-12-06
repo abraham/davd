@@ -326,7 +326,7 @@ Because App Passwords do not present a fresh IdP token on each request, `davd` t
 
 ## 4. Method 3: Browser Portal Session (OIDC Authorization Code + PKCE)
 
-The built-in web portal lets users manage vaults and mint/revoke App Passwords without any client-side JavaScript.
+The built-in web portal lets users manage vaults and mint/revoke App Passwords without requiring client-side JavaScript. The only script is the self-hosted `/_/static/copy.js`, which progressively adds Copy-to-clipboard buttons to the WebDAV URL, username, and connection snippets on the vault page; the buttons stay hidden when scripts or the Clipboard API are unavailable.
 
 ### 4.1 Portal Login & Step-Up Flow
 
@@ -405,7 +405,7 @@ All portal cookies are authenticated and encrypted using HKDF-derived keys from 
 | `__Host-davd-flash` | 5 minutes | One-time newly minted plaintext App Password or error message (cleared on first read) |
 
 Browser defenses enforced on `/_/*`:
-- **CSP**: `default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'` (all `POST` handlers redirect strictly same-origin so `form-action 'self'` is never violated; OIDC redirects occur only from `GET` links). The single exception is the OAuth consent page (`GET /_/oauth/authorize`), whose `form-action` additionally allows the one pre-validated client redirect target (§2.4).
+- **CSP**: `default-src 'none'; script-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'` (all `POST` handlers redirect strictly same-origin so `form-action 'self'` is never violated; OIDC redirects occur only from `GET` links). The single exception is the OAuth consent page (`GET /_/oauth/authorize`), whose `form-action` additionally allows the one pre-validated client redirect target (§2.4).
 - **Headers**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` (for all non-static responses).
 - **CSRF**: Go stdlib `http.CrossOriginProtection` (`Sec-Fetch-Site` + `Origin` against configured `public_url`).
 - **Same-origin isolation from `/dav/*`**: All WebDAV `GET` responses serve `Content-Security-Policy: sandbox; default-src 'none'` (opaque origin), preventing user-uploaded files from accessing portal cookies or endpoints.

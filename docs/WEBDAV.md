@@ -143,7 +143,7 @@ sequenceDiagram
 | `LOCK` | Yes | Exclusive & shared write locks; create (`200`/`201`) or empty-body refresh (`200`) |
 | `UNLOCK` | Yes | Releases caller-owned lock (`204`) |
 | `POST` | **Rejected** | Always `405 Method Not Allowed` from the WebDAV engine, with an `Allow` header that never lists `POST` (upstream `x/net/webdav` served `POST` like `GET`) |
-| Any other method | **Rejected** | `501 Not Implemented` for methods `davd` does not recognize, per RFC 9110 §9.1 (gap G9) |
+| Any other method | **Rejected** | `501 Not Implemented` for methods `davd` does not implement (for example `PATCH`, `REPORT`, `SEARCH`), per RFC 9110 §9.1. Only `POST`, a recognized method that is never allowed, gets `405` |
 
 Every `405 Method Not Allowed` response MUST include an `Allow` header listing the methods permitted on the target, computed as in §3.3 (RFC 9110 §15.5.6). `ServeHTTP` adds it centrally to every `405`, whichever handler produced it.
 
@@ -485,7 +485,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 18-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 19-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
 - **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, 14, and 16 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
@@ -510,6 +510,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 16. RFC 4918 §16 lock error bodies: `423` carries `<D:lock-token-submitted>` (lock confirmation) or `<D:no-conflicting-lock>` (`LOCK`) listing blocking lock roots, and `UNLOCK` checks the Request-URI against the lock's scope and returns `409` with `<D:lock-token-matches-request-uri/>` (§5.3, §5.4).
 17. RFC 9110 conditional requests on every mutating method: `If-Match`, `If-Unmodified-Since`, and `If-None-Match` are evaluated in §13.2.2 order for `PUT`, `DELETE`, `PROPPATCH`, `COPY`, `MOVE`, and `LOCK` (§4.3).
 18. Every `405` response carries the target's `Allow` header, computed by the same `allowedMethods` helper as `OPTIONS`; `POST` is rejected inside the engine rather than by `dav.Handler` so the header can be computed (§3.2).
+19. Methods the engine does not implement return `501 Not Implemented` instead of `405` (RFC 9110 §9.1; §3.2).
 
 ---
 
@@ -544,7 +545,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G9 | Low | Unrecognized methods return `501` (§3.2) | `405` |
 | G10 | Low | `Allow` and `DAV:supportedlock` reflect effective permissions (§3.3, §4.1) | Computed from resource type only; read-only resources advertise mutating methods and lock support |
 | G12 | Low | Partial `DELETE`/`COPY` failures return `207` (§3.6, §3.7) | `DELETE` returns the first error's status; `COPY` returns a single status |
 | G13 | Low | `PROPPATCH` cap overflow returns `207` with `507`/`424` propstats (§3.8) | Top-level `507` |

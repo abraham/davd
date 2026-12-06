@@ -93,4 +93,6 @@
 //  18. Allow on 405 (webdav.go, davd_ext.go): ServeHTTP adds the target's Allow
 //     header, computed by allowedMethods (shared with OPTIONS), to every 405
 //     response (RFC 9110 §15.5.6). Upstream sent Allow only on OPTIONS.
+//  19. Unimplemented methods (webdav.go): methods the engine does not implement
+//     return 501 Not Implemented (RFC 9110 §9.1). Upstream returned 400.
 package webdav

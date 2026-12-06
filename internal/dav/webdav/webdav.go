@@ -99,7 +99,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		case "PROPPATCH":
 			status, err = h.handleProppatch(w, r)
 		default:
-			status, err = http.StatusMethodNotAllowed, errUnsupportedMethod
+			// RFC 9110 §9.1: methods the server does not implement get 501, not 405.
+			status, err = http.StatusNotImplemented, errUnsupportedMethod
 		}
 	}
 

@@ -106,7 +106,6 @@ func TestVirtualRootAndOptionsAndPostRejected(t *testing.T) {
 		{http.MethodPost, "/dav/home/a.txt", "OPTIONS, LOCK, PUT, MKCOL"},
 		{http.MethodGet, "/dav/home/", "OPTIONS, LOCK, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND"},
 		{"MKCOL", "/dav/home/", "OPTIONS, LOCK, DELETE, PROPPATCH, COPY, MOVE, UNLOCK, PROPFIND"},
-		{"BREW", "/dav/home/a.txt", "OPTIONS, LOCK, PUT, MKCOL"},
 	} {
 		rec := doReq(h, tc.method, tc.target, nil, nil)
 		if rec.Code != http.StatusMethodNotAllowed {
@@ -114,6 +113,13 @@ func TestVirtualRootAndOptionsAndPostRejected(t *testing.T) {
 		}
 		if got := rec.Header().Get("Allow"); got != tc.want {
 			t.Errorf("%s %s Allow = %q, want %q", tc.method, tc.target, got, tc.want)
+		}
+	}
+
+	// Methods davd does not implement get 501, not 405 (RFC 9110 §9.1).
+	for _, method := range []string{"BREW", "REPORT", "SEARCH", http.MethodPatch} {
+		if rec := doReq(h, method, "/dav/home/a.txt", nil, nil); rec.Code != http.StatusNotImplemented {
+			t.Errorf("%s status = %d, want 501", method, rec.Code)
 		}
 	}
 

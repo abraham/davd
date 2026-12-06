@@ -19,7 +19,7 @@ This specification is normative. Where the current implementation does not yet m
 | **Credential scoping** | Segment-boundary `path_prefix` enforcement + filtered ancestor listings | Implemented |
 | **Atomic staged `PUT`** | Per-root `.davd-tmp/` staging with explicit `Commit()`, preconditions, and early quota `507` | Implemented |
 | **Streaming `PROPFIND` + gzip** | Batched `ReadDir(256)` walk, zero-reflection live-prop streaming, `gzip.BestSpeed` | Implemented |
-| **Per-root Class 2 locking** | One in-memory `LockSystem` per physical storage root (`LockManager`) with per-principal caps | Partial — see §10 (G14) |
+| **Per-root Class 2 locking** | One in-memory `LockSystem` per physical storage root (`LockManager`) with per-principal caps | Implemented |
 | **`Destination` & `Overwrite` hardening** | Origin validation against `public_url`, path-only rewrite, cross-mount copy + delete `MOVE` | Implemented |
 | **Zero-copy `GET`/`HEAD` + XSS defense** | Bare `*os.File` → `http.ServeContent` (`sendfile`) with `CSP: sandbox`, `nosniff`, `attachment` | Implemented |
 | **Upstream fork security tracking** | Pinned upstream commit + weekly diff workflow (`.github/workflows/upstream-webdav-diff.yml`) | Implemented |
@@ -381,7 +381,7 @@ Expired locks are reaped lazily before every `Create`, `Refresh`, `Unlock`, `Con
   - Supports `<D:locktype><D:write/></D:locktype>` with either `<D:exclusive/>` or `<D:shared/>` scope; other scopes/types return `501 Not Implemented`.
   - `Depth` MUST be `0`, `infinity`, or omitted (defaults to `infinity`; `400 Bad Request` otherwise).
   - Target MUST be within `path_prefix` and on a writable mount (`403 Forbidden` otherwise).
-  - A conflicting lock (on the target, on an ancestor with depth `infinity`, or on a descendant when requesting depth `infinity`) returns `423 Locked` with a `<D:no-conflicting-lock>` error body listing the conflicting lock root (RFC 4918 §9.10.6, §16; gap G14).
+  - A conflicting lock (on the target, on an ancestor with depth `infinity`, or on a descendant when requesting depth `infinity`) returns `423 Locked` with a `<D:no-conflicting-lock>` error body listing the conflicting lock roots (RFC 4918 §9.10.6, §16). The per-principal lock cap is not a conflict and gets no such body (§5.2).
   - If the target resource does not exist, `davd` creates an empty file via `StagedFileSystem` (`409 Conflict` if the parent directory does not exist), releases the lock on failure, and responds with **`201 Created`** and `Lock-Token: <urn:uuid:...>`. If the resource already exists, responds with **`200 OK`** and `Lock-Token: <urn:uuid:...>`. Both responses carry a `<D:prop><D:lockdiscovery>` body describing the new lock, including the granted (clamped) `timeout`.
 - **Refresh `LOCK`** (empty request body):
   - Extracts the single lock token from the `If` header (`400 Bad Request` if missing/malformed).
@@ -389,7 +389,7 @@ Expired locks are reaped lazily before every `Create`, `Refresh`, `Unlock`, `Con
 - **`UNLOCK`**:
   - Requires `Lock-Token: <token>` coded-URL format (`400 Bad Request` otherwise).
   - The Request-URI may be **any** resource within the lock's scope, not only the lock root (RFC 4918 §9.11).
-  - Returns `204 No Content` on success, `403 Forbidden` if owned by another principal (the token is valid but the caller lacks permission to release it, RFC 4918 §9.11.1), and `409 Conflict` with a `<D:lock-token-matches-request-uri>` error body if the lock does not exist, has expired, or does not cover the Request-URI (gap G14).
+  - Returns `204 No Content` on success, `403 Forbidden` if owned by another principal (the token is valid but the caller lacks permission to release it, RFC 4918 §9.11.1), and `409 Conflict` with a `<D:lock-token-matches-request-uri>` error body if the lock does not exist, has expired, or does not cover the Request-URI. A mismatched Request-URI never releases the lock.
 
 ### 5.4 `If` Header Evaluation & Lock-Token Submission
 
@@ -416,7 +416,7 @@ The request's **affected set** is:
 | `DELETE`, `MOVE` (source) | Source **and every member** (depth `infinity`), and the source's parent collection |
 | `COPY`, `MOVE` (destination) | Destination and, if it exists and is overwritten, **every member**, and the destination's parent collection |
 
-For every unexpired lock that covers any resource in the affected set, the caller MUST have submitted that lock's token somewhere in the `If` header, and MUST own it. A lock covers a resource when it is rooted at the resource, or rooted at an ancestor with depth `infinity`. A lock on a collection, of any depth, also covers that collection's **membership**: adding or removing an internal member of a locked collection requires its token (RFC 4918 §7.4). Otherwise the request fails with `423 Locked` and a `<D:lock-token-submitted>` error body listing the root of each unsatisfied lock (gap G14).
+For every unexpired lock that covers any resource in the affected set, the caller MUST have submitted that lock's token somewhere in the `If` header, and MUST own it. A lock covers a resource when it is rooted at the resource, or rooted at an ancestor with depth `infinity`. A lock on a collection, of any depth, also covers that collection's **membership**: adding or removing an internal member of a locked collection requires its token (RFC 4918 §7.4). Otherwise the request fails with `423 Locked` and a `<D:lock-token-submitted>` error body listing the root of each unsatisfied lock, as `/dav/...` hrefs. If the blocking lock cannot be identified (a conflict with another request's temporary lock), the body names the request's targets instead.
 
 - A token is required only for resources that are actually locked. Submitting the source's token is sufficient to `MOVE` a locked file to an unlocked destination. After a list matches in (A), `confirmIfList` confirms each target separately: a target covered by a submitted, caller-owned token is confirmed with that token, and an uncovered target gets a temporary lock, which fails with `423` if anyone else holds a lock on it.
 - **Implementation via temporary locks**: `confirmLocks` enforces (B) by acquiring temporary locks on the affected resources for the duration of the request, exempting locks whose tokens the caller submitted. The temporary locks MUST be taken on the real Request-URI and `Destination`, never on `If`-tag resources. For `DELETE`, the `MOVE` source, and `COPY`/`MOVE` destinations they have depth `infinity` when the request submits no lock tokens. Otherwise they are zero-depth, because a depth-infinity temporary lock would conflict with the caller's own submitted member locks; the member check below then honors those tokens. Temporary locks are marked `LockDetails.Temporary`.
@@ -484,10 +484,10 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 15-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 16-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
-- **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, and 14 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
+- **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, 14, and 16 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
 
 ### 8.2 Tracked Divergences from Upstream
 
@@ -506,6 +506,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 13. `MKCOL` rejects any request body with `415`, including chunked bodies of unknown length, by probing for a single byte (§3.6).
 14. Untagged `If` lists use the same two-step confirmation as tagged lists: the list is evaluated against the request's resources, then each target is confirmed separately, so locks are required only on targets that are actually locked (§5.4).
 15. Atomic file-onto-file overwrite: `COPY`/`MOVE` with `Overwrite: T` skip the up-front destination delete when neither side is a collection, relying on `rename(2)` or a staged commit to replace the destination atomically (§3.7).
+16. RFC 4918 §16 lock error bodies: `423` carries `<D:lock-token-submitted>` (lock confirmation) or `<D:no-conflicting-lock>` (`LOCK`) listing blocking lock roots, and `UNLOCK` checks the Request-URI against the lock's scope and returns `409` with `<D:lock-token-matches-request-uri/>` (§5.3, §5.4).
 
 ---
 
@@ -540,7 +541,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G14 | Medium | `423` and `409` lock errors carry RFC 4918 §16 `<D:error>` bodies (§5.3, §5.4) | Plain-text status bodies |
 | G21 | Medium | `If-Unmodified-Since` on `PUT`; `If-Match`/`If-Unmodified-Since`/`If-None-Match` on `DELETE`, `COPY`, `MOVE`, `PROPPATCH`, `LOCK` (§4.3) | Only `If-Match`/`If-None-Match` on `PUT` (and `GET`/`HEAD` via `http.ServeContent`) |
 | G5 | Low | Every `405` carries `Allow` (§3.2) | `Allow` is sent only on `OPTIONS` |
 | G9 | Low | Unrecognized methods return `501` (§3.2) | `405` |

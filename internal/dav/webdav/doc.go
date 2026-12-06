@@ -80,4 +80,10 @@
 //     commits a staged write over it, instead of deleting it first. A failed
 //     overwrite therefore leaves the original destination intact. Upstream always
 //     ran RemoveAll(dst) before copying or renaming.
+//  16. Lock error bodies (webdav.go, davd_ext.go, lock.go): 423 responses carry
+//     RFC 4918 §16 <D:lock-token-submitted> or <D:no-conflicting-lock> elements
+//     listing the blocking lock roots, found via LockLister. UNLOCK verifies the
+//     Request-URI is within the lock's scope (LockLister.LockCovers) and returns
+//     409 <D:lock-token-matches-request-uri/>. Upstream sent plain-text bodies and
+//     released the lock even when the Request-URI was outside its scope.
 package webdav

@@ -104,9 +104,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if status != 0 {
-		w.WriteHeader(status)
-		if status != http.StatusNoContent {
-			w.Write([]byte(StatusText(status)))
+		var de *davError
+		if errors.As(err, &de) {
+			writeDAVError(w, status, de)
+		} else {
+			w.WriteHeader(status)
+			if status != http.StatusNoContent {
+				w.Write([]byte(StatusText(status)))
+			}
 		}
 	}
 	if h.Logger != nil {
@@ -135,16 +140,22 @@ func (h *Handler) lock(now time.Time, root string, zeroDepth bool) (token string
 
 func (h *Handler) confirmLocks(r *http.Request, src, dst string) (release func(), status int, err error) {
 	scope := h.lockScopeFor(r, src, dst)
-	release, status, err = h.confirmTargetLocks(r, src, dst, scope)
-	if err != nil {
-		return nil, status, err
-	}
 	var submitted []string
 	if ih, ok := parseIfHeader(r.Header.Get("If")); ok {
 		submitted = ih.submittedTokens()
 	}
+	release, status, err = h.confirmTargetLocks(r, src, dst, scope)
+	if err != nil {
+		if status == StatusLocked {
+			err = h.lockTokenSubmittedError(src, dst, scope, submitted, err)
+		}
+		return nil, status, err
+	}
 	if status, err := h.checkLockScope(time.Now(), src, dst, scope, submitted); err != nil {
 		release()
+		if status == StatusLocked {
+			err = h.lockTokenSubmittedError(src, dst, scope, submitted, err)
+		}
 		return nil, status, err
 	}
 	return release, 0, nil
@@ -744,6 +755,9 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 				submitted = ih.submittedTokens()
 			}
 			if status, err := h.checkLockScope(now, reqPath, "", lockScope{srcParent: true}, submitted); err != nil {
+				if status == StatusLocked {
+					err = h.lockTokenSubmittedError(reqPath, "", lockScope{srcParent: true}, submitted, err)
+				}
 				return status, err
 			}
 		}
@@ -756,6 +770,11 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 		}
 		token, err = h.LockSystem.Create(now, ld)
 		if err != nil {
+			if err == ErrLocked {
+				// Exactly ErrLocked is a lock conflict; wrapped variants (such as the
+				// per-principal lock cap) are not, and get no conflict body.
+				return StatusLocked, h.noConflictingLockError(now, ld, err)
+			}
 			if errors.Is(err, ErrLocked) {
 				return StatusLocked, err
 			}
@@ -827,8 +846,17 @@ func (h *Handler) handleUnlock(w http.ResponseWriter, r *http.Request) (status i
 		return http.StatusBadRequest, errInvalidLockToken
 	}
 	t = t[1 : len(t)-1]
+	reqPath, status, err := h.stripPrefix(r.URL.Path)
+	if err != nil {
+		return status, err
+	}
 
-	switch err = h.LockSystem.Unlock(time.Now(), t); err {
+	// RFC 4918 §9.11.1: the Request-URI must be within the scope of the lock.
+	now := time.Now()
+	if lister, ok := h.LockSystem.(LockLister); ok && !lister.LockCovers(now, t, reqPath) {
+		return http.StatusConflict, &davError{condition: "lock-token-matches-request-uri", err: ErrNoSuchLock}
+	}
+	switch err = h.LockSystem.Unlock(now, t); err {
 	case nil:
 		return http.StatusNoContent, err
 	case ErrForbidden:
@@ -836,7 +864,7 @@ func (h *Handler) handleUnlock(w http.ResponseWriter, r *http.Request) (status i
 	case ErrLocked:
 		return StatusLocked, err
 	case ErrNoSuchLock:
-		return http.StatusConflict, err
+		return http.StatusConflict, &davError{condition: "lock-token-matches-request-uri", err: err}
 	default:
 		return http.StatusInternalServerError, err
 	}

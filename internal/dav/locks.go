@@ -420,7 +420,7 @@ func (c *compositeLockSystem) CheckScope(now time.Time, name string, members, pa
 
 // LocksFor implements webdav.LockLister. Lock roots are returned as virtual
 // paths, and tokens are disclosed only for the request principal's own locks.
-func (c *compositeLockSystem) LocksFor(now time.Time, name string) []webdav.ActiveLock {
+func (c *compositeLockSystem) LocksFor(now time.Time, name string, members bool) []webdav.ActiveLock {
 	mt, rel, ok := c.resolve(name)
 	if !ok {
 		return nil
@@ -432,7 +432,7 @@ func (c *compositeLockSystem) LocksFor(now time.Time, name string) []webdav.Acti
 	if !ok {
 		return nil
 	}
-	locks := lister.LocksFor(now, rel)
+	locks := lister.LocksFor(now, rel, members)
 	if len(locks) == 0 {
 		return nil
 	}
@@ -451,6 +451,26 @@ func (c *compositeLockSystem) LocksFor(now time.Time, name string) []webdav.Acti
 		locks[i].Details.Root = path.Join(mt.Prefix, locks[i].Details.Root)
 	}
 	return locks
+}
+
+// LockCovers implements webdav.LockLister for a token issued in name's storage root.
+func (c *compositeLockSystem) LockCovers(now time.Time, token, name string) bool {
+	mt, rel, ok := c.resolve(name)
+	if !ok {
+		return false
+	}
+	c.mgr.mu.Lock()
+	c.mgr.reapExpiredLocked(now)
+	rec, ok := c.mgr.tokens[token]
+	if !ok || rec.rootKey != mt.RootKey {
+		c.mgr.mu.Unlock()
+		return false
+	}
+	raw := rec.rawToken
+	store := c.mgr.getStoreLocked(mt.RootKey)
+	c.mgr.mu.Unlock()
+	lister, ok := store.(webdav.LockLister)
+	return ok && lister.LockCovers(now, raw, rel)
 }
 
 // RemoveLocks implements webdav.LockRemover for every principal's locks in the

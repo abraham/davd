@@ -376,8 +376,17 @@ func (m *memLS) CheckScope(now time.Time, name string, members, parent bool, sub
 	return nil
 }
 
+// LockCovers implements LockLister.
+func (m *memLS) LockCovers(now time.Time, token, name string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.collectExpiredNodes(now)
+	n := m.byToken[token]
+	return n != nil && !n.details.Temporary && nodeCovers(n, slashClean(name))
+}
+
 // LocksFor implements LockLister.
-func (m *memLS) LocksFor(now time.Time, name string) []ActiveLock {
+func (m *memLS) LocksFor(now time.Time, name string, members bool) []ActiveLock {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.collectExpiredNodes(now)
@@ -393,7 +402,8 @@ func (m *memLS) LocksFor(now time.Time, name string) []ActiveLock {
 		}
 		out = append(out, ActiveLock{Token: n.token, Details: d})
 	}
-	walkToRoot(slashClean(name), func(name0 string, first bool) bool {
+	name = slashClean(name)
+	walkToRoot(name, func(name0 string, first bool) bool {
 		n := m.byName[name0]
 		if n == nil {
 			return true
@@ -406,6 +416,17 @@ func (m *memLS) LocksFor(now time.Time, name string) []ActiveLock {
 		}
 		return true
 	})
+	if members {
+		memberPrefix := name + "/"
+		if name == "/" {
+			memberPrefix = "/"
+		}
+		for _, n := range m.byToken {
+			if root := n.details.Root; root != name && strings.HasPrefix(root, memberPrefix) {
+				add(n, true)
+			}
+		}
+	}
 	return out
 }
 

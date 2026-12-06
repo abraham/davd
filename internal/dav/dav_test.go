@@ -950,6 +950,79 @@ func TestUntaggedIfListsConfirmOnlyLockedTargets(t *testing.T) {
 	mustCode(req("bob", http.MethodPut, "/dav/shared/team/b.txt", "x", "If", "("+b+")"), http.StatusPreconditionFailed, "Bob PUT with Alice's token")
 }
 
+func TestLockErrorsCarryDAVErrorBodies(t *testing.T) {
+	t.Parallel()
+	h, _, _ := setupDAVEnv(t)
+
+	lockBody := `<?xml version="1.0" encoding="utf-8"?>
+<D:lockinfo xmlns:D="DAV:">
+  <D:lockscope><D:exclusive/></D:lockscope>
+  <D:locktype><D:write/></D:locktype>
+</D:lockinfo>`
+	do := func(user, method, target, body string, extra ...string) *httptest.ResponseRecorder {
+		t.Helper()
+		hdrs := map[string]string{"X-Test-User": user, "X-Test-Share": "team"}
+		for i := 0; i+1 < len(extra); i += 2 {
+			hdrs[extra[i]] = extra[i+1]
+		}
+		var rd io.Reader
+		if body != "" {
+			rd = strings.NewReader(body)
+		}
+		return doReq(h, method, target, rd, hdrs)
+	}
+	ok := func(rec *httptest.ResponseRecorder, what string) {
+		t.Helper()
+		if rec.Code >= 300 {
+			t.Fatalf("%s = %d", what, rec.Code)
+		}
+	}
+	wantError := func(rec *httptest.ResponseRecorder, status int, element, what string) {
+		t.Helper()
+		if rec.Code != status {
+			t.Errorf("%s = %d, want %d", what, rec.Code, status)
+			return
+		}
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/xml") {
+			t.Errorf("%s Content-Type = %q, want application/xml", what, ct)
+		}
+		if body := rec.Body.String(); !strings.Contains(body, `<D:error xmlns:D="DAV:">`) || !strings.Contains(body, element) {
+			t.Errorf("%s body missing %s: %s", what, element, body)
+		}
+	}
+
+	ok(do("alice", "MKCOL", "/dav/shared/team/d", ""), "MKCOL d")
+	ok(do("alice", "MKCOL", "/dav/shared/team/p", ""), "MKCOL p")
+	ok(do("alice", http.MethodPut, "/dav/shared/team/d/m.txt", "m"), "PUT d/m.txt")
+	fileLock := do("alice", "LOCK", "/dav/shared/team/my%20file.txt", lockBody, "Depth", "0")
+	ok(fileLock, "LOCK my file.txt")
+	token := fileLock.Header().Get("Lock-Token")
+	ok(do("alice", "LOCK", "/dav/shared/team/d/m.txt", lockBody, "Depth", "0"), "LOCK d/m.txt")
+	ok(do("alice", "LOCK", "/dav/shared/team/p", lockBody, "Depth", "0"), "LOCK p")
+
+	wantError(do("bob", http.MethodPut, "/dav/shared/team/my%20file.txt", "b"), http.StatusLocked,
+		"<D:lock-token-submitted><D:href>/dav/shared/team/my%20file.txt</D:href></D:lock-token-submitted>", "Bob PUT locked file")
+	wantError(do("bob", http.MethodDelete, "/dav/shared/team/d", ""), http.StatusLocked,
+		"<D:lock-token-submitted><D:href>/dav/shared/team/d/m.txt</D:href></D:lock-token-submitted>", "Bob DELETE collection with locked member")
+	wantError(do("bob", http.MethodPut, "/dav/shared/team/p/new.txt", "b"), http.StatusLocked,
+		"<D:lock-token-submitted><D:href>/dav/shared/team/p</D:href></D:lock-token-submitted>", "Bob PUT into locked collection")
+	wantError(do("bob", "LOCK", "/dav/shared/team/my%20file.txt", lockBody), http.StatusLocked,
+		"<D:no-conflicting-lock><D:href>/dav/shared/team/my%20file.txt</D:href></D:no-conflicting-lock>", "Bob conflicting LOCK")
+
+	// UNLOCK must name a resource within the lock's scope; the lock survives a mismatch.
+	wantError(do("alice", "UNLOCK", "/dav/shared/team/d/m.txt", "", "Lock-Token", token), http.StatusConflict,
+		"<D:lock-token-matches-request-uri/>", "UNLOCK outside lock scope")
+	if code := do("bob", http.MethodPut, "/dav/shared/team/my%20file.txt", "b").Code; code != http.StatusLocked {
+		t.Errorf("lock released by mismatched UNLOCK (Bob PUT = %d)", code)
+	}
+	if code := do("bob", "UNLOCK", "/dav/shared/team/my%20file.txt", "", "Lock-Token", token).Code; code != http.StatusForbidden {
+		t.Errorf("Bob UNLOCK of Alice's lock = %d, want 403", code)
+	}
+	if code := do("alice", "UNLOCK", "/dav/shared/team/my%20file.txt", "", "Lock-Token", token).Code; code != http.StatusNoContent {
+		t.Errorf("Alice UNLOCK = %d, want 204", code)
+	}
+}
+
 type sendfileSpyRecorder struct {
 	*httptest.ResponseRecorder
 	sawOSFileInReadFrom bool

@@ -9,7 +9,10 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -777,11 +780,16 @@ type ActiveLock struct {
 }
 
 // LockLister is optionally implemented by a LockSystem to report the locks
-// covering a resource for DAV:lockdiscovery (RFC 4918 §15.8).
+// covering a resource, for DAV:lockdiscovery (RFC 4918 §15.8) and for the hrefs
+// in RFC 4918 §16 lock error bodies.
 type LockLister interface {
 	// LocksFor returns the non-temporary locks rooted at name and the
-	// depth-infinity locks rooted at its ancestors.
-	LocksFor(now time.Time, name string) []ActiveLock
+	// depth-infinity locks rooted at its ancestors, plus, when members is true,
+	// the locks rooted strictly below name.
+	LocksFor(now time.Time, name string, members bool) []ActiveLock
+	// LockCovers reports whether token identifies a non-temporary lock whose
+	// scope covers name, regardless of which principal owns it.
+	LockCovers(now time.Time, token, name string) bool
 }
 
 type hrefPrefixKey struct{}
@@ -796,7 +804,7 @@ func findLockDiscovery(ctx context.Context, fs FileSystem, ls LockSystem, name s
 	if !ok {
 		return "", nil
 	}
-	locks := lister.LocksFor(time.Now(), name)
+	locks := lister.LocksFor(time.Now(), name, false)
 	if len(locks) == 0 {
 		return "", nil
 	}
@@ -806,4 +814,111 @@ func findLockDiscovery(ctx context.Context, fs FileSystem, ls LockSystem, name s
 		b = appendActiveLock(b, prefix, al)
 	}
 	return string(b), nil
+}
+
+// davError carries an RFC 4918 §16 precondition or postcondition element that
+// ServeHTTP renders as an application/xml <D:error> body.
+type davError struct {
+	condition string
+	hrefs     []string
+	err       error
+}
+
+func (e *davError) Error() string { return e.err.Error() }
+func (e *davError) Unwrap() error { return e.err }
+
+func writeDAVError(w http.ResponseWriter, status int, e *davError) {
+	b := []byte(`<?xml version="1.0" encoding="utf-8"?>` + "\n" + `<D:error xmlns:D="DAV:"><D:`)
+	b = append(b, e.condition...)
+	if len(e.hrefs) == 0 {
+		b = append(b, "/></D:error>"...)
+	} else {
+		b = append(b, '>')
+		for _, href := range e.hrefs {
+			b = append(b, "<D:href>"...)
+			b = append(b, escape(href)...)
+			b = append(b, "</D:href>"...)
+		}
+		b = append(b, "</D:"...)
+		b = append(b, e.condition...)
+		b = append(b, "></D:error>"...)
+	}
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = w.Write(b)
+}
+
+func (h *Handler) href(name string) string {
+	return (&url.URL{Path: path.Join("/", h.Prefix, name)}).EscapedPath()
+}
+
+// lockTokenSubmittedError wraps a 423 from lock confirmation with a
+// <D:lock-token-submitted> body listing the roots of the locks whose tokens the
+// request did not submit. When none can be identified (for example, a conflict
+// with another request's temporary lock), it names the request's targets.
+func (h *Handler) lockTokenSubmittedError(src, dst string, scope lockScope, submitted []string, err error) error {
+	var roots []string
+	seen := make(map[string]bool)
+	add := func(root string) {
+		if !seen[root] {
+			seen[root] = true
+			roots = append(roots, root)
+		}
+	}
+	if lister, ok := h.LockSystem.(LockLister); ok {
+		now := time.Now()
+		for _, t := range []struct {
+			name            string
+			members, parent bool
+		}{
+			{src, scope.srcMembers, scope.srcParent},
+			{dst, scope.dstMembers, scope.dstParent},
+		} {
+			if t.name == "" {
+				continue
+			}
+			for _, al := range lister.LocksFor(now, t.name, t.members) {
+				if al.Token == "" || !slices.Contains(submitted, al.Token) {
+					add(al.Details.Root)
+				}
+			}
+			if parent := path.Dir(slashClean(t.name)); t.parent && parent != slashClean(t.name) {
+				for _, al := range lister.LocksFor(now, parent, false) {
+					if al.Details.Root == parent && (al.Token == "" || !slices.Contains(submitted, al.Token)) {
+						add(al.Details.Root)
+					}
+				}
+			}
+		}
+	}
+	if len(roots) == 0 {
+		for _, name := range []string{src, dst} {
+			if name != "" {
+				add(name)
+			}
+		}
+	}
+	hrefs := make([]string, len(roots))
+	for i, root := range roots {
+		hrefs[i] = h.href(root)
+	}
+	return &davError{condition: "lock-token-submitted", hrefs: hrefs, err: err}
+}
+
+// noConflictingLockError wraps a 423 from LOCK creation with a
+// <D:no-conflicting-lock> body listing the roots of the conflicting locks.
+func (h *Handler) noConflictingLockError(now time.Time, ld LockDetails, err error) error {
+	var hrefs []string
+	if lister, ok := h.LockSystem.(LockLister); ok {
+		for _, al := range lister.LocksFor(now, ld.Root, !ld.ZeroDepth) {
+			// Shared locks only conflict with exclusive ones.
+			if ld.Shared && al.Details.Shared {
+				continue
+			}
+			if href := h.href(al.Details.Root); !slices.Contains(hrefs, href) {
+				hrefs = append(hrefs, href)
+			}
+		}
+	}
+	return &davError{condition: "no-conflicting-lock", hrefs: hrefs, err: err}
 }

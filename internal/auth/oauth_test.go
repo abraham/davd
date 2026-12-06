@@ -331,6 +331,25 @@ func TestOAuthRefreshRotationAndRevocation(t *testing.T) {
 	verifier, challenge := pkcePair()
 	params := authorizeParamsFor(clientID, redirectURI, "dav:write offline_access", "", challenge)
 
+	// Without a pinned vault, the consent page must not pre-select one.
+	rec := e.do(http.MethodGet, "/_/oauth/authorize?"+params.Encode(), nil, map[string]string{"Sec-Fetch-Site": ""}, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("consent page = %d: %s", rec.Code, rec.Body.String())
+	}
+	page := rec.Body.String()
+	if !strings.Contains(page, `name="vault" value="Photos"`) {
+		t.Fatalf("consent page does not list vaults: %s", page)
+	}
+	if strings.Contains(page, "checked") {
+		t.Error("consent page pre-selects a vault")
+	}
+	noVault := url.Values{}
+	maps.Copy(noVault, params)
+	noVault.Set("decision", "approve")
+	if rec := e.postForm("/_/oauth/authorize", noVault, true); rec.Code != http.StatusBadRequest {
+		t.Errorf("approve without vault = %d, want 400", rec.Code)
+	}
+
 	// User-selected vault, downgraded to read-only on the consent page.
 	code := e.approve(params, url.Values{"vault": {"Photos"}, "read_only": {"1"}})
 	status, body := e.token(url.Values{

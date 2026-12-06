@@ -202,7 +202,7 @@ sequenceDiagram
 | Mode | Client Request | Consent UI Behavior | Token Response |
 | --- | --- | --- | --- |
 | **Vault-pinned** (RFC 8707 `resource`) | `resource=https://dav.example.com/dav/home/<vault>` (canonicalized per §2.1; must name a valid single-segment vault) | Displays the target vault and lets the user confirm or downgrade `dav:write` → `dav:read`. If the vault does not exist, renders an error page with a link to create it in the portal (no redirect to the client). | Scoped strictly to `PathPrefix = "/home/<vault>"`; returns `"dav_url": "https://dav.example.com/dav/home/<vault>/"` |
-| **User-selected vault** | `resource` omitted, or the root / `/dav/home` resource | Renders a radio list of the user's existing vaults and a read-only checkbox. If the user has no vaults, links to the portal to create one. | Scoped strictly to the vault chosen by the user (`PathPrefix = "/home/<chosen>"`); returns `"dav_url"` so the client discovers the granted vault root URL |
+| **User-selected vault** | `resource` omitted, or the root / `/dav/home` resource | Renders a radio list of the user's existing vaults, with none pre-selected so the user must explicitly pick one, and a read-only checkbox. If the user has no vaults, links to the portal to create one. | Scoped strictly to the vault chosen by the user (`PathPrefix = "/home/<chosen>"`); returns `"dav_url"` so the client discovers the granted vault root URL |
 
 In both modes:
 - A token granted by the broker is **always** scoped to a single vault (`/home/<vault>`); broker tokens never grant unrestricted access to all vaults unless explicitly added in a future extension.

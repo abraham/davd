@@ -30,8 +30,8 @@
       {{else}}
       <p>Choose the vault to share with the app:</p>
       <div class="radio-list">
-        {{range $i, $v := .Vaults}}
-        <label class="radio"><input type="radio" name="vault" value="{{$v}}" required{{if eq $i 0}} checked{{end}}> {{$v}}</label>
+        {{range .Vaults}}
+        <label class="radio"><input type="radio" name="vault" value="{{.}}" required> {{.}}</label>
         {{end}}
       </div>
       {{end}}

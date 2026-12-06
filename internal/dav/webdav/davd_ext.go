@@ -21,6 +21,9 @@ import (
 )
 
 const (
+	// lockLimitRetryAfter is the Retry-After value (seconds) sent with 503 when a
+	// principal holds too many locks.
+	lockLimitRetryAfter = "60"
 	// maxXMLBodyBytes caps XML request bodies on PROPFIND, PROPPATCH, and LOCK.
 	maxXMLBodyBytes = 1 << 20 // 1 MiB
 	// defaultMaxCopyEntries caps recursive COPY entry count.

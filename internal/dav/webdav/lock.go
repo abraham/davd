@@ -23,6 +23,9 @@ var (
 	ErrLocked = errors.New("webdav: locked")
 	// ErrNoSuchLock is returned by a LockSystem's Refresh and Unlock methods.
 	ErrNoSuchLock = errors.New("webdav: no such lock")
+	// ErrTooManyLocks is returned by a LockSystem's Create method when the
+	// caller may not hold more locks. The Handler responds 503 with Retry-After.
+	ErrTooManyLocks = errors.New("webdav: too many locks")
 )
 
 // Condition can match a WebDAV resource, based on a token or ETag.

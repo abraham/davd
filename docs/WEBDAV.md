@@ -370,7 +370,7 @@ RFC 9110 §13 preconditions apply to every method, not only `GET`/`HEAD`/`PUT`. 
 
 | Limit | Fixed Value | Enforcement |
 | --- | --- | --- |
-| Max active locks per principal (across all roots) | **`256`** (`MaxLocksPerPrincipal`) | Excess `LOCK` returns `503 Service Unavailable` with `Retry-After` and no lock created. `423 Locked` is reserved for genuine lock conflicts, which clients treat differently (gap G15) |
+| Max active locks per principal (across all roots) | **`256`** (`MaxLocksPerPrincipal`) | Excess `LOCK` returns `503 Service Unavailable` with `Retry-After: 60` and no lock created (`webdav.ErrTooManyLocks`). `423 Locked` is reserved for genuine lock conflicts, which clients treat differently. Request-scoped temporary locks are exempt from the cap and not counted, so a principal at the cap can still write without `If` headers |
 | Max lock TTL (`LOCK` create or refresh) | **`1 hour`** (`MaxLockTTL`) | `Timeout: Infinite` or values `> 3600s` are clamped to `Second-3600` |
 | Persistence across restarts | Ephemeral (in-memory only) | Cleared on server restart; clients re-lock |
 
@@ -382,7 +382,7 @@ Expired locks are reaped lazily before every `Create`, `Refresh`, `Unlock`, `Con
   - Supports `<D:locktype><D:write/></D:locktype>` with either `<D:exclusive/>` or `<D:shared/>` scope; other scopes/types return `501 Not Implemented`.
   - `Depth` MUST be `0`, `infinity`, or omitted (defaults to `infinity`; `400 Bad Request` otherwise).
   - Target MUST be within `path_prefix` and on a writable mount (`403 Forbidden` otherwise).
-  - A conflicting lock (on the target, on an ancestor with depth `infinity`, or on a descendant when requesting depth `infinity`) returns `423 Locked` with a `<D:no-conflicting-lock>` error body listing the conflicting lock roots (RFC 4918 §9.10.6, §16). The per-principal lock cap is not a conflict and gets no such body (§5.2).
+  - A conflicting lock (on the target, on an ancestor with depth `infinity`, or on a descendant when requesting depth `infinity`) returns `423 Locked` with a `<D:no-conflicting-lock>` error body listing the conflicting lock roots (RFC 4918 §9.10.6, §16). The per-principal lock cap is not a conflict; it returns `503` (§5.2).
   - If the target resource does not exist, `davd` creates an empty file via `StagedFileSystem` (`409 Conflict` if the parent directory does not exist), releases the lock on failure, and responds with **`201 Created`** and `Lock-Token: <urn:uuid:...>`. If the resource already exists, responds with **`200 OK`** and `Lock-Token: <urn:uuid:...>`. Both responses carry a `<D:prop><D:lockdiscovery>` body describing the new lock, including the granted (clamped) `timeout`.
 - **Refresh `LOCK`** (empty request body):
   - Extracts the single lock token from the `If` header (`400 Bad Request` if missing/malformed).
@@ -449,7 +449,7 @@ For every unexpired lock that covers any resource in the affected set, the calle
 | `429 Too Many Requests` | Per-IP, per-`key_id`, or per-principal rate limit exceeded, with `Retry-After: 60` (see [AUTH.md](./AUTH.md) §6) |
 | `501 Not Implemented` | Unrecognized HTTP method; unsupported `<D:locktype>` or `<D:lockscope>` in `LOCK` |
 | `502 Bad Gateway` | `Destination` scheme or host does not match `public_url` |
-| `503 Service Unavailable` | Principal already holds `256` active locks (with `Retry-After`) |
+| `503 Service Unavailable` | `LOCK` by a principal that already holds `256` active locks (with `Retry-After: 60`) |
 | `507 Insufficient Storage` | Account quota exceeded, `< 1%` filesystem free-space floor hit, `COPY` `> 100,000` entries or `> 1,000` levels deep. In `PROPPATCH`, the dead-property `> 3 KiB` cap is reported as a per-property `507` inside a `207` |
 
 All `4xx`/`5xx` responses that carry a WebDAV precondition or postcondition code (RFC 4918 §16) use an `application/xml` `<D:error>` body. All other error responses use a short `text/plain` body.
@@ -485,7 +485,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 
 `golang.org/x/net/webdav` is vendored into `internal/dav/webdav/` rather than wrapped externally because atomic staged `PUT`, `If`-header parsing (`parseIfHeader`), precise `507`/`413`/`403` error mapping, batched low-syscall `PROPFIND`, `WrapFileInfo`, `PublicHost` matching, and cross-mount `MOVE` all require changes to unexported internals.
 
-- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 22-item divergence list.
+- **Pinned upstream commit**: Recorded in `internal/dav/webdav/doc.go` (currently `fd4c9ad541370b6cd20aa7915cb34d3802ecc41c` from `https://go.googlesource.com/net`, subdirectory `webdav`), along with the complete 23-item divergence list.
 - **Upstream security monitoring**: Because `govulncheck` does not scan vendored forks, `.github/workflows/upstream-webdav-diff.yml` runs weekly (Mondays at `09:00 UTC`, plus `workflow_dispatch`) to diff `webdav/` between the pinned commit and upstream `HEAD` and automatically open or update a GitHub issue whenever upstream changes.
 - **Update rule**: Whenever upstream fixes are ported into `internal/dav/webdav/`, update the pinned commit comment and divergence list in `internal/dav/webdav/doc.go` in the same pull request. Closing a §10 gap inside the fork adds a divergence and MUST update the list in `doc.go`, §8.2, and §10 in the same pull request.
 - **Upstream defects**: The lock defects fixed in divergences 8, 9, 10, 11, 14, and 16 were inherited from upstream `x/net/webdav`. Fixes SHOULD also be reported upstream.
@@ -514,6 +514,7 @@ Because `davd` speaks HTTP/1.1 behind a TLS-terminating reverse proxy (see refer
 20. Permission-aware `Allow` and `DAV:supportedlock` via the optional `AccessReporter`: read-only, virtual, and out-of-scope targets omit mutating methods and lock entries, and mount, vault, and `path_prefix` roots omit `DELETE`/`MOVE` (§3.3, §4.1).
 21. `207 Multi-Status` for partial `DELETE` and `COPY` failures: `DELETE` retries a failed collection removal member by member (never after a policy refusal), and `COPY` reports the failed member when the destination was modified and cannot be rolled back (§3.6, §3.7).
 22. `PROPPATCH` exceeding the dead-property cap answers `207` with `507` for the set properties and `424` for the rest, instead of a top-level `507` (§3.8).
+23. `ErrTooManyLocks`: `LockSystem.Create` may refuse a lock for capacity reasons, which `LOCK` answers with `503` + `Retry-After` instead of `423` (§5.2).
 
 ---
 
@@ -548,7 +549,6 @@ This section lists every place where the implementation does not yet meet this s
 
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G15 | Low | Per-principal lock cap returns `503` + `Retry-After` (§5.2) | `423 Locked` |
 | G16 | Low | `COPY` recursion cap returns `507` (§3.7) | `500` |
 | G17 | Low | `Destination` with userinfo, query, or fragment returns `400` (§3.7) | Userinfo returns `502`; query and fragment are silently dropped |
 | G18 | Low | All XML responses use `application/xml; charset=utf-8` (§3.8) | `207` multistatus uses `text/xml; charset=utf-8` |

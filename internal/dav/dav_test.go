@@ -582,8 +582,12 @@ func TestPerRootLocksIsolationCapAndTTLClamp(t *testing.T) {
 		}
 	}
 	over := doReq(h, "LOCK", "/dav/home/over.txt", strings.NewReader(lockBody), map[string]string{"X-Test-User": "carol"})
-	if over.Code != 423 {
-		t.Fatalf("257th lock status = %d, want 423", over.Code)
+	if over.Code != http.StatusServiceUnavailable || over.Header().Get("Retry-After") != "60" {
+		t.Fatalf("257th lock = %d (Retry-After %q), want 503 with Retry-After: 60", over.Code, over.Header().Get("Retry-After"))
+	}
+	// Request-scoped temporary locks do not count toward the cap.
+	if code := doReq(h, http.MethodPut, "/dav/home/at-cap.txt", strings.NewReader("x"), map[string]string{"X-Test-User": "carol"}).Code; code != http.StatusCreated {
+		t.Fatalf("PUT at the lock cap = %d, want 201", code)
 	}
 	// Unlocking one frees a slot.
 	un := doReq(h, "UNLOCK", "/dav/home/l0.txt", nil, map[string]string{

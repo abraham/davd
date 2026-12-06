@@ -801,13 +801,13 @@ func (h *Handler) handleLock(w http.ResponseWriter, r *http.Request) (retStatus 
 		}
 		token, err = h.LockSystem.Create(now, ld)
 		if err != nil {
-			if err == ErrLocked {
-				// Exactly ErrLocked is a lock conflict; wrapped variants (such as the
-				// per-principal lock cap) are not, and get no conflict body.
-				return StatusLocked, h.noConflictingLockError(now, ld, err)
+			if errors.Is(err, ErrTooManyLocks) {
+				// A per-principal lock cap is a capacity limit, not a lock conflict.
+				w.Header().Set("Retry-After", lockLimitRetryAfter)
+				return http.StatusServiceUnavailable, err
 			}
 			if errors.Is(err, ErrLocked) {
-				return StatusLocked, err
+				return StatusLocked, h.noConflictingLockError(now, ld, err)
 			}
 			if errors.Is(err, ErrForbidden) {
 				return http.StatusForbidden, err

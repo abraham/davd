@@ -22,7 +22,7 @@ const (
 )
 
 // ErrLockLimitExceeded is returned when a principal exceeds MaxLocksPerPrincipal.
-var ErrLockLimitExceeded = fmt.Errorf("%w: lock limit exceeded", webdav.ErrLocked)
+var ErrLockLimitExceeded = fmt.Errorf("%w: lock limit exceeded", webdav.ErrTooManyLocks)
 
 // LockMount maps a virtual mount prefix (e.g., "/home", "/shared/team") to a physical storage root key.
 type LockMount struct {
@@ -36,6 +36,8 @@ type tokenRecord struct {
 	rawToken    string
 	principalID string
 	expiry      time.Time
+	// temporary marks a request-scoped lock, which is exempt from MaxLocksPerPrincipal.
+	temporary bool
 }
 
 // LockManager maintains one LockSystem per physical storage root (home or share)
@@ -106,14 +108,23 @@ func (m *LockManager) getStoreLocked(rootKey string) webdav.LockSystem {
 func (m *LockManager) reapExpiredLocked(now time.Time) {
 	for tok, rec := range m.tokens {
 		if !rec.expiry.IsZero() && !now.Before(rec.expiry) {
-			delete(m.tokens, tok)
-			if m.principalCnt[rec.principalID] > 0 {
-				m.principalCnt[rec.principalID]--
-			}
-			if m.principalCnt[rec.principalID] == 0 {
-				delete(m.principalCnt, rec.principalID)
-			}
+			m.dropTokenLocked(tok, rec)
 		}
+	}
+}
+
+// dropTokenLocked forgets an external token and, for non-temporary locks,
+// releases its slot in the principal's lock count. m.mu must be held.
+func (m *LockManager) dropTokenLocked(token string, rec *tokenRecord) {
+	delete(m.tokens, token)
+	if rec.temporary {
+		return
+	}
+	if m.principalCnt[rec.principalID] > 0 {
+		m.principalCnt[rec.principalID]--
+	}
+	if m.principalCnt[rec.principalID] == 0 {
+		delete(m.principalCnt, rec.principalID)
 	}
 }
 
@@ -181,9 +192,13 @@ func (c *compositeLockSystem) Create(now time.Time, details webdav.LockDetails) 
 		d = c.mgr.maxTTL
 	}
 
+	// Request-scoped temporary locks are exempt from the cap, so a principal at
+	// the cap can still write without If headers.
+	capped := !details.Temporary
+
 	c.mgr.mu.Lock()
 	c.mgr.reapExpiredLocked(now)
-	if c.mgr.principalCnt[c.principalID] >= c.mgr.maxPerUser {
+	if capped && c.mgr.principalCnt[c.principalID] >= c.mgr.maxPerUser {
 		c.mgr.mu.Unlock()
 		return "", ErrLockLimitExceeded
 	}
@@ -203,7 +218,7 @@ func (c *compositeLockSystem) Create(now time.Time, details webdav.LockDetails) 
 
 	c.mgr.mu.Lock()
 	c.mgr.reapExpiredLocked(now)
-	if c.mgr.principalCnt[c.principalID] >= c.mgr.maxPerUser {
+	if capped && c.mgr.principalCnt[c.principalID] >= c.mgr.maxPerUser {
 		c.mgr.mu.Unlock()
 		_ = store.Unlock(now, rawToken)
 		return "", ErrLockLimitExceeded
@@ -213,8 +228,11 @@ func (c *compositeLockSystem) Create(now time.Time, details webdav.LockDetails) 
 		rawToken:    rawToken,
 		principalID: c.principalID,
 		expiry:      now.Add(d),
+		temporary:   details.Temporary,
 	}
-	c.mgr.principalCnt[c.principalID]++
+	if capped {
+		c.mgr.principalCnt[c.principalID]++
+	}
 	c.mgr.mu.Unlock()
 
 	return extToken, nil
@@ -246,10 +264,7 @@ func (c *compositeLockSystem) Refresh(now time.Time, token string, duration time
 		if errors.Is(err, webdav.ErrNoSuchLock) {
 			c.mgr.mu.Lock()
 			if cur, exists := c.mgr.tokens[token]; exists {
-				delete(c.mgr.tokens, token)
-				if c.mgr.principalCnt[cur.principalID] > 0 {
-					c.mgr.principalCnt[cur.principalID]--
-				}
+				c.mgr.dropTokenLocked(token, cur)
 			}
 			c.mgr.mu.Unlock()
 		}
@@ -288,13 +303,7 @@ func (c *compositeLockSystem) Unlock(now time.Time, token string) error {
 	if err == nil || errors.Is(err, webdav.ErrNoSuchLock) {
 		c.mgr.mu.Lock()
 		if cur, exists := c.mgr.tokens[token]; exists {
-			delete(c.mgr.tokens, token)
-			if c.mgr.principalCnt[cur.principalID] > 0 {
-				c.mgr.principalCnt[cur.principalID]--
-			}
-			if c.mgr.principalCnt[cur.principalID] == 0 {
-				delete(c.mgr.principalCnt, cur.principalID)
-			}
+			c.mgr.dropTokenLocked(token, cur)
 		}
 		c.mgr.mu.Unlock()
 	}
@@ -499,13 +508,7 @@ func (c *compositeLockSystem) RemoveLocks(now time.Time, name string, includeRoo
 		if rec.rootKey != mt.RootKey || !slices.Contains(raw, rec.rawToken) {
 			continue
 		}
-		delete(c.mgr.tokens, ext)
-		if c.mgr.principalCnt[rec.principalID] > 0 {
-			c.mgr.principalCnt[rec.principalID]--
-		}
-		if c.mgr.principalCnt[rec.principalID] == 0 {
-			delete(c.mgr.principalCnt, rec.principalID)
-		}
+		c.mgr.dropTokenLocked(ext, rec)
 		removed = append(removed, ext)
 	}
 	return removed

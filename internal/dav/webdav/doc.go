@@ -108,4 +108,7 @@
 //     cannot be stored (ErrInsufficientStorage), PROPPATCH answers 207 with 507
 //     for the set properties and 424 for the rest (RFC 4918 §9.2.1). Upstream
 //     surfaced the error as a top-level status.
+//  23. Lock capacity (lock.go, webdav.go): ErrTooManyLocks lets a LockSystem
+//     refuse a LOCK for capacity reasons; the Handler answers 503 with
+//     Retry-After instead of 423, which clients treat as a lock conflict.
 package webdav

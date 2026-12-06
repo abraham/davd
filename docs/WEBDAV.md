@@ -463,7 +463,7 @@ All `4xx`/`5xx` responses that carry a WebDAV precondition or postcondition code
 | Client | Observed Behavior | `davd` Handling |
 | --- | --- | --- |
 | **macOS Finder** | Uploads with `Transfer-Encoding: chunked` + `X-Expected-Entity-Length`; performs zero-byte `PUT` → `LOCK` → `PUT` → `UNLOCK`; sends NFD filenames; creates `._*` AppleDouble sidecars; only checks first `WWW-Authenticate` header | Reserves quota from `X-Expected-Entity-Length`; full Class 2 locking; NFC normalization; stores `._*` intact; emits `Basic` challenge before `Bearer` |
-| **Windows Explorer / WebClient** | Issues `PROPPATCH` for `Win32CreationTime`, `Win32LastModifiedTime`, `Win32FileAttributes`; relies on `MS-Author-Via: DAV` and Class 2 locks; the Mini-Redirector may probe the server root (`OPTIONS /`) before the mapped `/dav/...` URL; default `FileSizeLimitInBytes` caps downloads at 50 MB | Persists `Win32*` dead properties in `user.davd.props` xattrs; emits `MS-Author-Via: DAV` and `DAV: 1, 2`. `OPTIONS /` SHOULD return `200` with `DAV: 1, 2` and `MS-Author-Via: DAV` without requiring authentication, instead of the portal router's `405` (gap G26). Users needing files larger than 50 MB must raise the client-side registry limit |
+| **Windows Explorer / WebClient** | Issues `PROPPATCH` for `Win32CreationTime`, `Win32LastModifiedTime`, `Win32FileAttributes`; relies on `MS-Author-Via: DAV` and Class 2 locks; the Mini-Redirector may probe the server root (`OPTIONS /`) before the mapped `/dav/...` URL; default `FileSizeLimitInBytes` caps downloads at 50 MB | Persists `Win32*` dead properties in `user.davd.props` xattrs; emits `MS-Author-Via: DAV` and `DAV: 1, 2`. `OPTIONS /` returns `200` with `DAV: 1, 2`, `MS-Author-Via: DAV`, and `Allow` without authentication (still behind the trusted-proxy HTTPS check and per-IP rate limit). Users needing files larger than 50 MB must raise the client-side registry limit |
 | **`rclone` / Cyberduck / GNOME Files / KDE** | Mounts `/dav/` or `/dav/home/<vault>/`; sends `PROPFIND Depth: 1` with `Accept-Encoding: gzip`; sends `Expect: 100-continue` on large `PUT`s | Filtered ancestor traversal for scoped tokens; streaming gzipped `PROPFIND`; pre-body lock/precondition/quota checks for early `100-continue` rejection |
 
 ### 7.2 Reverse-Proxy Requirements for WebDAV
@@ -553,6 +553,7 @@ Changes to `internal/dav/` or `internal/dav/webdav/` MUST satisfy all four verif
 
 This section lists every place where the implementation does not yet meet this specification. Each entry is referenced inline as **(gap G*n*)**. Remove an entry, along with its inline references, in the pull request that closes it. Entries are ordered by severity.
 
+There are currently no known conformance gaps. When a new gap is identified, add a row to this table using the next unused ID (G27 onward); do not reuse retired IDs.
+
 | ID | Severity | Requirement | Current behavior |
 | --- | --- | --- | --- |
-| G26 | Low | `OPTIONS /` returns `200` with `DAV` and `MS-Author-Via` headers for Windows clients (§7.1) | `405` from the portal router |

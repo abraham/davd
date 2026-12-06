@@ -199,11 +199,24 @@ func New(cfg *config.Config, logger *slog.Logger, opts ...Option) *Server {
 	}
 
 	if s.davHandler != nil {
+		// The Windows WebDAV Mini-Redirector probes OPTIONS on the server root
+		// before the mapped /dav URL and gives up unless the root advertises DAV.
+		rootAllow := "OPTIONS"
+		if s.accountHandler != nil {
+			rootAllow = "OPTIONS, GET, HEAD"
+		}
+		davRootOptions := func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Allow", rootAllow)
+			w.Header().Set("DAV", "1, 2")
+			w.Header().Set("MS-Author-Via", "DAV")
+			w.WriteHeader(http.StatusOK)
+		}
 		r.Group(func(r chi.Router) {
 			r.Use(RequireHTTPS)
 			if ipLimiter != nil {
 				r.Use(ipLimiter)
 			}
+			r.Options("/", davRootOptions)
 			r.Mount("/dav", s.davHandler)
 		})
 	}

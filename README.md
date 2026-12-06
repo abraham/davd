@@ -66,7 +66,7 @@ davd admin restore [--keep-existing-key] <dir>   # offline integrity-checked bac
 davd admin rotate-key                            # replace davd.key (invalidates tokens/sessions)
 ```
 
-See [docs/UPGRADES.md](./docs/UPGRADES.md) for the server upgrades, schema migrations, and backup/restore specification, and [docs/STORAGE.md](./docs/STORAGE.md) for the storage engine, confinement, and quota specification.
+See [docs/UPGRADES.md](./docs/UPGRADES.md) for the server upgrades, schema migrations, and backup/restore specification, [docs/STORAGE.md](./docs/STORAGE.md) for the storage engine, confinement, and quota specification, and [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md) for the deployment, reverse-proxy, and configuration specification.
 
 ## Development
 

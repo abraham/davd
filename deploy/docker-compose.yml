@@ -1,42 +1,75 @@
+# Production topology (docs/DEPLOYMENT.md §7.2): davd and Caddy share a Unix socket
+# on a tmpfs volume, so davd exposes no TCP port and trusts no network CIDR.
+#
+# config.yaml must set:
+#   listen: unix:/run/davd/davd.sock
+#   trusted_proxies: []
+#   oidc.client_secret_file: /run/secrets/davd_oidc_secret
+# Prepare the secret for the container user (never 0644):
+#   chown 65532:65532 davd_oidc_secret && chmod 0400 davd_oidc_secret
 services:
   davd:
-    image: ghcr.io/abraham/davd:latest
+    # Pin an exact release tag (or digest) in production; avoid :latest.
+    image: ghcr.io/abraham/davd:1.0.0
     restart: unless-stopped
     read_only: true
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges:true
+    # pids_limit counts threads; Go spawns an OS thread per blocking file syscall,
+    # so keep generous headroom above peak concurrent disk I/O.
+    pids_limit: 4096
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
     stop_grace_period: 35s
+    # Writable scratch space for Go and SQLite temp files on the read-only rootfs.
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    logging:
+      driver: local
+      options:
+        max-size: 50m
+        max-file: "5"
     volumes:
       - davd_data:/data
+      - davd_sock:/run/davd
       - ./config.yaml:/etc/davd/config.yaml:ro
+      # Optional: internal IdP CA certificate (added to the system roots; do not set SSL_CERT_FILE)
+      # - ./idp-ca.pem:/etc/ssl/certs/idp-ca.pem:ro
     secrets:
       - davd_oidc_secret
     healthcheck:
       test: ["CMD", "/davd", "healthcheck"]
       interval: 30s
       timeout: 5s
-      start_period: 5s
+      start_period: 10s
       retries: 3
-    networks:
-      - davd_internal
 
   caddy:
+    # Pin an exact version (or digest) in production.
     image: caddy:2-alpine
     restart: unless-stopped
+    # Start order only: Caddy should obtain certificates and serve 502s
+    # rather than wait on davd health.
     depends_on:
-      davd:
-        condition: service_healthy
+      - davd
     ports:
       - "80:80"
       - "443:443"
+      - "443:443/udp"
+    logging:
+      driver: local
+      options:
+        max-size: 50m
+        max-file: "5"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
-    networks:
-      - davd_internal
+      - davd_sock:/run/davd
 
 secrets:
   davd_oidc_secret:
@@ -46,10 +79,8 @@ volumes:
   davd_data:
   caddy_data:
   caddy_config:
-
-networks:
-  davd_internal:
-    driver: bridge
-    ipam:
-      config:
-        - subnet: 172.30.0.0/24
+  davd_sock:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "uid=65532,gid=65532,mode=0750"

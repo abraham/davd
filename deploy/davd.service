@@ -1,18 +1,38 @@
+# systemd unit for davd (docs/DEPLOYMENT.md §7.3).
+# config.yaml must set:
+#   data_dir: /var/lib/davd
+#   oidc.client_secret_file: /etc/davd/oidc_client_secret   (root:davd, mode 0440)
+# Run offline admin commands as the service user: sudo -u davd davd admin ...
+
 [Unit]
 Description=davd Multi-User WebDAV Server
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
-Type=simple
+Type=exec
 User=davd
 Group=davd
 ExecStart=/usr/local/bin/davd --config /etc/davd/config.yaml
 Restart=on-failure
 RestartSec=5s
+# Exit code 78 (EX_CONFIG) means invalid configuration; restarting cannot fix it.
+RestartPreventExitStatus=78
 TimeoutStopSec=35s
+LimitNOFILE=65536
 
-# Hardening
+# data_dir: /var/lib/davd (created and owned by the service user, writable under ProtectSystem=strict).
+StateDirectory=davd
+StateDirectoryMode=0700
+UMask=0077
+# Uncomment when using listen: unix:/run/davd/davd.sock, and add the proxy's
+# user to the davd group (e.g. usermod -aG davd www-data).
+# RuntimeDirectory=davd
+# RuntimeDirectoryMode=0750
+
+# Sandboxing & privilege reduction
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
@@ -20,16 +40,25 @@ ProtectSystem=strict
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes
+ProtectKernelLogs=yes
 ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RemoveIPC=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# Return EPERM for filtered syscalls instead of killing the process with SIGSYS.
+SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=
 AmbientCapabilities=
-
-ReadWritePaths=/var/lib/davd
-ReadOnlyPaths=/etc/davd
 
 [Install]
 WantedBy=multi-user.target

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"net/http"
 	"sync"
 	"time"
@@ -22,6 +23,12 @@ const (
 	// DefaultPrincipalRateLimit is the fixed per-authenticated-principal request rate limit.
 	DefaultPrincipalRateLimit       = 600
 	DefaultPrincipalRateLimitWindow = time.Minute
+
+	// DefaultPrincipalConcurrency caps simultaneous in-flight /dav requests per principal.
+	DefaultPrincipalConcurrency = 32
+	// DefaultPrincipalConcurrencyWait is how long a request over the cap waits for a slot
+	// before 429, absorbing native-client PROPFIND bursts.
+	DefaultPrincipalConcurrencyWait = 2 * time.Second
 )
 
 // PrincipalRateLimit returns a go-chi/httprate middleware limiting authenticated requests per principal UserID.
@@ -36,6 +43,90 @@ func PrincipalRateLimit(requestsPerWindow int, window time.Duration) func(http.H
 			return "anonymous", nil
 		},
 	)
+}
+
+// PrincipalConcurrencyLimit caps in-flight requests per authenticated principal UserID.
+// A request over the cap waits up to wait for a slot (abandoning the wait if the client
+// goes away), then fails with 429 and Retry-After: 1 before any storage is opened.
+// Requests without a principal pass through unchanged.
+func PrincipalConcurrencyLimit(limit int, wait time.Duration) func(http.Handler) http.Handler {
+	slots := &principalSlots{limit: limit, entries: make(map[string]*principalSlot)}
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			p, ok := authz.PrincipalFromContext(r.Context())
+			if !ok || p.UserID == "" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			slot := slots.ref(p.UserID)
+			defer slots.unref(p.UserID, slot)
+
+			if !slot.acquire(r.Context(), wait) {
+				if r.Context().Err() != nil {
+					return
+				}
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "too many concurrent requests", http.StatusTooManyRequests)
+				return
+			}
+			defer slot.release()
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+type principalSlot struct {
+	sem  chan struct{}
+	refs int // guarded by principalSlots.mu
+}
+
+func (s *principalSlot) acquire(ctx context.Context, wait time.Duration) bool {
+	select {
+	case s.sem <- struct{}{}:
+		return true
+	default:
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case s.sem <- struct{}{}:
+		return true
+	case <-timer.C:
+		return false
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *principalSlot) release() { <-s.sem }
+
+// principalSlots holds one semaphore per active principal, deleting it once no
+// request references it so idle principals cost no memory.
+type principalSlots struct {
+	limit   int
+	mu      sync.Mutex
+	entries map[string]*principalSlot
+}
+
+func (p *principalSlots) ref(userID string) *principalSlot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.entries[userID]
+	if !ok {
+		e = &principalSlot{sem: make(chan struct{}, p.limit)}
+		p.entries[userID] = e
+	}
+	e.refs++
+	return e
+}
+
+func (p *principalSlots) unref(userID string, e *principalSlot) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e.refs--
+	if e.refs == 0 {
+		delete(p.entries, userID)
+	}
 }
 
 type failureBucket struct {

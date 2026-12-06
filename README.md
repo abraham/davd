@@ -55,7 +55,7 @@ Sign in at `https://<your-public-url>/_/account` to create vaults, mint vault-sc
 ```sh
 davd --config /etc/davd/config.yaml [--auto-migrate]
 davd version                                     # build, schema, and storage format versions
-davd healthcheck [--config PATH]                 # probes /healthz (/readyz for readiness)
+davd healthcheck [--config PATH] [--ready]       # probes /healthz (--ready: /readyz)
 davd admin users list|show|disable|enable|delete <user-id>
 davd admin tokens list [--user <user-id>] | revoke <key-id>
 davd admin quota set <user-id> <size|default>

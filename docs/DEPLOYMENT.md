@@ -10,15 +10,15 @@ This document specifies `davd`'s deployment topology, configuration schema, reve
 
 | Capability | Mechanism | Status |
 | --- | --- | --- |
-| **Strict YAML configuration** | Single file (`/etc/davd/config.yaml`), `KnownFields(true)`, fail-closed validation | Partial (world-readable secret `WARN`, `/0` `trusted_proxies` & port-`0` rejection, wildcard `metrics_listen` collision check, exit code `78` planned) |
-| **TCP & Unix-socket listeners** | `listen: 127.0.0.1:8080` or `unix:/run/davd/davd.sock` | Partial (socket `0660` mode, live-socket detection & empty `trusted_proxies` guard planned) |
-| **Trusted-proxy resolution** | CIDR allowlist + Unix auto-trust, right-to-left `X-Forwarded-For`, rightmost `X-Forwarded-Proto` | Partial (`ip:port` `X-Forwarded-For` tokens, missing-`X-Forwarded-For` `WARN` & `RequireHTTPS` on `/.well-known/oauth-*` planned) |
+| **Strict YAML configuration** | Single file (`/etc/davd/config.yaml`), `KnownFields(true)`, fail-closed validation | Implemented |
+| **TCP & Unix-socket listeners** | `listen: 127.0.0.1:8080` or `unix:/run/davd/davd.sock` | Implemented |
+| **Trusted-proxy resolution** | CIDR allowlist + Unix auto-trust, right-to-left `X-Forwarded-For`, rightmost `X-Forwarded-Proto` | Implemented |
 | **Proxy auth-header stripping** | Unconditional removal of `Remote-User`, `X-Forwarded-User/Email/Groups`, `X-Auth-Request-*` | Implemented |
-| **HTTP/1.1 streaming timeouts & shutdown** | `ReadHeaderTimeout: 10s`, `IdleTimeout: 120s`, `60s` per-request body inactivity deadline, `30s` drain | Partial (`MaxHeaderBytes: 64 KiB`, metrics `WriteTimeout`/`MaxHeaderBytes`, forced close after drain & fresh shutdown-hook context planned) |
-| **Per-principal concurrency cap** | Fixed `32` concurrent `/dav` requests per principal (`2 s` bounded wait, then `429`) | Planned |
-| **Local-only health & metrics isolation** | `/metrics` on `metrics_listen` only; `/healthz` & `/readyz` reject proxied requests; `/readyz` checks local dependencies only | Partial (`/metrics` isolated; forwarding-header rejection, `/readyz` result caching & removal of the `oidc` readiness gate planned) |
-| **Distroless `healthcheck` CLI** | `davd healthcheck [--config PATH] [--ready]` | Partial (`--ready` flag planned) |
-| **Hardened container & systemd packaging** | Static Go binary in `distroless/static-debian13:nonroot`, SBOM + provenance, systemd sandboxing | Partial (digest-pinned base images, release `latest` tagging fix, Compose Unix-socket topology/`tmpfs`/log rotation/`pids_limit`/`nofile`, systemd `StateDirectory`/`LimitNOFILE`/syscall filter/restart policy planned) |
+| **HTTP/1.1 streaming timeouts & shutdown** | `ReadHeaderTimeout: 10s`, `IdleTimeout: 120s`, `60s` per-request body inactivity deadline, `30s` drain | Implemented |
+| **Per-principal concurrency cap** | Fixed `32` concurrent `/dav` requests per principal (`2 s` bounded wait, then `429`) | Implemented |
+| **Local-only health & metrics isolation** | `/metrics` on `metrics_listen` only; `/healthz` & `/readyz` reject proxied requests; `/readyz` checks local dependencies only | Implemented |
+| **Distroless `healthcheck` CLI** | `davd healthcheck [--config PATH] [--ready]` | Implemented |
+| **Hardened container & systemd packaging** | Static Go binary in `distroless/static-debian13:nonroot`, SBOM + provenance, systemd sandboxing | Implemented |
 
 ### Core Invariants
 
@@ -72,6 +72,8 @@ This document specifies `davd`'s deployment topology, configuration schema, reve
 | `PB` | `10^15` | `PiB` | `2^50` |
 
 ### 2.3 Process Exit Codes
+
+Exit codes of the long-running server (`davd [--config PATH]`), which is what supervisors restart. Subcommands document their own codes (e.g. `davd healthcheck`, §6.2).
 
 | Code | Meaning | Supervisor Action |
 | --- | --- | --- |
@@ -546,7 +548,7 @@ Changes to `internal/config/`, `internal/server/`, or `cmd/davd/` MUST satisfy:
 1. **Configuration validation (`internal/config/config_test.go`)**:
    - Minimal valid config (`public_url` + `oidc`) loads with documented defaults.
    - Unknown keys, trailing YAML documents, non-`https://` `public_url` or `oidc.issuer`, `public_url` with path/query/userinfo, invalid CIDRs, zero-length `trusted_proxies` prefixes (`0.0.0.0/0`, `::/0`, `::ffff:0:0/96`), empty `trusted_proxies: []` on TCP `listen`, port `0` in `listen`/`metrics_listen`, `metrics_listen` sharing a port with `listen` (including wildcard-host overlap), invalid byte sizes / `int64` overflow, duplicate/invalid share names, and missing/empty/directory `client_secret_file` all fail closed.
-   - Configuration failures exit `78`; CLI usage errors exit `2`.
+   - Configuration failures exit `78` and CLI usage errors exit `2` (`cmd/davd/main_test.go`).
    - `OIDCConfig.LogValue()` never emits `ClientSecret`.
 2. **Trusted-proxy & header hygiene (`internal/server/proxy_test.go`)**:
    - Spoofed `X-Forwarded-For` and `X-Forwarded-Proto: https` from untrusted TCP peers are ignored.
@@ -557,12 +559,12 @@ Changes to `internal/config/`, `internal/server/`, or `cmd/davd/` MUST satisfy:
    - `RequireHTTPS` rejects non-HTTPS requests to `/dav/*`, `/_/*`, `/`, and `/.well-known/oauth-*` with `403` before auth middleware runs.
 3. **Transport, timeouts, concurrency, shutdown & surface isolation (`internal/server/server_test.go`)**:
    - `BodyInactivityTimeout` aborts stalled upload/download bodies while allowing active transfers longer than `BodyInactivityTimeout` to succeed, and clears deadlines before keep-alive reuse.
-   - Per-principal concurrency cap admits a request that obtains a slot within `2 s`, returns `429` with `Retry-After: 1` after the bounded wait, abandons the wait on client cancellation, and never blocks other principals.
+   - Per-principal concurrency cap (`internal/auth/ratelimit_test.go`) admits a request that obtains a slot within `2 s`, returns `429` with `Retry-After: 1` after the bounded wait, abandons the wait on client cancellation, and never blocks other principals.
    - Unix socket listener refuses non-socket files, refuses a live socket owned by another process, removes stale sockets, sets `0660`, and unlinks on shutdown.
    - When the drain deadline expires with a stalled in-flight request, the connection is force-closed, shutdown hooks still flush counters on a fresh context, and the process exits `0`.
    - `/healthz` and `/readyz` return `200` for direct local probes and `404` when any of `X-Forwarded-For`, `X-Forwarded-Proto`, `Forwarded`, or `X-Real-IP` is present; `/metrics` is served exclusively on `metrics_listen`.
    - `/readyz` reports `200` while OIDC warm-up is incomplete, coalesces concurrent probes, and caches results for `1 s`.
-   - `davd healthcheck` and `davd healthcheck --ready` work over both TCP (including `0.0.0.0` rewrite) and Unix sockets.
+   - `davd healthcheck` and `davd healthcheck --ready` work over both TCP (including `0.0.0.0` rewrite) and Unix sockets (`cmd/davd/main_test.go`).
 
 ### 8.2 End-to-End Proxy & Container Verification
 

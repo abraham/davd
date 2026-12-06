@@ -1,20 +1,23 @@
-# Minimal production configuration for davd.
-# Unknown keys, missing required keys, or invalid values abort startup.
+# Minimal production configuration for davd (docs/DEPLOYMENT.md §2).
+# Unknown keys, missing required keys, or invalid values abort startup (exit 78).
 
 public_url: https://dav.example.com
 
-# Default: 127.0.0.1:8080 (or unix:/run/davd/davd.sock).
-# In deploy/docker-compose.yml, set listen: 0.0.0.0:8080 and scope trusted_proxies
-# to the internal compose network CIDR (172.30.0.0/24).
-listen: 127.0.0.1:8080
+# Docker Compose (deploy/docker-compose.yml): share a Unix socket with Caddy.
+listen: unix:/run/davd/davd.sock
 data_dir: /data
-trusted_proxies:
-  - 127.0.0.1/32
-  - ::1/128
+# Unix-socket peers are trusted automatically; no TCP peer is trusted.
+trusted_proxies: []
+
+# systemd (deploy/davd.service) behind a local reverse proxy over TCP:
+# listen: 127.0.0.1:8080
+# data_dir: /var/lib/davd
+# trusted_proxies: [127.0.0.1/32, ::1/128]   # never 0.0.0.0/0 or ::/0
 
 oidc:
   issuer: https://auth.example.com/application/o/davd/
   client_id: davd
+  # Compose secret (owner 65532, mode 0400). systemd: /etc/davd/oidc_client_secret (root:davd, 0440).
   client_secret_file: /run/secrets/davd_oidc_secret
 
 # Optional settings (uncomment as needed):

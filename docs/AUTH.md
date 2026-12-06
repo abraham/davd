@@ -26,7 +26,7 @@ The user journey is: sign in to the portal with OIDC (Method 3), then either han
 - Top-level folders in a home are vaults and can no longer be deleted or renamed over WebDAV (§5.1); WebDAV test suites such as litmus must run inside a vault.
 
 ### Transport & Proxy Preconditions
-- **HTTPS required**: Every `/dav/*`, `/_/*`, and `/` request MUST arrive with `X-Forwarded-Proto: https` from a peer matching `trusted_proxies` (or a Unix domain socket peer). Otherwise `davd` rejects the request with `403 Forbidden` before inspecting credentials.
+- **HTTPS required**: Every `/dav/*`, `/_/*`, `/`, and `/.well-known/oauth-*` request MUST arrive with `X-Forwarded-Proto: https` from a peer matching `trusted_proxies` (or a Unix domain socket peer). Otherwise `davd` rejects the request with `403 Forbidden` before inspecting credentials.
 - **No proxy-header auth**: Reverse-proxy identity headers (`Remote-User`, `X-Remote-User`, `X-Forwarded-User`, `X-Forwarded-Email`, `X-Forwarded-Groups`, `X-Auth-Request-*`) are stripped unconditionally.
 - **Canonical user identity**: Every user account and storage root is keyed by `hex(SHA-256(issuer + "\x00" + sub))` — never by mutable `email` or `preferred_username`.
 - **No insecure/legacy auth**: HTTP Digest Auth and OAuth 2.0 Resource Owner Password Credentials (ROPC) are not supported.

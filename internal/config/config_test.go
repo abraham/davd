@@ -342,6 +342,67 @@ oidc:
 			wantErr: "metrics_listen",
 		},
 		{
+			name:    "metrics_listen overlaps wildcard listen port",
+			yaml:    validBase("listen: 0.0.0.0:8080\nmetrics_listen: 127.0.0.1:8080\n"),
+			wantErr: "metrics_listen",
+		},
+		{
+			name:    "wildcard metrics_listen overlaps listen port",
+			yaml:    validBase("listen: 127.0.0.1:8080\nmetrics_listen: \"[::]:8080\"\n"),
+			wantErr: "metrics_listen",
+		},
+		{
+			name:    "listen port zero rejected",
+			yaml:    validBase("listen: 127.0.0.1:0\n"),
+			wantErr: "listen",
+		},
+		{
+			name:    "listen zero-padded port zero rejected",
+			yaml:    validBase("listen: 127.0.0.1:00\n"),
+			wantErr: "listen",
+		},
+		{
+			name:    "listen signed port rejected",
+			yaml:    validBase("listen: 127.0.0.1:+8080\n"),
+			wantErr: "listen",
+		},
+		{
+			name:    "metrics_listen port zero rejected",
+			yaml:    validBase("metrics_listen: 127.0.0.1:0\n"),
+			wantErr: "metrics_listen",
+		},
+		{
+			name:    "trusted_proxies IPv4 catch-all rejected",
+			yaml:    validBase("trusted_proxies: [0.0.0.0/0]\n"),
+			wantErr: "every peer",
+		},
+		{
+			name:    "trusted_proxies IPv6 catch-all rejected",
+			yaml:    validBase("trusted_proxies: [\"::/0\"]\n"),
+			wantErr: "every peer",
+		},
+		{
+			name:    "trusted_proxies IPv4-mapped catch-all rejected",
+			yaml:    validBase("trusted_proxies: [\"::ffff:0:0/96\"]\n"),
+			wantErr: "every peer",
+		},
+		{
+			name:    "empty trusted_proxies with TCP listen rejected",
+			yaml:    validBase("trusted_proxies: []\n"),
+			wantErr: "trusted_proxies",
+		},
+		{
+			name: "client_secret_file directory rejected",
+			yaml: fmt.Sprintf(`
+public_url: https://dav.example.com
+oidc:
+  issuer: https://auth.example.com/
+  client_id: davd
+  client_secret_file: %s
+`, t.TempDir()),
+			wantErr: "not a regular file",
+		},
+		{
 			name:    "share traversal name rejected",
 			yaml:    validBase("shares:\n  - name: ../etc\n    access: { eng: read }\n"),
 			wantErr: "invalid share name",
@@ -470,5 +531,36 @@ func TestParseByteSize(t *testing.T) {
 		if _, err := config.ParseByteSize(in); err == nil {
 			t.Errorf("ParseByteSize(%q) succeeded, expected error", in)
 		}
+	}
+}
+
+func TestParseWarnsOnWorldReadableSecret(t *testing.T) {
+	t.Parallel()
+	secretFile := writeSecretFile(t, "secret")
+	raw := fmt.Sprintf(`
+public_url: https://dav.example.com
+oidc:
+  issuer: https://auth.example.com/
+  client_id: davd
+  client_secret_file: %s
+`, secretFile)
+
+	cfg, err := config.Parse(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(cfg.Warnings) != 0 {
+		t.Errorf("Warnings for 0600 secret = %v, want none", cfg.Warnings)
+	}
+
+	if err := os.Chmod(secretFile, 0o644); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	cfg, err = config.Parse(strings.NewReader(raw))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if len(cfg.Warnings) != 1 || !strings.Contains(cfg.Warnings[0], "world-readable") {
+		t.Errorf("Warnings for 0644 secret = %v, want one world-readable warning", cfg.Warnings)
 	}
 }

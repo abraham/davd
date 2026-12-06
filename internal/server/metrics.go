@@ -277,6 +277,12 @@ type MetricsServer struct {
 	boundAddr net.Addr
 }
 
+const (
+	metricsWriteTimeout   = 15 * time.Second
+	metricsIdleTimeout    = 60 * time.Second
+	metricsMaxHeaderBytes = 16 << 10
+)
+
 // NewMetricsServer constructs a dedicated HTTP/1.1 server serving GET /metrics on listenAddr.
 func NewMetricsServer(listenAddr string, metrics *Metrics, logger *slog.Logger) *MetricsServer {
 	if logger == nil {
@@ -294,7 +300,9 @@ func NewMetricsServer(listenAddr string, metrics *Metrics, logger *slog.Logger) 
 		httpServer: &http.Server{
 			Handler:           mux,
 			ReadHeaderTimeout: ReadHeaderTimeout,
-			IdleTimeout:       60 * time.Second,
+			WriteTimeout:      metricsWriteTimeout,
+			IdleTimeout:       metricsIdleTimeout,
+			MaxHeaderBytes:    metricsMaxHeaderBytes,
 			Protocols:         &protocols,
 			ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelWarn),
 		},

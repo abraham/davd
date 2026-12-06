@@ -1,6 +1,7 @@
 package auth_test
 
 import (
+	"context"
 	"hash/crc32"
 	"log/slog"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/abraham/davd/internal/auth"
+	"github.com/abraham/davd/internal/authz"
 	"github.com/abraham/davd/internal/server"
 	"github.com/abraham/davd/internal/store"
 )
@@ -35,7 +37,7 @@ func TestAuthFailureRateLimitingDoesNotCountProbesOrLockOtherTokens(t *testing.T
 	limiter := auth.NewAuthFailureLimiterWithLimits(5, 3, time.Minute, func() time.Time { return now })
 	pubURL, _ := url.Parse("https://dav.example.com")
 	mw := auth.Middleware(pubURL, appSvc, slog.New(slog.DiscardHandler), auth.WithAuthFailureLimiter(limiter))
-	handler := server.TrustedProxy([]netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")})(mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := server.TrustedProxy([]netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}, nil)(mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	})))
 
@@ -100,4 +102,64 @@ func forgeWrongSecretSameKeyID(t *testing.T, keyID string) string {
 		t.Fatalf("forged candidate failed checksum: %v", err)
 	}
 	return cand
+}
+
+func TestPrincipalConcurrencyLimit(t *testing.T) {
+	t.Parallel()
+	const wait = 150 * time.Millisecond
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	h := auth.PrincipalConcurrencyLimit(2, wait)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/slow" {
+			entered <- struct{}{}
+			<-release
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	serve := func(ctx context.Context, user, path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequestWithContext(authz.WithPrincipal(ctx, &authz.Principal{UserID: user}), http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	slowDone := make(chan int, 2)
+	for range 2 {
+		go func() { slowDone <- serve(t.Context(), "alice", "/slow").Code }()
+	}
+	<-entered
+	<-entered
+
+	start := time.Now()
+	rec := serve(t.Context(), "alice", "/fast")
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("over-cap request = (%d, Retry-After %q), want (429, 1)", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if elapsed := time.Since(start); elapsed < wait {
+		t.Errorf("over-cap request rejected after %v, want bounded wait of at least %v", elapsed, wait)
+	}
+
+	if code := serve(t.Context(), "bob", "/fast").Code; code != http.StatusOK {
+		t.Errorf("other principal = %d, want 200 (caps are per principal)", code)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if rec := serve(ctx, "alice", "/fast"); rec.Code == http.StatusTooManyRequests || rec.Body.Len() != 0 {
+		t.Errorf("cancelled waiter = (%d, %q), want no response written", rec.Code, rec.Body.String())
+	}
+
+	waiterDone := make(chan int, 1)
+	go func() { waiterDone <- serve(t.Context(), "alice", "/fast").Code }()
+	time.Sleep(wait / 3)
+	release <- struct{}{}
+	if code := <-waiterDone; code != http.StatusOK {
+		t.Errorf("waiter that obtained a freed slot = %d, want 200", code)
+	}
+	release <- struct{}{}
+	for range 2 {
+		if code := <-slowDone; code != http.StatusOK {
+			t.Errorf("slow request = %d, want 200", code)
+		}
+	}
 }

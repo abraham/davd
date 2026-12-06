@@ -80,6 +80,14 @@ func TestServeMinimalConfigAndHealthcheckTCP(t *testing.T) {
 		t.Fatalf("healthcheck failed (code=%d): %s", hcCode, hcErr.String())
 	}
 
+	// Readiness must not wait for the (unreachable) OIDC issuer.
+	hcErr.Reset()
+	if code := run(t.Context(), []string{"healthcheck", "--ready", "--config", cfgPath}, ioDiscard{}, &hcErr); code != 0 {
+		cancel()
+		<-exitCh
+		t.Fatalf("healthcheck --ready failed (code=%d): %s", code, hcErr.String())
+	}
+
 	// Stop server cleanly.
 	cancel()
 	if code := <-exitCh; code != 0 {
@@ -136,6 +144,11 @@ func TestHealthcheckUnixSocket(t *testing.T) {
 		<-exitCh
 		t.Fatalf("unix healthcheck failed (code=%d)", hcCode)
 	}
+	if code := run(t.Context(), []string{"healthcheck", "--ready", "--config", cfgPath}, ioDiscard{}, &bytes.Buffer{}); code != 0 {
+		cancel()
+		<-exitCh
+		t.Fatalf("unix healthcheck --ready failed (code=%d)", code)
+	}
 
 	cancel()
 	if code := <-exitCh; code != 0 {
@@ -151,13 +164,18 @@ func TestRunRejectsInvalidConfigAndUnknownSubcommand(t *testing.T) {
 	}
 
 	var stdout, stderr bytes.Buffer
-	if code := run(t.Context(), []string{"--config", badCfg}, &stdout, &stderr); code != 1 {
-		t.Errorf("invalid config exit code = %d, want 1", code)
+	if code := run(t.Context(), []string{"--config", badCfg}, &stdout, &stderr); code != 78 {
+		t.Errorf("invalid config exit code = %d, want 78", code)
 	}
 
 	stderr.Reset()
 	if code := run(t.Context(), []string{"unknown-cmd"}, &stdout, &stderr); code != 2 {
 		t.Errorf("unknown subcommand exit code = %d, want 2", code)
+	}
+
+	stderr.Reset()
+	if code := run(t.Context(), []string{"healthcheck", "--bogus"}, &stdout, &stderr); code != 2 {
+		t.Errorf("healthcheck bad flag exit code = %d, want 2", code)
 	}
 }
 

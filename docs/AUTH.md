@@ -202,7 +202,7 @@ sequenceDiagram
 | Mode | Client Request | Consent UI Behavior | Token Response |
 | --- | --- | --- | --- |
 | **Vault-pinned** (RFC 8707 `resource`) | `resource=https://dav.example.com/dav/home/<vault>` (canonicalized per §2.1; must name a valid single-segment vault) | Displays the target vault and lets the user confirm or downgrade `dav:write` → `dav:read`. If the vault does not exist, renders an error page with a link to create it in the portal (no redirect to the client). | Scoped strictly to `PathPrefix = "/home/<vault>"`; returns `"dav_url": "https://dav.example.com/dav/home/<vault>/"` |
-| **User-selected vault** | `resource` omitted, or the root / `/dav/home` resource | Renders a radio list of the user's existing vaults and a read-only checkbox. If the user has no vaults, links to the portal to create one. | Scoped strictly to the vault chosen by the user (`PathPrefix = "/home/<chosen>"`); returns `"dav_url"` so the client discovers the granted vault root URL |
+| **User-selected vault** | `resource` omitted, or the root / `/dav/home` resource | Renders a radio list of the user's existing vaults, with none pre-selected so the user must explicitly pick one, and a read-only checkbox. If the user has no vaults, links to the portal to create one. | Scoped strictly to the vault chosen by the user (`PathPrefix = "/home/<chosen>"`); returns `"dav_url"` so the client discovers the granted vault root URL |
 
 In both modes:
 - A token granted by the broker is **always** scoped to a single vault (`/home/<vault>`); broker tokens never grant unrestricted access to all vaults unless explicitly added in a future extension.
@@ -326,7 +326,7 @@ Because App Passwords do not present a fresh IdP token on each request, `davd` t
 
 ## 4. Method 3: Browser Portal Session (OIDC Authorization Code + PKCE)
 
-The built-in web portal lets users manage vaults and mint/revoke App Passwords without any client-side JavaScript.
+The built-in web portal lets users manage vaults and mint/revoke App Passwords without requiring client-side JavaScript. The only script is the self-hosted `/_/static/copy.js`, which progressively adds Copy-to-clipboard buttons to the WebDAV URL, username, and connection snippets on the vault page; the buttons stay hidden when scripts or the Clipboard API are unavailable.
 
 ### 4.1 Portal Login & Step-Up Flow
 
@@ -405,7 +405,7 @@ All portal cookies are authenticated and encrypted using HKDF-derived keys from 
 | `__Host-davd-flash` | 5 minutes | One-time newly minted plaintext App Password or error message (cleared on first read) |
 
 Browser defenses enforced on `/_/*`:
-- **CSP**: `default-src 'none'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'` (all `POST` handlers redirect strictly same-origin so `form-action 'self'` is never violated; OIDC redirects occur only from `GET` links). The single exception is the OAuth consent page (`GET /_/oauth/authorize`), whose `form-action` additionally allows the one pre-validated client redirect target (§2.4).
+- **CSP**: `default-src 'none'; script-src 'self'; style-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'` (all `POST` handlers redirect strictly same-origin so `form-action 'self'` is never violated; OIDC redirects occur only from `GET` links). The single exception is the OAuth consent page (`GET /_/oauth/authorize`), whose `form-action` additionally allows the one pre-validated client redirect target (§2.4).
 - **Headers**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Cache-Control: no-store` (for all non-static responses).
 - **CSRF**: Go stdlib `http.CrossOriginProtection` (`Sec-Fetch-Site` + `Origin` against configured `public_url`).
 - **Same-origin isolation from `/dav/*`**: All WebDAV `GET` responses serve `Content-Security-Policy: sandbox; default-src 'none'` (opaque origin), preventing user-uploaded files from accessing portal cookies or endpoints.

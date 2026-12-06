@@ -184,10 +184,22 @@ func TestRenderVault(t *testing.T) {
 			`action="/_/vaults/My%20Vault/delete"`,
 			`name="return" value="/_/vaults/My%20Vault"`,
 			"davd_keyid9999999_secret",
+			`<script src="/_/static/copy.js" defer></script>`,
 		} {
 			if !strings.Contains(body, want) {
 				t.Errorf("vault HTML missing %q", want)
 			}
+		}
+		// Banner and card: URL, username, and four snippets each.
+		if got := strings.Count(body, `data-copy aria-label="Copy to clipboard"`); got != 13 {
+			t.Errorf("copy buttons = %d, want 13", got)
+		}
+		if !strings.Contains(body, `<code class="token-value">davd_keyid9999999_secret</code>`) ||
+			!strings.Contains(body, `aria-live="polite">Copy</span>`) {
+			t.Error("copyable secret or accessible copy status missing")
+		}
+		if !strings.Contains(body, `<svg aria-hidden="true" viewBox="0 0 24 24"`) {
+			t.Error("copy SVG icon missing")
 		}
 	})
 
@@ -216,18 +228,22 @@ func TestRenderVault(t *testing.T) {
 	})
 }
 
-func TestStaticHandlerServesCSS(t *testing.T) {
+func TestStaticHandlerServesAssets(t *testing.T) {
 	t.Parallel()
 
-	rec := httptest.NewRecorder()
-	req := httptest.NewRequest(http.MethodGet, "/style.css", nil)
-	ui.StaticHandler().ServeHTTP(rec, req)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("GET /style.css = %d, want 200", rec.Code)
-	}
-	if rec.Body.Len() == 0 {
-		t.Errorf("expected non-empty style.css")
+	for path, wantType := range map[string]string{
+		"/style.css": "text/css",
+		"/copy.js":   "text/javascript",
+	} {
+		rec := httptest.NewRecorder()
+		ui.StaticHandler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Fatalf("GET %s = %d (%d bytes), want 200 with a body", path, rec.Code, rec.Body.Len())
+		}
+		// The portal sends nosniff, so browsers reject scripts without a JavaScript type.
+		if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, wantType) {
+			t.Errorf("GET %s Content-Type = %q, want %s", path, ct, wantType)
+		}
 	}
 }
 

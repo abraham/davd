@@ -314,6 +314,50 @@ pre {
   font-size: 0.84rem;
 }
 
+.copy-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.25rem 0 0.75rem;
+}
+
+.copy-lines .copy-row { margin: 0.25rem 0; }
+
+.copy-row pre {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+.btn-copy {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 2.25rem;
+  height: 2.25rem;
+  padding: 0.35rem;
+}
+
+.btn-copy svg { width: 1.25rem; height: 1.25rem; }
+.btn-copy .check-icon { display: none; }
+.btn-copy.is-copied .copy-icon { display: none; }
+.btn-copy.is-copied .check-icon { display: block; }
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.copy-row .token-value { flex: 1; min-width: 0; }
+.btn-copy[hidden] { display: none; }
+
 .token-value {
   display: block;
   padding: 0.75rem;

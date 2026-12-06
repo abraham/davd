@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -38,23 +39,35 @@ func runAdmin(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 2
 	}
 
+	ctx, _ = withAdminRun(ctx, stderr)
+	errOut := &lastLineWriter{w: stderr}
+	code := dispatchAdmin(ctx, *configPath, rest, stdout, errOut)
+	if code == 1 {
+		if command := mutatingAdminCommand(rest); command != "" {
+			emitAdminCommandFailed(ctx, stderr, command, errOut.last)
+		}
+	}
+	return code
+}
+
+func dispatchAdmin(ctx context.Context, configPath string, rest []string, stdout, stderr io.Writer) int {
 	switch rest[0] {
 	case "users":
-		return runAdminUsers(ctx, *configPath, rest[1:], stdout, stderr)
+		return runAdminUsers(ctx, configPath, rest[1:], stdout, stderr)
 	case "tokens":
-		return runAdminTokens(ctx, *configPath, rest[1:], stdout, stderr)
+		return runAdminTokens(ctx, configPath, rest[1:], stdout, stderr)
 	case "quota":
-		return runAdminQuota(ctx, *configPath, rest[1:], stdout, stderr)
+		return runAdminQuota(ctx, configPath, rest[1:], stdout, stderr)
 	case "reconcile":
-		return runAdminReconcile(ctx, *configPath, rest[1:], stdout, stderr)
+		return runAdminReconcile(ctx, configPath, rest[1:], stdout, stderr)
 	case "backup":
-		return runAdminBackup(ctx, *configPath, rest[1:], stdout, stderr)
+		return runAdminBackup(ctx, configPath, rest[1:], stdout, stderr)
 	case "restore":
-		return runAdminRestore(ctx, *configPath, rest[1:], stdout, stderr)
+		return runAdminRestore(ctx, configPath, rest[1:], stdout, stderr)
 	case "migrate":
-		return runAdminMigrate(ctx, *configPath, rest[1:], stdout, stderr)
+		return runAdminMigrate(ctx, configPath, rest[1:], stdout, stderr)
 	case "rotate-key":
-		return runAdminRotateKey(ctx, *configPath, rest[1:], stdout, stderr)
+		return runAdminRotateKey(ctx, configPath, rest[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "unknown admin command %q\n", rest[0])
 		printAdminUsage(stderr)
@@ -65,7 +78,7 @@ func runAdmin(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 func printAdminUsage(w io.Writer) {
 	fmt.Fprintln(w, "usage: davd admin [--config PATH] <users|tokens|quota|reconcile|backup|restore|migrate|rotate-key> ...")
 	fmt.Fprintln(w, "  users list|show <user-id>|disable <user-id>|enable <user-id>|delete <user-id>")
-	fmt.Fprintln(w, "  tokens list [--user <user-id>]|revoke <key-id>")
+	fmt.Fprintln(w, "  tokens list [--user <user-id>]|revoke <key-id>|revoke-grant <grant-id>")
 	fmt.Fprintln(w, "  quota set <user-id> <size|default>")
 	fmt.Fprintln(w, "  reconcile")
 	fmt.Fprintln(w, "  backup <dest-dir>")
@@ -75,7 +88,7 @@ func printAdminUsage(w io.Writer) {
 }
 
 func openAdminStore(ctx context.Context, configPath string) (*config.Config, *store.SQLiteStore, error) {
-	cfg, err := config.Load(configPath)
+	cfg, err := loadAdminConfig(ctx, configPath)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -119,7 +132,7 @@ func runAdminUsers(ctx context.Context, defaultCfg string, args []string, stdout
 	}
 	defer closeAdminStore(db, stderr, &code)
 
-	auditLog := newLogger(stderr)
+	auditLog := adminLogger(ctx, stderr)
 
 	switch action {
 	case "list":
@@ -166,6 +179,11 @@ func runAdminUsers(ctx context.Context, defaultCfg string, args []string, stdout
 			u.ID, u.Issuer, u.Subject, u.DisplayName, u.Email, u.Disabled, quotaStr, u.UsedBytes,
 			strings.Join(u.GroupsSnapshot, ","), valStr,
 			u.CreatedAt.UTC().Format(time.RFC3339), u.LastSeenAt.UTC().Format(time.RFC3339))
+		if u.DeletedAt != nil {
+			fmt.Fprintf(stdout, "deleted_at: %s\npurge_after: %s\n",
+				u.DeletedAt.UTC().Format(time.RFC3339),
+				u.DeletedAt.Add(storage.DeletedUserRetention).UTC().Format(time.RFC3339))
+		}
 		return 0
 
 	case "disable", "enable":
@@ -235,7 +253,7 @@ func runAdminTokens(ctx context.Context, defaultCfg string, args []string, stdou
 	}
 	defer closeAdminStore(db, stderr, &code)
 
-	auditLog := newLogger(stderr)
+	auditLog := adminLogger(ctx, stderr)
 
 	switch action {
 	case "list":
@@ -255,14 +273,18 @@ func runAdminTokens(ctx context.Context, defaultCfg string, args []string, stdou
 		}
 
 		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "KEY_ID\tKIND\tUSER_ID\tNAME\tREAD_ONLY\tPATH_PREFIX\tEXPIRES\tREVOKED")
+		fmt.Fprintln(tw, "KEY_ID\tKIND\tGRANT_ID\tUSER_ID\tNAME\tREAD_ONLY\tPATH_PREFIX\tEXPIRES\tREVOKED")
 		for _, tok := range tokens {
 			revStr := ""
 			if tok.RevokedAt != nil {
 				revStr = tok.RevokedAt.UTC().Format(time.RFC3339)
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%t\t%s\t%s\t%s\n",
-				tok.KeyID, tok.Kind, tok.UserID, tok.Name, tok.ReadOnly, tok.PathPrefix,
+			grantStr := tok.GrantID
+			if grantStr == "" {
+				grantStr = "-"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%t\t%s\t%s\t%s\n",
+				tok.KeyID, tok.Kind, grantStr, tok.UserID, tok.Name, tok.ReadOnly, tok.PathPrefix,
 				tok.ExpiresAt.UTC().Format(time.RFC3339), revStr)
 		}
 		if err := tw.Flush(); err != nil {
@@ -282,6 +304,38 @@ func runAdminTokens(ctx context.Context, defaultCfg string, args []string, stdou
 		}
 		audit.Log(ctx, auditLog, audit.EventAdminTokenRevoke, "key_id", pos[0])
 		fmt.Fprintf(stdout, "token %s revoked\n", pos[0])
+		return 0
+
+	case "revoke-grant":
+		if len(pos) != 1 || pos[0] == "" {
+			fmt.Fprintln(stderr, "usage: davd admin tokens revoke-grant <grant-id>")
+			return 2
+		}
+		grantID := pos[0]
+		all, err := db.ListAppTokens(ctx)
+		if err != nil {
+			fmt.Fprintf(stderr, "revoke grant: %v\n", err)
+			return 1
+		}
+		idx := slices.IndexFunc(all, func(t *store.AppToken) bool { return t.GrantID == grantID })
+		if idx < 0 {
+			fmt.Fprintf(stderr, "revoke grant: grant %s not found\n", grantID)
+			return 1
+		}
+		owner := all[idx]
+		revoked, err := db.RevokeOAuthGrant(ctx, grantID, time.Now().UTC())
+		if err != nil {
+			fmt.Fprintf(stderr, "revoke grant: %v\n", err)
+			return 1
+		}
+		audit.Log(ctx, auditLog, audit.EventOAuthGrantRevoked,
+			"user_id", owner.UserID,
+			"client_id", owner.ClientID,
+			"grant_id", grantID,
+			"via", "admin_cli",
+			"tokens_revoked", len(revoked),
+		)
+		fmt.Fprintf(stdout, "grant %s revoked (%d tokens)\n", grantID, len(revoked))
 		return 0
 
 	default:
@@ -306,7 +360,25 @@ func runAdminRotateKey(ctx context.Context, defaultCfg string, args []string, st
 		return 2
 	}
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := loadAdminConfig(ctx, *configPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "rotate-key: %v\n", err)
+		return 1
+	}
+	// A running server keeps the old key in memory and would keep accepting credentials
+	// derived from it until restart, so rotation is offline-only (OBSERVABILITY.md §6.2).
+	lock, err := storage.AcquireDataDirLock(cfg.DataDir, "admin rotate-key", buildinfo.Version)
+	if err != nil {
+		fmt.Fprintf(stderr, "rotate-key: %v (stop the server first)\n", err)
+		return 1
+	}
+	defer func() {
+		if err := lock.Release(); err != nil {
+			fmt.Fprintf(stderr, "rotate-key: release data dir lock: %v\n", err)
+		}
+	}()
+
+	oldFP, err := auth.MasterKeyFingerprint(cfg.DataDir)
 	if err != nil {
 		fmt.Fprintf(stderr, "rotate-key: %v\n", err)
 		return 1
@@ -315,9 +387,18 @@ func runAdminRotateKey(ctx context.Context, defaultCfg string, args []string, st
 		fmt.Fprintf(stderr, "rotate-key: %v\n", err)
 		return 1
 	}
+	newFP, err := auth.MasterKeyFingerprint(cfg.DataDir)
+	if err != nil {
+		fmt.Fprintf(stderr, "rotate-key: %v\n", err)
+		return 1
+	}
 
-	auditLog := newLogger(stderr)
-	audit.Log(ctx, auditLog, audit.EventAdminRotateKey, "data_dir", cfg.DataDir)
+	auditLog := adminLogger(ctx, stderr)
+	audit.Log(ctx, auditLog, audit.EventAdminRotateKey,
+		"data_dir", cfg.DataDir,
+		"old_key_fingerprint", oldFP,
+		"new_key_fingerprint", newFP,
+	)
 	fmt.Fprintln(stdout, "master key rotated")
 	return 0
 }
@@ -365,7 +446,7 @@ func runAdminQuota(ctx context.Context, defaultCfg string, args []string, stdout
 		return 1
 	}
 
-	auditLog := newLogger(stderr)
+	auditLog := adminLogger(ctx, stderr)
 	audit.Log(ctx, auditLog, audit.EventAdminQuotaSet, "user_id", userID, "quota", sizeArg)
 	fmt.Fprintf(stdout, "quota for %s set to %s\n", userID, sizeArg)
 	return 0
@@ -412,7 +493,7 @@ func runAdminReconcile(ctx context.Context, defaultCfg string, args []string, st
 		fmt.Fprintf(stderr, "admin reconcile: %v\n", err)
 		return 1
 	}
-	auditLog := newLogger(stderr)
+	auditLog := adminLogger(ctx, stderr)
 
 	report, err := storage.Reconcile(ctx, localStore, quotaMgr, db.FlushCounters, auditLog)
 	if err != nil {
@@ -470,7 +551,7 @@ func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdou
 	}
 	destDir := filepath.Clean(pos[0])
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := loadAdminConfig(ctx, *configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "admin backup: %v\n", err)
 		return 1
@@ -526,7 +607,7 @@ func runAdminBackup(ctx context.Context, defaultCfg string, args []string, stdou
 		return 1
 	}
 
-	auditLog := newLogger(stderr)
+	auditLog := adminLogger(ctx, stderr)
 	audit.Log(ctx, auditLog, audit.EventAdminBackup,
 		"dest", destDir,
 		"key_backed_up", keyBackedUp,

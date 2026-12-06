@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/abraham/davd/internal/store"
@@ -18,6 +19,7 @@ type AuthEpochWatcher struct {
 	appPasswords *AppPasswordService
 	logger       *slog.Logger
 	failing      bool
+	pollErrors   atomic.Int64
 }
 
 // NewAuthEpochWatcher creates a watcher that invalidates the credential cache of
@@ -44,6 +46,9 @@ func (w *AuthEpochWatcher) Run(ctx context.Context) {
 func (w *AuthEpochWatcher) Poll(ctx context.Context) {
 	epoch, err := w.store.AuthEpoch(ctx)
 	if err != nil {
+		if ctx.Err() == nil {
+			w.pollErrors.Add(1)
+		}
 		if !w.failing && ctx.Err() == nil {
 			w.logger.Warn("auth epoch poll failed; cached credentials expire by TTL only", "error", err)
 		}
@@ -57,4 +62,9 @@ func (w *AuthEpochWatcher) Poll(ctx context.Context) {
 	if w.appPasswords != nil {
 		w.appPasswords.ObserveAuthEpoch(epoch)
 	}
+}
+
+// PollErrors returns the number of failed auth epoch polls since startup.
+func (w *AuthEpochWatcher) PollErrors() int64 {
+	return w.pollErrors.Load()
 }

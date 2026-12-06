@@ -351,7 +351,7 @@ func (s *AppPasswordService) AuthenticateBasic(ctx context.Context, _ string, pa
 	if err != nil {
 		return nil, ErrInvalidAppPassword
 	}
-	return s.authenticate(ctx, parsed, store.TokenKindAppPassword, "app_password")
+	return s.authenticate(ctx, parsed, store.TokenKindAppPassword, MethodAppPassword)
 }
 
 // AuthenticateBearer verifies an OAuth broker access token (davd_oa_…) sent as
@@ -361,7 +361,7 @@ func (s *AppPasswordService) AuthenticateBearer(ctx context.Context, token strin
 	if err != nil {
 		return nil, ErrInvalidAppPassword
 	}
-	return s.authenticate(ctx, parsed, store.TokenKindOAuthAccess, "oauth")
+	return s.authenticate(ctx, parsed, store.TokenKindOAuthAccess, MethodOAuthBearer)
 }
 
 // lookupCredential verifies a parsed credential's digest and returns its token row (fresh

@@ -14,7 +14,6 @@ import (
 	"github.com/abraham/davd/internal/audit"
 	"github.com/abraham/davd/internal/auth"
 	"github.com/abraham/davd/internal/buildinfo"
-	"github.com/abraham/davd/internal/config"
 	"github.com/abraham/davd/internal/storage"
 	"github.com/abraham/davd/internal/store"
 )
@@ -37,7 +36,7 @@ func runAdminRestore(ctx context.Context, defaultCfg string, args []string, stdo
 	}
 	backupDir := filepath.Clean(pos[0])
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := loadAdminConfig(ctx, *configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "restore: %v\n", err)
 		return 1
@@ -159,7 +158,7 @@ func runAdminRestore(ctx context.Context, defaultCfg string, args []string, stdo
 		_ = d.Close()
 	}
 
-	auditLog := newLogger(stderr)
+	auditLog := adminLogger(ctx, stderr)
 	audit.Log(ctx, auditLog, audit.EventAdminRestore,
 		"source", backupDir,
 		"restored_schema_version", restoredStatus.CurrentVersion,

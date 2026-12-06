@@ -28,6 +28,7 @@ import (
 	"github.com/abraham/davd/internal/audit"
 	"github.com/abraham/davd/internal/authz"
 	"github.com/abraham/davd/internal/config"
+	"github.com/abraham/davd/internal/server"
 	"github.com/abraham/davd/internal/storage"
 	"github.com/abraham/davd/internal/store"
 	"github.com/abraham/davd/internal/ui"
@@ -127,7 +128,7 @@ func WithPortalAuthMetrics(m AuthMetricsRecorder) PortalOption {
 
 func (p *PortalHandler) recordSessionAuth(outcome string) {
 	if p.metrics != nil {
-		p.metrics.RecordAuth("session", outcome)
+		p.metrics.RecordAuth(MethodSession, outcome)
 	}
 }
 
@@ -160,10 +161,7 @@ func NewPortalHandler(cfg PortalConfig, opts ...PortalOption) (*PortalHandler, e
 	if httpClient == nil {
 		httpClient = NewHTTPClient(10 * time.Second)
 	}
-	logger := cfg.Logger
-	if logger == nil {
-		logger = slog.Default()
-	}
+	logger := server.WithRequestContext(cfg.Logger)
 
 	sc := securecookie.New(cfg.MasterKey.CookieHashKey, cfg.MasterKey.CookieBlockKey)
 	sc.SetSerializer(securecookie.JSONEncoder{})
@@ -232,7 +230,7 @@ func NewPortalHandler(cfg PortalConfig, opts ...PortalOption) (*PortalHandler, e
 			return ip, nil
 		}
 		return "unix", nil
-	})).Post("/oauth/register", p.handleOAuthRegister)
+	}, httprate.WithLimitHandler(server.RateLimitHandler(server.LimiterOAuthRegister)))).Post("/oauth/register", p.handleOAuthRegister)
 	r.Handle("/static/*", http.StripPrefix("/_/static/", ui.StaticHandler()))
 
 	p.router = r
@@ -410,10 +408,13 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if idClaims.AuthTime != nil && *idClaims.AuthTime > 0 {
 		authTime = *idClaims.AuthTime
 	}
+	// Raw sub may be PII (some IdPs use the email address), so pre-provisioning events log
+	// the canonical user ID derived from it instead.
+	userID := store.CanonicalUserID(p.oidc.issuer, idToken.Subject)
 	if loginState.StepUp && !isFreshAuthTime(authTime, now) {
 		p.recordSessionAuth("failure")
 		audit.Warn(r.Context(), p.logger, audit.EventLoginStepUpNotFresh,
-			"sub", idToken.Subject,
+			"user_id", userID,
 			"auth_time_present", idClaims.AuthTime != nil,
 		)
 		http.Error(w, "Identity provider did not confirm a fresh sign-in", http.StatusUnauthorized)
@@ -436,7 +437,7 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 		if uiErr != nil {
 			p.recordSessionAuth("failure")
 			audit.Warn(r.Context(), p.logger, audit.EventLoginUserInfoFailed,
-				"sub", idToken.Subject,
+				"user_id", userID,
 				"error", uiErr,
 			)
 			http.Error(w, "Failed to retrieve user profile from identity provider", http.StatusBadGateway)
@@ -452,11 +453,13 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if p.requiredGroup != "" && !slices.Contains(groups, p.requiredGroup) {
-		audit.Log(r.Context(), p.logger, audit.EventLoginGroupDenied, "sub", idToken.Subject)
+		audit.Log(r.Context(), p.logger, audit.EventLoginGroupDenied, "user_id", userID)
 		http.Error(w, "Access denied", http.StatusForbidden)
 		return
 	}
 
+	_, lookupErr := p.store.GetUser(r.Context(), userID)
+	provisioned := errors.Is(lookupErr, store.ErrNotFound)
 	u, err := p.store.EnsureUser(r.Context(), store.UserIdentity{
 		Issuer:      p.oidc.issuer,
 		Subject:     idToken.Subject,
@@ -466,6 +469,9 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 		return
+	}
+	if provisioned {
+		audit.Log(r.Context(), p.logger, audit.EventUserProvisioned, "user_id", u.ID)
 	}
 	if u.Disabled || u.DeletedAt != nil {
 		http.Error(w, "Account is disabled", http.StatusForbidden)
@@ -500,6 +506,7 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p.recordSessionAuth("success")
+	server.SetLogPrincipal(r.Context(), u.ID, MethodSession)
 	audit.Log(r.Context(), p.logger, audit.EventPortalLogin, "user_id", u.ID)
 
 	redirectPortal(w, r, loginState.ReturnTo)
@@ -1568,6 +1575,7 @@ func (p *PortalHandler) currentSession(r *http.Request) (sessionCookie, bool) {
 	if sess.UserID == "" || p.now().UTC().Unix() > sess.ExpiresAt {
 		return sessionCookie{}, false
 	}
+	server.SetLogPrincipal(r.Context(), sess.UserID, MethodSession)
 	return sess, true
 }
 

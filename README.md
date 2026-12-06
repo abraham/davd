@@ -57,7 +57,7 @@ davd --config /etc/davd/config.yaml [--auto-migrate]
 davd version                                     # build, schema, and storage format versions
 davd healthcheck [--config PATH] [--ready]       # probes /healthz (--ready: /readyz)
 davd admin users list|show|disable|enable|delete <user-id>
-davd admin tokens list [--user <user-id>] | revoke <key-id>
+davd admin tokens list [--user <user-id>] | revoke <key-id> | revoke-grant <grant-id>
 davd admin quota set <user-id> <size|default>
 davd admin reconcile                             # heal quota drift & report non-NFC names (server stopped)
 davd admin migrate status [--check] | up         # inspect or apply forward schema migrations

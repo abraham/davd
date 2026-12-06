@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -18,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/abraham/davd/internal/audit"
 	"github.com/abraham/davd/internal/authz"
 	"github.com/abraham/davd/internal/config"
 	"github.com/abraham/davd/internal/dav"
@@ -35,6 +37,33 @@ type oauthTestEnv struct {
 
 	mu  sync.Mutex
 	now time.Time
+
+	logMu sync.Mutex
+	logs  bytes.Buffer
+}
+
+func (e *oauthTestEnv) Write(p []byte) (int, error) {
+	e.logMu.Lock()
+	defer e.logMu.Unlock()
+	return e.logs.Write(p)
+}
+
+// auditEvents returns the decoded audit records named event logged so far.
+func (e *oauthTestEnv) auditEvents(event string) []map[string]any {
+	e.t.Helper()
+	e.logMu.Lock()
+	defer e.logMu.Unlock()
+	var out []map[string]any
+	for line := range strings.SplitSeq(strings.TrimSpace(e.logs.String()), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			e.t.Fatalf("decode log line %q: %v", line, err)
+		}
+		if rec["audit"] == true && rec["event"] == event {
+			out = append(out, rec)
+		}
+	}
+	return out
 }
 
 func (e *oauthTestEnv) clock() time.Time {
@@ -72,7 +101,7 @@ func newOAuthTestEnv(t *testing.T) *oauthTestEnv {
 	}
 	localStore := newTestLocalStore(t, u.ID, "Notes", "Photos")
 
-	logger := slog.New(slog.DiscardHandler)
+	logger := slog.New(slog.NewJSONHandler(e, nil))
 	pubURL, _ := url.Parse("https://dav.example.com")
 	issURL, _ := url.Parse(issuer)
 	appSvc := NewAppPasswordService(st, mk, "", WithAppPasswordClock(e.clock))
@@ -826,5 +855,63 @@ func TestOAuthRefreshCanNarrowWriteGrantToReadOnly(t *testing.T) {
 	}
 	if got := e.davStatus(http.MethodPut, "/dav/home/Notes/n.txt", "Bearer "+body["access_token"].(string)); got != http.StatusCreated {
 		t.Errorf("PUT with full-scope access token = %d, want 201", got)
+	}
+}
+
+func TestOAuthTokenFailuresAreAuditedWithBoundedReasons(t *testing.T) {
+	t.Parallel()
+	e := newOAuthTestEnv(t)
+	const redirectURI = "http://127.0.0.1:5555/cb"
+	clientID := e.register("http://127.0.0.1/cb")
+	verifier, challenge := pkcePair()
+	params := authorizeParamsFor(clientID, redirectURI, "dav:read", "https://dav.example.com/dav/home/Notes/", challenge)
+
+	// A wrong code_verifier is a pkce_mismatch and burns the code.
+	wrongVerifier := strings.Repeat("w", 43)
+	code := e.approve(params, nil)
+	exchange := url.Values{
+		"grant_type": {"authorization_code"}, "client_id": {clientID}, "code": {code},
+		"redirect_uri": {redirectURI}, "code_verifier": {wrongVerifier},
+	}
+	if status, _ := e.token(exchange); status != http.StatusBadRequest {
+		t.Fatalf("exchange with wrong verifier = %d, want 400", status)
+	}
+	// An unregistered client_id is attacker-controlled and must not be logged.
+	if status, _ := e.token(url.Values{"grant_type": {"refresh_token"}, "client_id": {"attacker-chosen"}}); status != http.StatusUnauthorized {
+		t.Fatalf("unknown client = %d, want 401", status)
+	}
+	// Replaying the burned code is reported as oauth_code_replay, not oauth_token_failed.
+	exchange.Set("code_verifier", verifier)
+	if status, _ := e.token(exchange); status != http.StatusBadRequest {
+		t.Fatalf("code replay = %d, want 400", status)
+	}
+
+	failed := e.auditEvents(audit.EventOAuthTokenFailed)
+	if len(failed) != 2 {
+		t.Fatalf("oauth_token_failed events = %v, want 2", failed)
+	}
+	if f := failed[0]; f["reason"] != "pkce_mismatch" || f["error"] != "invalid_grant" || f["client_id"] != clientID || f["grant_type"] != "authorization_code" || f["level"] != "WARN" {
+		t.Errorf("pkce failure event = %v", f)
+	}
+	if f := failed[1]; f["reason"] != "unknown_client" || f["error"] != "invalid_client" || f["client_id"] != "" || f["grant_type"] != "refresh_token" {
+		t.Errorf("unknown client event = %v", f)
+	}
+	if f := failed[0]; f["request_id"] == nil || f["request_id"] == "" {
+		t.Errorf("token endpoint audit event lacks request_id: %v", f)
+	}
+	if got := len(e.auditEvents(audit.EventOAuthCodeReplay)); got != 1 {
+		t.Errorf("oauth_code_replay events = %d, want 1", got)
+	}
+	if strings.Contains(e.logs.String(), "attacker-chosen") {
+		t.Errorf("unregistered client_id leaked into logs")
+	}
+
+	// /dav failures report the normalized oauth_bearer method and carry request correlation.
+	if got := e.davStatus(http.MethodGet, "/dav/home/Notes/", "Bearer davd_oa_bogus"); got != http.StatusUnauthorized {
+		t.Fatalf("bogus bearer = %d, want 401", got)
+	}
+	authFail := e.auditEvents(audit.EventAuthFailure)
+	if len(authFail) != 1 || authFail[0]["auth_method"] != MethodOAuthBearer || authFail[0]["request_id"] == nil {
+		t.Errorf("auth_failure events = %v", authFail)
 	}
 }

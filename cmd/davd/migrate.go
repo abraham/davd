@@ -11,7 +11,6 @@ import (
 
 	"github.com/abraham/davd/internal/audit"
 	"github.com/abraham/davd/internal/buildinfo"
-	"github.com/abraham/davd/internal/config"
 	"github.com/abraham/davd/internal/storage"
 	"github.com/abraham/davd/internal/store"
 )
@@ -52,7 +51,7 @@ func runAdminMigrateStatus(ctx context.Context, defaultCfg string, args []string
 		return 2
 	}
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := loadAdminConfig(ctx, *configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "migrate status: %v\n", err)
 		return 1
@@ -166,7 +165,7 @@ func runAdminMigrateUp(ctx context.Context, defaultCfg string, args []string, st
 		return 2
 	}
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := loadAdminConfig(ctx, *configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "migrate up: %v\n", err)
 		return 1
@@ -196,7 +195,7 @@ func runAdminMigrateUp(ctx context.Context, defaultCfg string, args []string, st
 		return 0
 	}
 
-	auditLog := newLogger(stderr)
+	auditLog := adminLogger(ctx, stderr)
 	audit.Log(ctx, auditLog, audit.EventAdminMigrateUp,
 		"from_version", res.SQLiteReport.FromVersion,
 		"to_version", res.SQLiteReport.ToVersion,

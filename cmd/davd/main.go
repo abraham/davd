@@ -88,13 +88,14 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		return 2
 	}
 
-	logger := newLogger(stdout)
+	logger := newLogger(stdout, nil)
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
 		logger.Error("failed to load configuration", "error", err)
 		return exitConfig
 	}
+	logger = newLogger(stdout, cfg)
 	for _, w := range cfg.Warnings {
 		logger.Warn("configuration warning", "warning", w)
 	}
@@ -208,6 +209,10 @@ func runServe(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	defer cancelRun()
 
 	var bgWG sync.WaitGroup
+	// Re-emit `davd admin` audit events persisted in audit_events (OBSERVABILITY.md §3.6).
+	bgWG.Go(func() {
+		audit.RunRelay(runCtx, db, logger, auth.AuthEpochPollInterval)
+	})
 	for _, worker := range rt.workers {
 		bgWG.Go(func() {
 			worker(runCtx)
@@ -407,13 +412,6 @@ func logStoreOpenError(logger *slog.Logger, dbPath, configPath string, err error
 		}
 	}
 	logger.Error("failed to open sqlite store", "path", dbPath, "error", err)
-}
-
-func newLogger(w io.Writer) *slog.Logger {
-	if isTerminal(w) {
-		return slog.New(slog.NewTextHandler(w, nil))
-	}
-	return slog.New(slog.NewJSONHandler(w, nil))
 }
 
 func isTerminal(w io.Writer) bool {

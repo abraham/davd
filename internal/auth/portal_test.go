@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/go-jose/go-jose/v4"
 
+	"github.com/abraham/davd/internal/audit"
 	"github.com/abraham/davd/internal/config"
 	"github.com/abraham/davd/internal/storage"
 	"github.com/abraham/davd/internal/store"
@@ -1392,4 +1394,54 @@ func createLegacyAppToken(t *testing.T, st store.Store, userID, name, pathPrefix
 		t.Fatalf("CreateAppToken: %v", err)
 	}
 	return tok
+}
+
+func TestPortalLoginAuditEventsUseCanonicalUserID(t *testing.T) {
+	t.Parallel()
+	portal, st := newTestIdPPortal(t, func() map[string]any { return nil })
+	var logs bytes.Buffer
+	portal.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+	wantUserID := store.CanonicalUserID(portal.oidc.issuer, "alice")
+
+	events := func() map[string][]map[string]any {
+		out := map[string][]map[string]any{}
+		for line := range strings.SplitSeq(strings.TrimSpace(logs.String()), "\n") {
+			var rec map[string]any
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				t.Fatalf("decode %q: %v", line, err)
+			}
+			if rec["audit"] == true {
+				out[rec["event"].(string)] = append(out[rec["event"].(string)], rec)
+			}
+			if _, ok := rec["sub"]; ok {
+				t.Errorf("raw sub logged: %v", rec)
+			}
+		}
+		return out
+	}
+
+	for range 2 {
+		if rec := runPortalLogin(t, portal, "/login"); rec.Code != http.StatusSeeOther {
+			t.Fatalf("login = %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+	got := events()
+	if p := got[audit.EventUserProvisioned]; len(p) != 1 || p[0]["user_id"] != wantUserID {
+		t.Errorf("user_provisioned = %v, want exactly one for %s", p, wantUserID)
+	}
+	if l := got[audit.EventPortalLogin]; len(l) != 2 {
+		t.Errorf("portal_login events = %d, want 2", len(l))
+	}
+	if _, err := st.GetUser(t.Context(), wantUserID); err != nil {
+		t.Fatalf("provisioned user not found: %v", err)
+	}
+
+	logs.Reset()
+	portal.requiredGroup = "admins"
+	if rec := runPortalLogin(t, portal, "/login"); rec.Code != http.StatusForbidden {
+		t.Fatalf("login without required group = %d, want 403", rec.Code)
+	}
+	if d := events()[audit.EventLoginGroupDenied]; len(d) != 1 || d[0]["user_id"] != wantUserID {
+		t.Errorf("login_group_denied = %v, want user_id %s", d, wantUserID)
+	}
 }

@@ -21,7 +21,15 @@ type CredentialAuthenticator interface {
 	AuthenticateBearer(ctx context.Context, token string) (*authz.Principal, error)
 }
 
-// AuthMetricsRecorder records auth successes and failures by method (oauth, app_password, session).
+// Authentication method names used in access logs, audit events, and davd_auth_total.
+const (
+	MethodAppPassword = "app_password"
+	MethodOAuthBearer = "oauth_bearer" //nolint:gosec // auth method label, not a credential
+	MethodOAuthToken  = "oauth_token"  //nolint:gosec // auth method label, not a credential
+	MethodSession     = "session"
+)
+
+// AuthMetricsRecorder records auth successes and failures by method (app_password, oauth_bearer, oauth_token, session).
 type AuthMetricsRecorder interface {
 	RecordAuth(method, outcome string)
 }
@@ -53,9 +61,7 @@ func WithAuthMetrics(m AuthMetricsRecorder) MiddlewareOption {
 // accepted (§1). It requires trusted HTTPS, emits WWW-Authenticate: Basic before Bearer with a
 // path-specific RFC 9728 metadata URL, and rate-limits failed attempts per IP and key_id (§6).
 func Middleware(publicURL *url.URL, creds CredentialAuthenticator, logger *slog.Logger, opts ...MiddlewareOption) func(http.Handler) http.Handler {
-	if logger == nil {
-		logger = slog.Default()
-	}
+	logger = server.WithRequestContext(logger)
 	cfg := middlewareConfig{}
 	for _, opt := range opts {
 		opt(&cfg)
@@ -113,7 +119,7 @@ func Middleware(publicURL *url.URL, creds CredentialAuthenticator, logger *slog.
 			scheme, rest, _ := strings.Cut(authHdr, " ")
 			switch strings.ToLower(scheme) {
 			case "bearer":
-				method, isBearer = "oauth", true
+				method, isBearer = MethodOAuthBearer, true
 				token := strings.TrimSpace(rest)
 				if parsed, err := ParseOAuthAccessToken(token); err == nil {
 					keyID = parsed.KeyID
@@ -122,7 +128,7 @@ func Middleware(publicURL *url.URL, creds CredentialAuthenticator, logger *slog.
 					authenticate = func() (*authz.Principal, error) { return creds.AuthenticateBearer(r.Context(), token) }
 				}
 			case "basic":
-				method = "app_password"
+				method = MethodAppPassword
 				user, pass, ok := r.BasicAuth()
 				if ok {
 					if parsed, err := ParseAppPassword(pass); err == nil {
@@ -134,7 +140,8 @@ func Middleware(publicURL *url.URL, creds CredentialAuthenticator, logger *slog.
 				}
 			}
 
-			if limiter != nil && !limiter.Allow(clientIP, keyID) {
+			if name := limiter.Check(clientIP, keyID); name != "" {
+				server.SetRateLimited(r.Context(), name)
 				if method != "" {
 					recordAuth(method, "rate_limited")
 				}
@@ -159,8 +166,6 @@ func Middleware(publicURL *url.URL, creds CredentialAuthenticator, logger *slog.
 					audit.Warn(r.Context(), logger, audit.EventAuthStaleIdentity,
 						"auth_method", method,
 						"key_id", keyID,
-						"client_ip", clientIP,
-						"request_id", server.RequestIDFromContext(r.Context()),
 					)
 					writeUnauthorized(w, r, isBearer)
 				default:
@@ -172,8 +177,6 @@ func Middleware(publicURL *url.URL, creds CredentialAuthenticator, logger *slog.
 						audit.Warn(r.Context(), logger, audit.EventAuthFailure,
 							"auth_method", method,
 							"key_id", keyID,
-							"client_ip", clientIP,
-							"request_id", server.RequestIDFromContext(r.Context()),
 						)
 					}
 					writeUnauthorized(w, r, isBearer)

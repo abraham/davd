@@ -52,8 +52,8 @@ This document specifies `davd`'s deployment topology, configuration schema, reve
 | `required_group` | string | No | unset | When set, must be non-whitespace; only users carrying this group in their OIDC claims/snapshot may sign in or authenticate. |
 | `default_quota` | byte size | No | unlimited (`0`) | Per-user default home quota (overridable per user via `davd admin quota set`). |
 | `metrics_listen` | string | No | unset (disabled) | TCP `host:port` (port `1–65535`) for the dedicated Prometheus `/metrics` listener. Must not share a port with TCP `listen` when the hosts are equal or either host is a wildcard (`""`, `0.0.0.0`, `::`). Bind to loopback or a private management IP only. |
-| `log_level` *(Planned)* | string | No | `info` | One of `debug`, `info`, `warn`, `error`. Filters operational and access logs; `audit=true` events are never suppressed (see [OBSERVABILITY.md](./OBSERVABILITY.md) §2.1). |
-| `log_format` *(Planned)* | string | No | `auto` | One of `auto` (JSON when the log stream is not a TTY, text otherwise), `json`, or `text`. |
+| `log_level` | string | No | `info` | One of `debug`, `info`, `warn`, `error`. Filters operational and access logs; `audit=true` events are never suppressed (see [OBSERVABILITY.md](./OBSERVABILITY.md) §2.1). |
+| `log_format` | string | No | `auto` | One of `auto` (JSON when the log stream is not a TTY, text otherwise), `json`, or `text`. |
 | `auto_migrate` | bool | No | `false` | When `true` (or `--auto-migrate` CLI flag), applies pending forward schema/storage migrations on startup under `davd.lock` (see [UPGRADES.md](./UPGRADES.md) §4.3). |
 | `shares` | `[]Share` | No | empty | Configured shared spaces mounted at `/dav/shared/<name>/`. |
 | `shares[].name` | string | **Yes** (per share) | — | Unique across `shares`; matches `^[a-zA-Z0-9][a-zA-Z0-9._-]*$`, max length `128`. |

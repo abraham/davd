@@ -1,6 +1,6 @@
 # `davd` Observability, Audit Logging & Operations Specification
 
-This document specifies `davd`'s structured logging and redaction contract, complete audit event catalog, Prometheus metrics surface, alerting signals, and administrative CLI behavior. It defines the target production contract for `davd`; §8 tracks which parts are not yet implemented.
+This document specifies `davd`'s structured logging and redaction contract, complete audit event catalog, Prometheus metrics surface, alerting signals, and administrative CLI behavior. It defines the production contract for `davd`; §8 records implementation status.
 
 ---
 
@@ -10,15 +10,15 @@ This document specifies `davd`'s structured logging and redaction contract, comp
 
 | Capability | Mechanism | Status |
 | --- | --- | --- |
-| **`log/slog` stream** | JSON on non-TTY, text on TTY by default; optional `log_level` / `log_format` overrides | Partial (§8) |
-| **Request-correlated logging** | `server.ContextHandler` appends `request_id` / `client_ip` from `ctx` to every `*Context` log record | Planned (§8) |
-| **HTTP access logs + `X-Request-Id`** | `server.RequestID` + `server.AccessLog` with byte counts, latency, status-based level, and abort reason | Partial (§8) |
-| **Secret & PII redaction** | Never logs headers, query strings, token plaintexts, `OIDCConfig.ClientSecret`, or raw IdP `sub`/email | Partial (§8: raw `sub` in login events) |
-| **Unified `audit=true` event stream** | 42 typed security, lifecycle, and admin events (39 implemented, 3 planned) on the same `slog` stream | Partial (§8) |
-| **Durable admin audit trail** | `davd admin` writes events to the SQLite `audit_events` table; the server re-emits them onto its stream | Planned (§8) |
-| **Isolated Prometheus `/metrics`** | Dedicated `metrics_listen` HTTP/1.1 server & custom `prometheus.Registry` | Partial (§8) |
-| **Bounded-cardinality metrics** | Fixed `handler`, `method`, `status`, `outcome`, `event`, `reason` enums; top-10 quota accounts (`rank`, `kind`); no PII labels | Partial (§8) |
-| **Audited `davd admin` CLI** | Local SQLite/storage operations (`stdout` = result, `stderr` = audit/errors), with operator `actor_*` attribution | Partial (§8) |
+| **`log/slog` stream** | JSON on non-TTY, text on TTY by default; optional `log_level` / `log_format` overrides | Implemented |
+| **Request-correlated logging** | `server.ContextHandler` appends `request_id` / `client_ip` from `ctx` to every `*Context` log record | Implemented |
+| **HTTP access logs + `X-Request-Id`** | `server.RequestID` + `server.AccessLog` with byte counts, latency, status-based level, and abort reason | Implemented |
+| **Secret & PII redaction** | Never logs headers, query strings, token plaintexts, `OIDCConfig.ClientSecret`, or raw IdP `sub`/email | Implemented |
+| **Unified `audit=true` event stream** | 42 typed security, lifecycle, and admin events on the same `slog` stream | Implemented |
+| **Durable admin audit trail** | `davd admin` writes events to the SQLite `audit_events` table; the server re-emits them onto its stream | Implemented |
+| **Isolated Prometheus `/metrics`** | Dedicated `metrics_listen` HTTP/1.1 server & custom `prometheus.Registry` | Implemented |
+| **Bounded-cardinality metrics** | Fixed `handler`, `method`, `status`, `outcome`, `event`, `reason` enums; top-10 quota accounts (`rank`, `kind`); no PII labels | Implemented |
+| **Audited `davd admin` CLI** | Local SQLite/storage operations (`stdout` = result, `stderr` = audit/errors), with operator `actor_*` attribution | Implemented |
 
 ### Core Invariants
 
@@ -108,9 +108,7 @@ Every audit entry is emitted with `msg="audit event"`, `audit=true`, and `event=
 - **`INFO`** (`audit.Log`): Expected security/lifecycle/admin state transitions.
 - **`WARN`** (`audit.Warn`): Failures, anomalies, replay/reuse detections, or degraded IdP/revalidation states.
 - **HTTP request correlation**: Audit events emitted on HTTP paths pass `r.Context()`, so `ContextHandler` (§2.2) appends `request_id` and `client_ip` and every audit record joins directly to its access log line. The "Key Attributes" columns below list only event-specific attributes.
-- **Metric**: Every `audit.Log` / `audit.Warn` call increments `davd_audit_events_total{event}` (§4.2). The `event` label is restricted to the constants declared in `internal/audit`; anything else is recorded as `other`.
-
-Events marked *(Planned)* are not yet emitted; see §8.
+- **Metric**: Every `audit.Log` / `audit.Warn` call increments `davd_audit_events_total{event}` (§4.2). The `event` label is restricted to the constants declared in `internal/audit` (`audit.Events`); anything else is recorded as `other`.
 
 ### 3.1 `/dav/*` Authentication & Background Revalidation
 
@@ -129,7 +127,7 @@ Events marked *(Planned)* are not yet emitted; see §8.
 | Event | Level | Key Attributes | Trigger |
 | --- | --- | --- | --- |
 | `portal_login` | `INFO` | `user_id` | Successful interactive OIDC Authorization Code + PKCE login |
-| `user_provisioned` *(Planned)* | `INFO` | `user_id` | First successful login created the `users` row (just-in-time provisioning); emitted before `portal_login` |
+| `user_provisioned` | `INFO` | `user_id` | First successful login created the `users` row (just-in-time provisioning); emitted before `portal_login` |
 | `login_provider_error` | `WARN` | `oidc_error` | IdP redirected back to `/_/callback` with `error=...` |
 | `login_exchange_failed` | `WARN` | `error` | OIDC authorization-code token exchange failed |
 | `login_id_token_invalid` | `WARN` | `error` | ID token signature, algorithm, `iss`, `aud`, or `exp` check failed |
@@ -148,8 +146,8 @@ Events marked *(Planned)* are not yet emitted; see §8.
 | `oauth_grant_approved` | `INFO` | `user_id`, `client_id`, `grant_id`, `path_prefix`, `read_only` | User approved vault consent form |
 | `oauth_grant_denied` | `INFO` | `user_id`, `client_id` | User denied vault consent form |
 | `oauth_token_issued` | `INFO` | `user_id`, `client_id`, `grant_id`, `grant_type` | Access (+ optional refresh) token issued via `authorization_code` or `refresh_token` |
-| `oauth_token_failed` *(Planned)* | `WARN` | `client_id`, `grant_type`, `error`, `reason` | Token endpoint rejected a request. `error` is the RFC 6749 code (`invalid_request`, `invalid_client`, `invalid_grant`, `unsupported_grant_type`); `reason` ∈ `{pkce_mismatch, code_unknown, code_expired, redirect_mismatch, client_mismatch, refresh_unknown, refresh_expired, malformed}`. Replays and reuse use the dedicated events below instead |
-| `oauth_grant_revoked` | `INFO` | `user_id`, `grant_id`, `via`, `client_id` (optional) | Grant revoked via `revocation_endpoint`, `portal`, or `admin_cli` |
+| `oauth_token_failed` | `WARN` | `client_id`, `grant_type`, `error`, `reason` | Token endpoint rejected a request. `error` is the RFC 6749 code (`invalid_request`, `invalid_client`, `invalid_grant`, `invalid_scope`, `invalid_target`, `unsupported_grant_type`); `reason` ∈ `{malformed, unknown_client, unsupported_grant_type, code_unknown, code_expired, client_mismatch, redirect_mismatch, pkce_mismatch, target_mismatch, scope_invalid, account_inactive, vault_missing, refresh_unknown, refresh_revoked, refresh_expired, grant_expired}`; `grant_type` ∈ `{authorization_code, refresh_token, other}` or empty. `client_id` is empty for `unknown_client` (an unregistered value is attacker-controlled). Replays and reuse use the dedicated events below instead |
+| `oauth_grant_revoked` | `INFO` | `user_id`, `grant_id`, `via`, `client_id` (optional), `tokens_revoked` (`admin_cli` only) | Grant revoked via `revocation_endpoint`, `portal`, or `admin_cli` |
 | `oauth_code_replay` | `WARN` | `client_id`, `grant_id`, `tokens_revoked` | Already-redeemed authorization code presented again; whole grant revoked |
 | `oauth_refresh_reuse` | `WARN` | `user_id`, `client_id`, `grant_id`, `tokens_revoked` | Rotated refresh token replayed outside retry grace window; whole grant revoked |
 
@@ -181,16 +179,16 @@ Every `admin_*` event (and `admin_command_failed`) additionally carries operator
 | `admin_migrate_up` | `INFO` | `from_version`, `to_version`, `applied_count`, `from_storage_format`, `to_storage_format`, `duration_ms` | `davd admin migrate up` |
 | `auto_migrate_up` | `INFO` | *(same as `admin_migrate_up`, without `actor_*`)* | Startup migration applied under `auto_migrate: true` |
 | `admin_rotate_key` | `INFO` | `data_dir`, `old_key_fingerprint`, `new_key_fingerprint` | `davd admin rotate-key`. Fingerprint = first 16 hex chars of `SHA-256("davd-key-fingerprint\x00" ‖ key)`; non-secret, lets responders confirm which key a backup or host holds |
-| `admin_command_failed` *(Planned)* | `WARN` | `command`, `error` | A mutating `davd admin` command (`users disable`/`enable`/`delete`, `tokens revoke`/`revoke-grant`, `quota set`, `reconcile`, `restore`, `migrate up`, `rotate-key`) failed after argument validation. `command` is the fixed subcommand path (e.g. `users disable`), never raw argv |
+| `admin_command_failed` | `WARN` | `command`, `error` | A mutating `davd admin` command (`users disable`/`enable`/`delete`, `tokens revoke`/`revoke-grant`, `quota set`, `reconcile`, `restore`, `migrate up`, `rotate-key`) exited with an operational error (exit code `1`; usage errors exit `2` and are not audited). `command` is the fixed subcommand path (e.g. `users disable`), never raw argv; `error` is the command's final `stderr` error line |
 
 ### 3.6 Durable Admin Audit Trail (`audit_events`)
 
 `davd admin` runs in its own process, so its `stderr` audit records do not reach the server's log stream (e.g. `docker exec` output is not part of the container log). To keep invariant 1:
 
-- **Schema**: SQLite table `audit_events(id INTEGER PRIMARY KEY, occurred_at TEXT NOT NULL, event TEXT NOT NULL, level TEXT NOT NULL, attrs_json TEXT NOT NULL, emitted_at TEXT)`, added by a forward migration.
-- **Writers**: Only `davd admin` commands write rows (server-originated events are already on the server stream). Each mutating command emits the event on `stderr` **and** inserts a row. Where the mutation itself is a SQLite write (`users`, `tokens`, `quota`), the row is inserted in the same transaction so the change and its audit record commit atomically. `restore` writes its row into the restored database after the swap; `migrate up` writes after migrations apply. If the table does not exist (database schema older than the binary, e.g. `backup` against an unmigrated database), the command emits on `stderr` only.
-- **Re-emission**: The server drains rows `WHERE emitted_at IS NULL ORDER BY id` at startup and on each `auth_epoch` poll tick (≤ 1 s), emits each as a normal audit record with the stored `level`, `event`, and attributes plus `source="admin_cli"` and `occurred_at`, increments `davd_audit_events_total`, then sets `emitted_at`. Events from offline commands (`reconcile`, `restore`, `migrate up`, `rotate-key`) are therefore emitted when the server next starts.
-- **Retention**: Rows with `emitted_at` older than 90 days are deleted by the daily maintenance job.
+- **Schema**: SQLite table `audit_events(id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at INTEGER NOT NULL, event TEXT NOT NULL, level TEXT NOT NULL, attrs_json TEXT NOT NULL, emitted_at INTEGER)` (migration `00005`; timestamps are Unix milliseconds).
+- **Writers**: Only `davd admin` writes rows (server-originated events are already on the server stream). The admin logger wraps its handler so every `audit=true` record it emits—including `reconcile_completed` and `oauth_grant_revoked` (`via=admin_cli`) produced inside admin commands—is written to `stderr` **and** inserted into `audit_events` with its attributes (including `actor_*`). The insert happens immediately after the mutation commits, on a separate connection; if it fails, the command still reports its result and writes a `WARN` to `stderr`. `restore` writes its row into the restored database after the swap; `migrate up` writes after migrations apply. If the database does not exist or predates the `audit_events` migration (e.g. `backup` against an unmigrated database), the event is emitted on `stderr` only; the CLI never creates a database to hold an audit row.
+- **Re-emission**: The server drains rows `WHERE emitted_at IS NULL ORDER BY id` at startup and every `auth_epoch` poll interval (`1 s`), emits each as a normal audit record with the stored `level`, `event`, and attributes plus `source="admin_cli"` and `occurred_at`, increments `davd_audit_events_total`, then sets `emitted_at`. Delivery is at-least-once: a row whose `emitted_at` update fails is emitted again on the next drain. Events from offline commands (`reconcile`, `restore`, `migrate up`, `rotate-key`) are therefore emitted when the server next starts.
+- **Retention**: Rows with `emitted_at` older than 90 days are deleted daily by the same relay worker.
 - **Attributes** stored in `attrs_json` obey §2.4 exactly as log attributes do.
 
 ---
@@ -204,8 +202,6 @@ Every `admin_*` event (and `admin_command_failed`) additionally carries operator
 - Served exclusively at `GET /metrics` on `metrics_listen` with `ReadHeaderTimeout: 10s`, `WriteTimeout: 15s`, `IdleTimeout: 60s`, and `MaxHeaderBytes: 16 KiB` (see [DEPLOYMENT.md](./DEPLOYMENT.md) §4.1).
 
 ### 4.2 Complete Metric Catalog
-
-Metrics marked *(Planned)*, and planned label changes, are tracked in §8.
 
 **Shared label enumerations**:
 
@@ -229,7 +225,7 @@ Metrics marked *(Planned)*, and planned label changes, are tracked in §8.
 | --- | --- | --- | --- |
 | `davd_http_requests_total` | Counter | `handler`, `method`, `status` | Total HTTP/WebDAV requests |
 | `davd_http_request_duration_seconds` | Histogram | `handler`, `method`, `status_class` | Request latency. `status_class` (not `status`) keeps series count bounded (5 handlers × 14 methods × 5 classes × 16 buckets worst case, far fewer in practice). Buckets span fast auth/`PROPFIND` hot paths through multi-minute transfers: `[0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 300]` |
-| `davd_http_requests_in_flight` *(Planned)* | Gauge | `handler` | Currently active requests (tracks transfer load and shutdown drain) |
+| `davd_http_requests_in_flight` | Gauge | `handler` | Currently active requests (tracks transfer load and shutdown drain) |
 | `davd_bytes_uploaded_total` | Counter | *(none)* | Total bytes received via `PUT` request bodies on `handler="dav"` |
 | `davd_bytes_downloaded_total` | Counter | *(none)* | Total bytes written via `GET` responses on `handler="dav"` (portal assets and probes excluded) |
 
@@ -237,30 +233,30 @@ Metrics marked *(Planned)*, and planned label changes, are tracked in §8.
 
 | Metric | Type | Labels (Bounded) | Description |
 | --- | --- | --- | --- |
-| `davd_auth_total` | Counter | `method`, `outcome` | Auth attempts. `method` ∈ `{app_password, oauth_bearer, oauth_token, session}`; `outcome` ∈ `{success, failure, stale, forbidden, rate_limited}` |
-| `davd_rate_limited_total` *(Planned)* | Counter | `limiter` | Requests rejected with `429` by limiter (`ip`, `principal`, `auth_failure_ip`, `auth_failure_key`, `oauth_register`, `concurrency`) |
-| `davd_audit_events_total` *(Planned)* | Counter | `event` | Audit events emitted, by `event` name (§3; ~42 values plus `other`). Includes `davd admin` events re-emitted from `audit_events` (§3.6) |
+| `davd_auth_total` | Counter | `method`, `outcome` | Auth attempts. `method` ∈ `{app_password, oauth_bearer, oauth_token, session}`; `outcome` ∈ `{success, failure, stale, forbidden, rate_limited}`; any other value is recorded as `other` |
+| `davd_rate_limited_total` | Counter | `limiter` | Requests rejected with `429` by limiter (`ip`, `principal`, `auth_failure_ip`, `auth_failure_key`, `oauth_register`, `concurrency`; all pre-initialized to `0`). Each limiter tags the request and `AccessLog` records the metric |
+| `davd_audit_events_total` | Counter | `event` | Audit events emitted, by `event` name (§3; 42 values plus `other`, all pre-initialized to `0` so `increase()` alerts fire on the first occurrence). Includes `davd admin` events re-emitted from `audit_events` (§3.6) |
 | `davd_jwks_ready` | Gauge | *(none)* | `1` once initial OIDC discovery & JWKS warm-up has succeeded; `0` beforehand |
 | `davd_jwks_fetch_errors_total` | Counter | *(none)* | Total failed upstream OIDC/JWKS fetches |
 | `davd_jwks_rate_limited_refetches_total` | Counter | *(none)* | Total unknown-`kid` JWKS refetch attempts suppressed by the 1-minute cooldown |
 | `davd_revalidation_total` | Counter | `outcome` | Background revalidation outcomes for users with active App Passwords or OAuth grants (`success`, `invalid_grant`, `group_removed`, `error`) |
 | `davd_revalidation_lagging_users` | Gauge | *(none)* | Active-credential users whose last confirmed revalidation is `> 2 h` old (early warning before 24 h fail-closed cutoff) |
 | `davd_revalidation_stale_users` | Gauge | *(none)* | Active-credential users whose last confirmed revalidation is `> 24 h` old (credentials currently rejected with `401`) |
-| `davd_auth_epoch_poll_errors_total` *(Planned)* | Counter | *(none)* | Failed 1-second `auth_epoch` SQLite polls |
+| `davd_auth_epoch_poll_errors_total` | Counter | *(none)* | Failed 1-second `auth_epoch` SQLite polls |
 
 #### Storage, Locks & Quotas
 
 | Metric | Type | Labels (Bounded) | Description |
 | --- | --- | --- | --- |
 | `davd_active_locks` | Gauge | *(none)* | Current active non-expired WebDAV locks across all roots |
-| `davd_storage_rejections_total` *(Planned)* | Counter | `reason` | Writes rejected with `507`, by `reason` ∈ `{quota, disk_floor, xattr_limit}`. Separates expected user quota exhaustion from operator-actionable disk pressure |
-| `davd_data_dir_free_ratio` *(Planned)* | Gauge | *(none)* | Free fraction (`0`–`1`) of the filesystem backing `data_dir`, from `statfs` at scrape time (`f_bavail / f_blocks`); the write floor is `0.01` |
+| `davd_storage_rejections_total` | Counter | `reason` | WebDAV storage operations rejected with `507`, by `reason`: `quota` (user/share quota), `disk_floor` (1% free-space/inode floor, `ENOSPC`, `EDQUOT`), `xattr_limit` (3 KiB dead-property cap). Separates expected user quota exhaustion from operator-actionable disk pressure |
+| `davd_data_dir_free_ratio` | Gauge | *(none)* | Free fraction (`0`–`1`) of the filesystem backing `data_dir`, from `statfs` at scrape time (`f_bavail / f_blocks`); the write floor is `0.01` |
 | `davd_quota_used_bytes_total` | Gauge | *(none)* | Aggregate committed bytes across all tracked user and share accounts |
 | `davd_quota_reserved_bytes_total` | Gauge | *(none)* | Aggregate in-flight reserved bytes across all accounts |
 | `davd_quota_accounts_total` | Gauge | *(none)* | Total tracked user and share quota accounts |
 | `davd_quota_top_account_used_bytes` | Gauge | `rank`, `kind` | Committed bytes for top `10` highest-usage accounts (`rank` ∈ `1..10`, `kind` ∈ `{user, share}`) |
-| `davd_reconcile_last_success_timestamp_seconds` *(Planned)* | Gauge | *(none)* | Unix timestamp of last successful quota/NFC reconciliation |
-| `davd_reconcile_non_nfc_paths` *(Planned)* | Gauge | *(none)* | Non-NFC filenames detected during the most recent reconciliation |
+| `davd_reconcile_last_success_timestamp_seconds` | Gauge | *(none)* | Unix timestamp of the server's last successful quota/NFC reconciliation (absent until the startup reconciliation completes) |
+| `davd_reconcile_non_nfc_paths` | Gauge | *(none)* | Non-NFC filenames detected during the most recent reconciliation |
 
 ---
 
@@ -352,35 +348,10 @@ Changes to `internal/audit/`, `internal/server/metrics.go`, `internal/server/mid
    - `stdout`/`stderr` separation (command output vs `audit=true` logs), exit codes (`0`/`1`/`2`/`3`), and `actor_*` attribution on admin events.
    - `davd.lock` enforcement on offline-only commands (`reconcile`, `migrate up`, `restore`, `rotate-key`).
    - `auth_epoch` cache invalidation for online mutations (`users disable/delete`, `tokens revoke`, `tokens revoke-grant`).
-   - Mutating commands insert an `audit_events` row atomically with the mutation; failures emit `admin_command_failed`; the server re-emits undelivered rows exactly once with `source="admin_cli"` and `occurred_at`.
+   - Mutating commands insert an `audit_events` row carrying `actor_*`; operational failures emit `admin_command_failed`; the server re-emits undelivered rows with `source="admin_cli"` and `occurred_at` and does not re-emit rows already marked emitted.
 
 ---
 
-## 8. Implementation Status & Planned Work
+## 8. Implementation Status
 
-This is the authoritative list of gaps between §1–§7 and the current code. Remove items as they land.
-
-**Logging**
-- `log_level` / `log_format` config keys (§2.1).
-- `server.ContextHandler`, and removal of explicit `request_id` / `client_ip` arguments from `internal/auth/middleware.go` and `AccessLog` (§2.2).
-- Access log: `user_id` / `auth_method` for portal `session` requests; `auth_method` currently emits `oauth` instead of `oauth_bearer`; `abort_reason`; status-based levels and `200` probe suppression (all currently `INFO`); `stack` in `Recoverer` (§2.3).
-
-**Audit**
-- `login_userinfo_failed`, `login_group_denied`, and `login_stepup_not_fresh` currently log raw `sub` instead of the canonical `user_id` (§3.2, §2.4).
-- New events: `user_provisioned`, `oauth_token_failed`, `admin_command_failed` (§3.2, §3.3, §3.5).
-- `actor_uid` / `actor_user` / `hostname` on admin events; key fingerprints on `admin_rotate_key` (§3.5).
-- `audit_events` table, transactional admin writes, server re-emission, and retention (§3.6).
-
-**Metrics**
-- `handler` label on HTTP metrics, `status_class` on the duration histogram, and the wider bucket set (currently `prometheus.DefBuckets`) (§4.2).
-- Byte counters restricted to `handler="dav"` (currently count every `GET`/`PUT`).
-- `davd_auth_total`: `oauth_bearer` method value (currently `oauth`); update the stale `oidc_bearer` help text and test fixture.
-- New metrics: `davd_http_requests_in_flight`, `davd_rate_limited_total`, `davd_audit_events_total`, `davd_auth_epoch_poll_errors_total`, `davd_storage_rejections_total`, `davd_data_dir_free_ratio`, `davd_reconcile_last_success_timestamp_seconds`, `davd_reconcile_non_nfc_paths`.
-- `davd_revalidation_total` help text still says "active app passwords" only.
-
-**Admin CLI**
-- `deleted_at` / `purge_after` in `users show`; `GRANT_ID` column and `tokens revoke-grant` (§6.2).
-- `rotate-key` must acquire `davd.lock` (currently runs online) (§6.2).
-
-**Verification**
-- Spec/code drift tests (§7.1).
+Every capability in §1–§7 is implemented; there is no outstanding planned work. Changes that leave part of this contract unimplemented MUST list the gap here (and mark the affected rows *(Planned)*) until it lands. The drift tests in §7.1 fail when documented event or metric names and the code disagree.

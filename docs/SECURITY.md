@@ -188,7 +188,7 @@ Each row lists the controls that are implemented today. The last column states t
 ## 5. Supply-Chain, Build & Dependency Security
 
 1. **Minimal dependency surface**: Prefer Go standard library (`os.Root`, `crypto/hkdf`, `http.CrossOriginProtection`, `log/slog`) and small, audited libraries; avoid broad frameworks.
-2. **Exact Go toolchain & vulnerability scanning**: `go.mod` pins an exact Go patch release via `toolchain`, kept on the latest patch; CI installs Go from `go.mod` and runs `govulncheck ./...` on every pull request, merge-queue run, and push to `main`. Patch Go promptly when stdlib CVEs ship.
+2. **Exact Go toolchain & vulnerability scanning**: `go.mod` pins an exact Go patch release via `toolchain`, kept on the latest patch; CI installs Go from `go.mod` and runs `govulncheck ./...` on every pull request, merge-queue run, and push to `main` as an advisory (non-required) job. Patch Go promptly when stdlib CVEs ship.
 3. **Pinned CI actions & dependency updates**: All GitHub Actions are pinned via `gh actions-lock --verify`; Dependabot monitors Go modules, GitHub Actions, and Docker base images.
 4. **Vendored fork CVE monitoring**: `.github/workflows/upstream-webdav-diff.yml` diffs `internal/dav/webdav` against `golang.org/x/net` weekly and files/updates a tracking issue whenever upstream commits land (compensating for `govulncheck` not scanning vendored copies).
 5. **Static analysis & fuzzing**: `gosec`, `bidichk`, `bodyclose`, `sqlclosecheck`, `rowserrcheck`, and `nolintlint` run in CI alongside a 20-second run of every Go fuzz target, which cover the untrusted-input parsers listed in [TESTING.md](./TESTING.md) §5.

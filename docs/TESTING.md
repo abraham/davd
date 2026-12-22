@@ -37,11 +37,11 @@ This document specifies `davd`'s testing philosophy, CI quality gates, build-tag
 
 ## 2. CI Pipeline & Quality Gates (`.github/workflows/ci.yml`)
 
-Every pull request, push to `main`, and merge-group run executes seven parallel jobs gated by a single `ci-required` aggregator (which fails if any upstream job fails, cancels, or skips):
+Every pull request, push to `main`, and merge-group run executes seven parallel jobs gated by a single `ci-required` aggregator (which fails if any upstream job fails, cancels, or skips), plus an advisory `govulncheck` job outside the gate:
 
 ```text
 push / PR / merge_group
-  ├── lint         (actions-lock, gofmt, go mod tidy/verify, go vet, golangci-lint v2 [default + davdtest + davddev], govulncheck)
+  ├── lint         (actions-lock, gofmt, go mod tidy/verify, go vet, golangci-lint v2 [default + davdtest + davddev])
   ├── test         (strace install, go test -race -shuffle=on, davdtest tests, static amd64/arm64 build + stub-absence check)
   ├── test-arm64   (same race/shuffle suite on a native ubuntu-24.04-arm runner)
   ├── perf         (non-race timing & heap assertions, §4.2)
@@ -52,6 +52,8 @@ push / PR / merge_group
         │
         ▼
    ci-required  (branch protection gate)
+
+  govulncheck      (advisory; not a ci-required dependency)
 ```
 
 Supported test platforms: Linux (`ubuntu-latest` amd64 and `ubuntu-24.04-arm` arm64) on a filesystem with `user.*` xattr support. macOS is supported for local iteration only; Linux-only tests (`*_linux_test.go`) do not run there.
@@ -66,7 +68,7 @@ Supported test platforms: Linux (`ubuntu-latest` amd64 and `ubuntu-24.04-arm` ar
   - Quality, logging & testing hygiene: `gocritic`, `revive`, `misspell`, `predeclared`, `sloglint`, `loggercheck`, `nolintlint` (`require-explanation`, `require-specific`), `thelper`, `usetesting`, `modernize`, `intrange`, `usestdlibvars`.
   - Excluded from linting/formatting: `.agents/` and vendored `internal/dav/webdav/` (which preserves upstream style to keep diffs minimal).
   - Run three times: once for the default production build, once with `--build-tags=davdtest ./cmd/davd/...`, and once with `--build-tags=davddev ./cmd/davd/...`.
-- **Vulnerability scanning**: `govulncheck ./...` runs against the pinned `go.mod` toolchain; vendored `internal/dav/webdav/` is covered separately by `.github/workflows/upstream-webdav-diff.yml` (see [WEBDAV.md](./WEBDAV.md) §8.1).
+- **Vulnerability scanning (`govulncheck` job)**: `govulncheck ./...` runs against the pinned `go.mod` toolchain in its own job, which is deliberately **not** a `ci-required` dependency. New advisories, usually Go standard-library CVEs fixed by bumping `toolchain` in `go.mod` (which Dependabot does not do), show up as a failed check without blocking unrelated PRs. Treat a failure as a prompt to bump the toolchain or dependency. Vendored `internal/dav/webdav/` is covered separately by `.github/workflows/upstream-webdav-diff.yml` (see [WEBDAV.md](./WEBDAV.md) §8.1).
 - **Module hygiene**: `go mod tidy -diff` and `go mod verify` fail the job if `go.mod`/`go.sum` are untidy or module contents do not match `go.sum`.
 - **Test-file lint exclusions**: `errcheck`, `gosec`, `noctx`, and `bodyclose` are disabled for `_test.go`. The cleanup and leak rules in §8.1 are therefore enforced by review and `goleak`, not by the linter.
 

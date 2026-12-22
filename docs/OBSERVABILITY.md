@@ -119,7 +119,7 @@ Every audit entry is emitted with `msg="audit event"`, `audit=true`, and `event=
 | `revalidation_success` | `INFO` | `user_id` | Hourly background IdP refresh + group snapshot update succeeded |
 | `revalidation_invalid_grant` | `INFO` | `user_id` | IdP returned `invalid_grant`; user disabled and all tokens invalidated |
 | `revalidation_group_removed` | `INFO` | `user_id`, `idp_error` (only when the IdP refused the refresh) | User no longer belongs to `required_group`, or the IdP answered the refresh with `access_denied` (Pocket ID: removed from the client's allowed groups); user disabled immediately |
-| `revalidation_error` | `WARN` | `user_id`, `stage` / `error` | Transient IdP refresh failure or refresh-token decryption failure |
+| `revalidation_error` | `WARN` | `user_id`, `stage` / `error` | Transient IdP refresh failure, refresh-token decryption failure, or failure to store a rotated refresh token (`stage=store_refresh_token`) |
 | `revalidation_userinfo_error` | `WARN` | `user_id`, `error` | `userinfo` fetch failed during revalidation (falls back to existing groups until 24 h staleness) |
 
 ### 3.2 Browser Portal & OIDC Login (`/_/*`)
@@ -135,6 +135,7 @@ Every audit entry is emitted with `msg="audit event"`, `audit=true`, and `event=
 | `login_userinfo_failed` | `WARN` | `user_id`, `error` | `userinfo` call failed when groups were absent from ID token |
 | `login_group_denied` | `INFO` | `user_id` | Authenticated IdP user lacked `required_group` |
 | `login_stepup_not_fresh` | `WARN` | `user_id`, `auth_time_present` | Step-up login (`max_age=600`) returned missing or stale `auth_time` |
+| `login_no_refresh_token` | `WARN` | `user_id` | IdP issued no refresh token (e.g. `offline_access` not enabled for the client), so background revalidation cannot run and the user's credentials go stale 24 h after this login |
 
 `user_id` in `login_userinfo_failed`, `login_group_denied`, and `login_stepup_not_fresh` is the canonical hash computed from the validated ID token's `iss` + `sub`; the user may not have a `users` row.
 

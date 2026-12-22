@@ -316,7 +316,7 @@ Every App Password carries:
 Because App Passwords do not present a fresh IdP token on each request, `davd` ties them to the user's live IdP status:
 
 - On every interactive portal login, `davd` persists the user's `groups` snapshot and encrypts the IdP `refresh_token` at rest with AES-256-GCM (keyed via HKDF from `davd.key`, with the user ID bound as additional authenticated data; [SECURITY.md](./SECURITY.md) §3.1).
-- Every **1 hour**, a background worker refreshes each user who has active App Passwords or OAuth grants using `grant_type=refresh_token`, updating `groups_snapshot`, `identity_validated_at`, and any rotated refresh token (an unrotated token is re-encrypted if it is still a legacy ciphertext or sealed under a previous master key). Groups come from the same sources as at login: the `groups` claim of the refreshed ID token (verified for signature, `iss`, `aud`, `exp`, and an unchanged `sub`, per OIDC Core §12.2) if the IdP returns one, otherwise `userinfo` (whose `sub` MUST be present and match).
+- Every **1 hour**, a background worker refreshes each user who has active App Passwords or OAuth grants using `grant_type=refresh_token`, updating `groups_snapshot`, `identity_validated_at`, and any rotated refresh token (an unrotated token is re-encrypted if it is still a legacy ciphertext or sealed under a previous master key). A rotated refresh token is stored as soon as the IdP returns it, before groups are checked, because the IdP has already consumed the old one. If a later step fails, presenting the old token at the next sweep would count as reuse and revoke the grant. Groups come from the same sources as at login: the `groups` claim of the refreshed ID token (verified for signature, `iss`, `aud`, `exp`, and an unchanged `sub`, per OIDC Core §12.2) if the IdP returns one, otherwise `userinfo` (whose `sub` MUST be present and match).
 - **Missing groups are not removal**: If neither source carries a `groups` claim, membership cannot be confirmed, so the attempt counts as a failed revalidation (no offboarding) and the fail-closed staleness window below applies. The exception is a user with no `required_group` configured and an empty `groups_snapshot`, who has nothing to confirm.
 - **Immediate offboarding**: If the refresh fails with `invalid_grant` (user disabled or deleted at the IdP) or `access_denied` (IdP refuses the user, e.g. Pocket ID after removal from the client's allowed groups), or the user is removed from `required_group`, `davd` disables the user and immediately invalidates all caches so App Passwords stop working.
 - **Fail-closed staleness**: If `identity_validated_at` is older than **24 hours** (e.g., prolonged IdP outage or IdP not issuing refresh tokens), App Passwords for that user are rejected with `401 Unauthorized` until the next successful revalidation or interactive login.
@@ -499,10 +499,30 @@ How Pocket ID behavior maps onto `davd`:
 
 - **Redirect URI**: `https://<public_url>/_/callback`
 - **Grant types**: Authorization Code (PKCE `S256`) + Refresh Token
-- **Scopes**: `davd` always requests `openid profile email groups offline_access`. `groups` is needed by providers that release the `groups` claim only for that scope (Pocket ID, Dex); the provider must ignore scopes it does not know rather than reject the request.
+- **Scopes**: `davd` always requests `openid profile email groups offline_access`. `groups` is needed by providers that release the `groups` claim only for that scope (Pocket ID, Dex); the provider must ignore scopes it does not know rather than reject the request. It must honor `offline_access` by issuing a refresh token; otherwise App Passwords and OAuth grants stop working 24 hours after each login (§3.4), and `davd` logs `login_no_refresh_token`.
 - **Signing algorithm (ID tokens)**: One of `RS256`, `RS384`, `RS512`, `ES256`, `ES384`, `ES512`, or `EdDSA`
 - **Refresh-token / offline-session lifetime**: Idle and absolute lifetimes MUST comfortably exceed the 1-hour revalidation interval plus the 24-hour staleness window, and SHOULD be at least as long as the longest App Password / broker grant you intend users to keep (up to 365 days). Otherwise every connected app stops working when the IdP session expires, until the user signs in again (§3.4).
 - **Access tokens**: No particular format is required; `davd` only uses the IdP access token to call `userinfo` during login and revalidation, and never accepts it on `/dav/*`.
 - **Groups**: Included in the `groups` claim of the ID token or returned from `userinfo_endpoint`, and available again on refresh (in the refreshed ID token or `userinfo`); otherwise background revalidation cannot confirm membership and credentials go stale after 24 hours (§3.4). `userinfo` responses must include `sub`.
 - **Step-up**: Honor `max_age=600` and **always** return `auth_time` in ID tokens when `max_age` is requested (OIDC Core §3.1.2.1); step-up logins without it are rejected (§4.1)
 - **Revocation on refresh**: Answer the refresh of a disabled or removed user with `invalid_grant` (or `access_denied`) so `davd` offboards immediately rather than after the 24-hour staleness window.
+
+### 7.3 authentik
+
+Create an **OAuth2/OpenID Provider** and an application bound to it. Under the provider's **Advanced protocol settings**:
+
+| authentik setting | Value | Why |
+| --- | --- | --- |
+| **Client type** | Confidential | `davd` authenticates to the token endpoint with its client secret |
+| **Redirect URIs** | `https://<public_url>/_/callback`, matching mode **Strict** | The only redirect URI `davd` uses |
+| **Signing Key** | An RSA or EC certificate (e.g. the self-signed default) | Without one, authentik signs ID tokens with `HS256`, which `davd` rejects (§7.2) |
+| **Scopes** | `openid`, `email`, `profile`, **and `offline_access`** | authentik silently drops requested scopes that have no mapping on the provider and issues no refresh token without `offline_access`. Background revalidation then cannot run, and every App Password and OAuth grant stops working 24 hours after the user's last portal login (§3.4). `davd` logs `login_no_refresh_token` when this happens |
+| **Include claims in id_token** | On | The default `profile` mapping releases `groups` (group names), so `davd` can read them from the ID token. When this is off, `davd` falls back to `userinfo` |
+| **Refresh Token validity** | Default (`days=30`) or longer | authentik rotates the refresh token on every use, and `davd` refreshes hourly, so the lifetime is effectively sliding |
+
+Set `oidc.issuer` to the issuer that discovery reports, including the trailing slash (e.g. `https://auth.example.com/application/o/<slug>/`).
+
+How authentik behavior maps onto `davd`:
+
+- **Offboarding**: deactivating or deleting a user deletes their tokens, so the next refresh returns `invalid_grant` and `davd` disables the user. authentik does **not** re-evaluate the application's policy bindings on refresh, so removing a user from a group that gates the application doesn't affect existing refresh tokens. Set `required_group` to have `davd` enforce group removal within an hour.
+- **Refresh-token rotation**: with the default *revoke family on reuse* setting, presenting a rotated-out refresh token after the 30-second grace period revokes the whole token family. `davd` stores each rotated token before any other step of revalidation, so this is transparent in normal operation. The same `davd admin restore` caveat as Pocket ID applies (§7.1).

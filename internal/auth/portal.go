@@ -504,6 +504,10 @@ func (p *PortalHandler) handleCallback(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
 			return
 		}
+	} else {
+		// Without a refresh token, background revalidation cannot run, so this user's app
+		// passwords and OAuth grants go stale 24 h after this login (§3.4).
+		audit.Warn(r.Context(), p.logger, audit.EventLoginNoRefreshToken, "user_id", u.ID)
 	}
 	if err := p.store.UpdateUserIdentity(r.Context(), u.ID, groups, now, encRT); err != nil {
 		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)

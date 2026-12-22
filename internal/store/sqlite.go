@@ -505,6 +505,18 @@ func (s *SQLiteStore) UpdateUserIdentity(ctx context.Context, userID string, gro
 	return requireRowsAffected(res)
 }
 
+// SetUserRefreshToken replaces the user's encrypted IdP refresh token only.
+func (s *SQLiteStore) SetUserRefreshToken(ctx context.Context, userID string, refreshTokenEnc []byte) error {
+	if len(refreshTokenEnc) == 0 {
+		return errors.New("set user refresh token: empty ciphertext")
+	}
+	res, err := s.writer.ExecContext(ctx, `UPDATE users SET refresh_token_enc = ? WHERE id = ?`, refreshTokenEnc, userID)
+	if err != nil {
+		return fmt.Errorf("set user refresh token: %w", err)
+	}
+	return requireRowsAffected(res)
+}
+
 // MarkUserDeleted soft-deletes a user, immediately disabling the account and revoking all tokens.
 func (s *SQLiteStore) MarkUserDeleted(ctx context.Context, userID string, deletedAt time.Time) error {
 	ts := deletedAt.UTC().Unix()

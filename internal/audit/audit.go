@@ -20,6 +20,7 @@ const (
 	EventLoginUserInfoFailed       = "login_userinfo_failed"
 	EventLoginGroupDenied          = "login_group_denied"
 	EventLoginStepUpNotFresh       = "login_stepup_not_fresh"
+	EventLoginNoRefreshToken       = "login_no_refresh_token"
 	EventTokenMinted               = "token_minted"
 	EventOAuthClientRegistered     = "oauth_client_registered"
 	EventOAuthGrantApproved        = "oauth_grant_approved"
@@ -62,7 +63,7 @@ var Events = []string{
 	EventAuthFailure, EventAuthStaleIdentity, EventPortalLogin, EventUserProvisioned,
 	EventLoginProviderError, EventLoginExchangeFailed, EventLoginIDTokenInvalid,
 	EventLoginNonceMismatch, EventLoginUserInfoFailed, EventLoginGroupDenied,
-	EventLoginStepUpNotFresh, EventTokenMinted, EventOAuthClientRegistered,
+	EventLoginStepUpNotFresh, EventLoginNoRefreshToken, EventTokenMinted, EventOAuthClientRegistered,
 	EventOAuthGrantApproved, EventOAuthGrantDenied, EventOAuthGrantRevoked,
 	EventOAuthTokenIssued, EventOAuthTokenFailed, EventOAuthCodeReplay, EventOAuthRefreshReuse,
 	EventTokenRevoked, EventVaultCreated, EventVaultDeleted, EventRevalidationSuccess,

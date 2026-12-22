@@ -127,6 +127,9 @@ type Store interface {
 	SetUserDisabled(ctx context.Context, userID string, disabled bool) error
 	SetUserQuota(ctx context.Context, userID string, quotaBytes *int64) error
 	UpdateUserIdentity(ctx context.Context, userID string, groups []string, validatedAt time.Time, refreshTokenEnc []byte) error
+	// SetUserRefreshToken replaces only the encrypted IdP refresh token, leaving
+	// identity_validated_at and groups_snapshot untouched.
+	SetUserRefreshToken(ctx context.Context, userID string, refreshTokenEnc []byte) error
 	MarkUserDeleted(ctx context.Context, userID string, deletedAt time.Time) error
 	PurgeUser(ctx context.Context, userID string) error
 	// PurgeDeletedUser deletes userID only if it is still soft-deleted with deleted_at at or

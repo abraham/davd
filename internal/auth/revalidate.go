@@ -229,6 +229,26 @@ func (r *Revalidator) RevalidateUser(ctx context.Context, u *store.User) error {
 		return err
 	}
 
+	// Persist a rotated refresh token before anything else can fail: the IdP has already
+	// consumed the old one, and presenting it again is reuse, which revokes the grant
+	// (Pocket ID, authentik) and so disables the user at the next sweep. An unrotated token
+	// is re-encrypted if it is still a legacy ciphertext or sealed under the previous key.
+	newRT := tok.RefreshToken
+	if newRT == "" {
+		newRT = refreshToken
+	}
+	if newRT != refreshToken || !encCurrent {
+		encRT, err := r.masterKey.EncryptRefreshToken(u.ID, newRT)
+		if err == nil {
+			err = r.store.SetUserRefreshToken(ctx, u.ID, encRT)
+		}
+		if err != nil {
+			r.statErrors.Add(1)
+			audit.Warn(ctx, r.logger, audit.EventRevalidationError, "user_id", u.ID, "stage", "store_refresh_token", "error", err)
+			return fmt.Errorf("store rotated refresh token: %w", err)
+		}
+	}
+
 	groups, err := r.refreshedGroups(reqCtx, tok, u)
 	if err != nil {
 		r.statErrors.Add(1)
@@ -242,22 +262,7 @@ func (r *Revalidator) RevalidateUser(ctx context.Context, u *store.User) error {
 		return r.disableUser(ctx, u.ID)
 	}
 
-	// Store the rotated refresh token, or re-encrypt an unrotated one that is still a
-	// legacy ciphertext or sealed under the previous master key.
-	var encRT []byte
-	newRT := tok.RefreshToken
-	if newRT == "" {
-		newRT = refreshToken
-	}
-	if newRT != refreshToken || !encCurrent {
-		encRT, err = r.masterKey.EncryptRefreshToken(u.ID, newRT)
-		if err != nil {
-			r.statErrors.Add(1)
-			return fmt.Errorf("encrypt rotated refresh token: %w", err)
-		}
-	}
-
-	if err := r.store.UpdateUserIdentity(ctx, u.ID, groups, r.now().UTC(), encRT); err != nil {
+	if err := r.store.UpdateUserIdentity(ctx, u.ID, groups, r.now().UTC(), nil); err != nil {
 		r.statErrors.Add(1)
 		return err
 	}

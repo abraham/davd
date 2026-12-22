@@ -534,7 +534,7 @@ func TestRevalidationGroupSources(t *testing.T) {
 			ctx := t.Context()
 			idp := newMockOIDCProvider(t)
 			idp.setKeys(pub)
-			tokenResp := map[string]any{"access_token": "at", "token_type": "Bearer", "expires_in": 300}
+			tokenResp := map[string]any{"access_token": "at", "token_type": "Bearer", "expires_in": 300, "refresh_token": "rt-carol-rotated"}
 			if tc.idTokenClaim != nil {
 				tokenResp["id_token"] = signJWT(t, jose.RS256, priv, "reval-k1", "JWT", map[string]any{
 					"iss": idp.srv.URL, "sub": "carol", "aud": "davd",
@@ -583,6 +583,11 @@ func TestRevalidationGroupSources(t *testing.T) {
 			}
 			if !slices.Equal(got.GroupsSnapshot, tc.wantGroups) {
 				t.Errorf("groups snapshot = %v, want %v", got.GroupsSnapshot, tc.wantGroups)
+			}
+			// The IdP consumed the old refresh token, so the rotated one must be kept even
+			// when the rest of revalidation fails; reusing the old one would revoke the grant.
+			if rt, _, err := mk.DecryptRefreshToken(u.ID, got.RefreshTokenEnc); err != nil || rt != "rt-carol-rotated" {
+				t.Errorf("stored refresh token = %q (err %v), want the rotated token", rt, err)
 			}
 		})
 	}

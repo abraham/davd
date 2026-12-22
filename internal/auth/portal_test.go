@@ -1432,6 +1432,10 @@ func TestPortalLoginAuditEventsUseCanonicalUserID(t *testing.T) {
 	if l := got[audit.EventPortalLogin]; len(l) != 2 {
 		t.Errorf("portal_login events = %d, want 2", len(l))
 	}
+	// This IdP issues no refresh token, so each login warns that revalidation cannot run.
+	if n := got[audit.EventLoginNoRefreshToken]; len(n) != 2 || n[0]["user_id"] != wantUserID || n[0]["level"] != "WARN" {
+		t.Errorf("login_no_refresh_token = %v, want two WARN events for %s", n, wantUserID)
+	}
 	if _, err := st.GetUser(t.Context(), wantUserID); err != nil {
 		t.Fatalf("provisioned user not found: %v", err)
 	}

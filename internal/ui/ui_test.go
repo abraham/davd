@@ -228,6 +228,33 @@ func TestRenderVault(t *testing.T) {
 	})
 }
 
+func TestPagesRenderFooter(t *testing.T) {
+	t.Parallel()
+	pages := map[string]func(http.ResponseWriter) error{
+		"account":       func(w http.ResponseWriter) error { return ui.RenderAccount(w, ui.AccountPageData{}) },
+		"vault":         func(w http.ResponseWriter) error { return ui.RenderVault(w, ui.VaultPageData{}) },
+		"oauth consent": func(w http.ResponseWriter) error { return ui.RenderOAuthConsent(w, ui.OAuthConsentData{}) },
+		"oauth error": func(w http.ResponseWriter) error {
+			return ui.RenderOAuthError(w, http.StatusBadRequest, ui.OAuthErrorData{})
+		},
+	}
+	for name, render := range pages {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rec := httptest.NewRecorder()
+			if err := render(rec); err != nil {
+				t.Fatalf("render: %v", err)
+			}
+			body := rec.Body.String()
+			for _, want := range []string{`<a href="https://abrah.am">Abraham Williams</a>`, `<a href="https://github.com/abraham/davd">Source</a>`} {
+				if !strings.Contains(body, want) {
+					t.Errorf("footer missing %s", want)
+				}
+			}
+		})
+	}
+}
+
 func TestStaticHandlerServesAssets(t *testing.T) {
 	t.Parallel()
 

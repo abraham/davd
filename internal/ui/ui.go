@@ -13,11 +13,16 @@ import (
 var content embed.FS
 
 var (
-	accountTmpl      = template.Must(template.ParseFS(content, "templates/account.html"))
-	vaultTmpl        = template.Must(template.ParseFS(content, "templates/vault.html"))
-	oauthConsentTmpl = template.Must(template.ParseFS(content, "templates/oauth_consent.html"))
-	oauthErrorTmpl   = template.Must(template.ParseFS(content, "templates/oauth_error.html"))
+	accountTmpl      = parsePage("templates/account.html")
+	vaultTmpl        = parsePage("templates/vault.html")
+	oauthConsentTmpl = parsePage("templates/oauth_consent.html")
+	oauthErrorTmpl   = parsePage("templates/oauth_error.html")
 )
+
+// parsePage parses a page template together with the shared partials it may reference.
+func parsePage(page string) *template.Template {
+	return template.Must(template.ParseFS(content, page, "templates/footer.html"))
+}
 
 // MintedTokenView holds the one-time plaintext token shown immediately after creation.
 type MintedTokenView struct {

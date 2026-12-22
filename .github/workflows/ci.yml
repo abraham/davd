@@ -56,6 +56,20 @@ jobs:
         with:
           version: v2.15.0
           args: --build-tags=davddev ./cmd/davd/...
+
+  # Advisory only: deliberately not a ci-required dependency, so newly published
+  # advisories (usually fixed by a Go toolchain bump) do not block unrelated PRs.
+  govulncheck:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7.1.0
+        with:
+          go-version-file: go.mod
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
 

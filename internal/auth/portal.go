@@ -1096,11 +1096,12 @@ func (p *PortalHandler) mintToken(w http.ResponseWriter, r *http.Request, sess s
 	}
 
 	plaintext, tok, err := p.appPasswords.Mint(r.Context(), MintAppPasswordRequest{
-		UserID:     sess.UserID,
-		Name:       name,
-		ExpiryDays: expiryDays,
-		ReadOnly:   readOnly,
-		PathPrefix: pathPrefix,
+		UserID:         sess.UserID,
+		Name:           name,
+		ExpiryDays:     expiryDays,
+		ReadOnly:       readOnly,
+		PathPrefix:     pathPrefix,
+		AllowedOrigins: SplitOriginList(r.FormValue("allowed_origins")),
 	})
 	if err != nil {
 		if errors.Is(err, ErrInvalidAppPasswordInput) {
@@ -1120,6 +1121,7 @@ func (p *PortalHandler) mintToken(w http.ResponseWriter, r *http.Request, sess s
 		"key_id", tok.KeyID,
 		"read_only", tok.ReadOnly,
 		"path_prefix", tok.PathPrefix,
+		"allowed_origins", tok.AllowedOrigins,
 	)
 
 	davURL := strings.TrimRight(p.publicURL.String(), "/") + "/dav/home/"
@@ -1577,16 +1579,17 @@ func buildTokenRow(tok *store.AppToken, now time.Time, subPath string) (ui.Token
 		created = tok.CreatedAt.UTC().Format("2006-01-02")
 	}
 	return ui.TokenRow{
-		KeyID:        tok.KeyID,
-		Name:         tok.Name,
-		ReadOnly:     tok.ReadOnly,
-		PathPrefix:   tok.PathPrefix,
-		SubPath:      subPath,
-		CreatedText:  created,
-		LastUsedText: lastUsed,
-		ExpiresText:  tok.ExpiresAt.UTC().Format("2006-01-02"),
-		Status:       status,
-		Active:       active,
+		KeyID:          tok.KeyID,
+		Name:           tok.Name,
+		ReadOnly:       tok.ReadOnly,
+		PathPrefix:     tok.PathPrefix,
+		SubPath:        subPath,
+		CreatedText:    created,
+		LastUsedText:   lastUsed,
+		ExpiresText:    tok.ExpiresAt.UTC().Format("2006-01-02"),
+		Status:         status,
+		Active:         active,
+		AllowedOrigins: tok.AllowedOrigins,
 	}, active
 }
 

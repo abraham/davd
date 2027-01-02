@@ -301,6 +301,15 @@ label.checkbox {
   margin-top: 1.4rem;
 }
 
+.span-all {
+  grid-column: 1 / -1;
+}
+
+.hint {
+  margin: 0.3rem 0 0;
+  font-size: 0.85rem;
+}
+
 input[type="text"], select {
   padding: 0.45rem 0.6rem;
   border-radius: 6px;

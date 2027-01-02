@@ -176,6 +176,8 @@ type MintAppPasswordRequest struct {
 	ExpiryDays int
 	ReadOnly   bool
 	PathPrefix string
+	// AllowedOrigins are browser origins (CORS) the app password may be used from.
+	AllowedOrigins []string
 }
 
 type cachedAppToken struct {
@@ -238,6 +240,10 @@ func (s *AppPasswordService) Mint(ctx context.Context, req MintAppPasswordReques
 	if err := ValidateCredentialScope(normPrefix); err != nil {
 		return "", nil, err
 	}
+	origins, err := normalizeAllowedOrigins(req.AllowedOrigins)
+	if err != nil {
+		return "", nil, err
+	}
 
 	plaintext, keyID, secretHash, err := s.newCredential(appPasswordPrefix)
 	if err != nil {
@@ -246,15 +252,16 @@ func (s *AppPasswordService) Mint(ctx context.Context, req MintAppPasswordReques
 
 	now := s.now().UTC()
 	tok = &store.AppToken{
-		KeyID:      keyID,
-		UserID:     req.UserID,
-		Name:       name,
-		Kind:       store.TokenKindAppPassword,
-		SecretHash: secretHash,
-		ReadOnly:   req.ReadOnly,
-		PathPrefix: normPrefix,
-		ExpiresAt:  now.Add(time.Duration(req.ExpiryDays) * 24 * time.Hour),
-		CreatedAt:  now,
+		KeyID:          keyID,
+		UserID:         req.UserID,
+		Name:           name,
+		Kind:           store.TokenKindAppPassword,
+		SecretHash:     secretHash,
+		ReadOnly:       req.ReadOnly,
+		PathPrefix:     normPrefix,
+		ExpiresAt:      now.Add(time.Duration(req.ExpiryDays) * 24 * time.Hour),
+		CreatedAt:      now,
+		AllowedOrigins: origins,
 	}
 	if err := s.store.CreateAppToken(ctx, tok); err != nil {
 		return "", nil, err
@@ -444,6 +451,8 @@ func (s *AppPasswordService) authenticate(ctx context.Context, parsed ParsedAppP
 		AuthMethod:  method,
 		ReadOnly:    entry.token.ReadOnly,
 		PathPrefix:  entry.token.PathPrefix,
+		// OAuth broker tokens never carry origins, so they are native-client only.
+		AllowedOrigins: slices.Clone(entry.token.AllowedOrigins),
 	}, nil
 }
 

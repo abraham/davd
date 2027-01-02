@@ -274,7 +274,7 @@ func runAdminTokens(ctx context.Context, defaultCfg string, args []string, stdou
 		}
 
 		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(tw, "KEY_ID\tKIND\tGRANT_ID\tUSER_ID\tNAME\tREAD_ONLY\tPATH_PREFIX\tEXPIRES\tREVOKED")
+		fmt.Fprintln(tw, "KEY_ID\tKIND\tGRANT_ID\tUSER_ID\tNAME\tREAD_ONLY\tPATH_PREFIX\tEXPIRES\tREVOKED\tORIGINS")
 		for _, tok := range tokens {
 			revStr := ""
 			if tok.RevokedAt != nil {
@@ -284,9 +284,13 @@ func runAdminTokens(ctx context.Context, defaultCfg string, args []string, stdou
 			if grantStr == "" {
 				grantStr = "-"
 			}
-			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%t\t%s\t%s\t%s\n",
+			originsStr := strings.Join(tok.AllowedOrigins, ",")
+			if originsStr == "" {
+				originsStr = "-"
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%t\t%s\t%s\t%s\t%s\n",
 				tok.KeyID, tok.Kind, grantStr, tok.UserID, tok.Name, tok.ReadOnly, tok.PathPrefix,
-				tok.ExpiresAt.UTC().Format(time.RFC3339), revStr)
+				tok.ExpiresAt.UTC().Format(time.RFC3339), revStr, originsStr)
 		}
 		if err := tw.Flush(); err != nil {
 			fmt.Fprintf(stderr, "write output: %v\n", err)

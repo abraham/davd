@@ -44,6 +44,8 @@ type TokenRow struct {
 	ExpiresText  string
 	Status       string
 	Active       bool
+	// AllowedOrigins lists the browser origins the app password may be used from.
+	AllowedOrigins []string
 }
 
 // GrantRow represents one OAuth app connected to a vault (an access/refresh token family).

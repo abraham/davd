@@ -84,6 +84,9 @@ type AppToken struct {
 	ClientID    string
 	ParentKeyID string
 	UsedAt      *time.Time
+	// AllowedOrigins lists the serialized browser origins (e.g. "https://app.example.com")
+	// this credential may be used from via CORS. Empty means native clients only.
+	AllowedOrigins []string
 }
 
 // OAuthClient is a public client registered via RFC 7591 Dynamic Client Registration.

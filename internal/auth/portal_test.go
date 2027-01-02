@@ -555,6 +555,27 @@ func TestPortalMintBodyLimitAndErrorRedaction(t *testing.T) {
 		}
 	})
 
+	t.Run("invalid web origin is shown to user", func(t *testing.T) {
+		form := url.Values{"name": {"Mac"}, "expiry_days": {"30"}, "path_prefix": {"/home/Docs"}, "allowed_origins": {"https://ok.example https://bad.example/path"}}
+		req := httptest.NewRequest(http.MethodPost, "/account/tokens", strings.NewReader(form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		req.Header.Set("Origin", "https://dav.example.com")
+		req.AddCookie(sessCookie)
+
+		rec := httptest.NewRecorder()
+		portal.ServeHTTP(rec, req)
+		var fc flashCookie
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == flashCookieName {
+				_ = portal.cookies.Decode(flashCookieName, c.Value, &fc)
+			}
+		}
+		if rec.Code != http.StatusSeeOther || !strings.Contains(fc.ErrorMessage, "bad.example/path") {
+			t.Errorf("mint with invalid origin = (%d, %q), want 303 naming the bad origin", rec.Code, fc.ErrorMessage)
+		}
+	})
+
 	t.Run("internal store error is redacted in flash cookie", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodPost, "/account/tokens", strings.NewReader("name=Mac&expiry_days=30&path_prefix=%2Fhome%2FDocs"))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

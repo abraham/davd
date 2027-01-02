@@ -280,7 +280,7 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 	if vaultRec.Code != http.StatusSeeOther {
 		t.Fatalf("create vault POST status = %d, want 303", vaultRec.Code)
 	}
-	mintRec := doPortal(http.MethodPost, "/_/account/tokens", strings.NewReader("name=Finder&expiry_days=90&path_prefix=%2Fhome%2FFinder"), map[string]string{
+	mintRec := doPortal(http.MethodPost, "/_/account/tokens", strings.NewReader("name=Finder&expiry_days=90&path_prefix=%2Fhome%2FFinder&allowed_origins=https%3A%2F%2Fnotes.example.com"), map[string]string{
 		"Content-Type":   "application/x-www-form-urlencoded",
 		"Sec-Fetch-Site": "same-origin",
 		"Origin":         "https://dav.example.com",
@@ -323,6 +323,22 @@ func TestIdentityRevalidationAndPortalOIDCPKCEEndToEnd(t *testing.T) {
 	srv.Handler().ServeHTTP(putRec, putReq)
 	if putRec.Code != http.StatusCreated {
 		t.Fatalf("WebDAV PUT with minted app password = %d, want 201", putRec.Code)
+	}
+
+	// 6b. The web origin entered at mint time is listed on the vault page and lets a
+	//     browser app on that origin use the app password cross-origin.
+	if vaultPage := doPortal(http.MethodGet, "/_/vaults/Finder", nil, nil); !strings.Contains(vaultPage.Body.String(), "<code>https://notes.example.com</code>") {
+		t.Errorf("vault page does not list the app password's web origin")
+	}
+	corsReq := httptest.NewRequest(http.MethodGet, "/dav/home/Finder/from-finder.txt", nil)
+	corsReq.RemoteAddr = "127.0.0.1:12345"
+	corsReq.Header.Set("X-Forwarded-Proto", "https")
+	corsReq.Header.Set("Origin", "https://notes.example.com")
+	corsReq.SetBasicAuth("alice@example.com", mintedPlaintext)
+	corsRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(corsRec, corsReq)
+	if corsRec.Code != http.StatusOK || corsRec.Header().Get("Access-Control-Allow-Origin") != "https://notes.example.com" {
+		t.Errorf("cross-origin GET from allowed origin = %d (ACAO %q), want 200 with ACAO", corsRec.Code, corsRec.Header().Get("Access-Control-Allow-Origin"))
 	}
 
 	// 7. Step-up enforcement on vault token creation: create a vault, advance 11m,

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/abraham/davd/internal/audit"
@@ -91,6 +92,9 @@ func Middleware(publicURL *url.URL, creds CredentialAuthenticator, logger *slog.
 		http.Error(w, http.StatusText(http.StatusTooManyRequests), http.StatusTooManyRequests)
 	}
 
+	// Requests whose Origin is the public origin are same-origin and need no CORS handling.
+	publicOrigin, _ := normalizeOrigin(publicURL.Scheme + "://" + publicURL.Host)
+
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			ci := server.ClientInfoFromContext(r.Context())
@@ -101,6 +105,40 @@ func Middleware(publicURL *url.URL, creds CredentialAuthenticator, logger *slog.
 			clientIP := ""
 			if ci.IP.IsValid() {
 				clientIP = ci.IP.String()
+			}
+
+			// CORS (§3.5). corsOrigin is set only for a valid cross-origin Origin; an opaque
+			// or malformed one (e.g. "null" from sandboxed downloads) is cross-origin but never
+			// granted. Access-Control-Allow-Credentials is never sent, so browsers refuse to
+			// attach cached Basic credentials: a cross-origin request can only authenticate
+			// with a credential the calling page itself holds.
+			rawOrigin := r.Header.Get("Origin")
+			crossOrigin, corsOrigin := false, ""
+			if rawOrigin != "" {
+				norm, err := normalizeOrigin(rawOrigin)
+				if err != nil || norm != publicOrigin {
+					crossOrigin = true
+					if err == nil {
+						corsOrigin = norm
+					}
+				}
+			}
+			if crossOrigin {
+				w.Header().Add("Vary", "Origin")
+			}
+			if corsOrigin != "" {
+				h := w.Header()
+				h.Set("Access-Control-Allow-Origin", corsOrigin)
+				// Preflights never carry credentials, so which credential (and hence which
+				// origins) applies is unknown here; the actual request is checked below.
+				if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+					h.Set("Access-Control-Allow-Methods", corsAllowMethods)
+					h.Set("Access-Control-Allow-Headers", corsAllowHeaders)
+					h.Set("Access-Control-Max-Age", "600")
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				h.Set("Access-Control-Expose-Headers", corsExposeHeaders)
 			}
 
 			authHdr := r.Header.Get("Authorization")
@@ -193,9 +231,34 @@ func Middleware(publicURL *url.URL, creds CredentialAuthenticator, logger *slog.
 				}
 				return
 			}
+			if crossOrigin && (corsOrigin == "" || !slices.Contains(principal.AllowedOrigins, corsOrigin)) {
+				recordAuth(method, "forbidden")
+				audit.Warn(r.Context(), logger, audit.EventAuthOriginDenied,
+					"auth_method", method,
+					"key_id", keyID,
+					"origin", truncateForLog(rawOrigin, 256),
+				)
+				http.Error(w, "This credential is not allowed from origin "+truncateForLog(rawOrigin, 256), http.StatusForbidden)
+				return
+			}
 			recordAuth(method, "success")
 			server.SetLogPrincipal(r.Context(), principal.UserID, principal.AuthMethod)
 			next.ServeHTTP(w, r.WithContext(authz.WithPrincipal(r.Context(), principal)))
 		})
 	}
+}
+
+// CORS response header values for /dav (§3.5): every WebDAV method and request header davd
+// understands, and the response headers WebDAV clients need beyond the CORS-safelisted ones.
+const (
+	corsAllowMethods  = "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, PROPFIND, PROPPATCH, LOCK, UNLOCK"
+	corsAllowHeaders  = "Authorization, Content-Type, Depth, Destination, Overwrite, If, Lock-Token, Timeout, Range, If-Match, If-None-Match, If-Modified-Since, If-Unmodified-Since, If-Range, X-Expected-Entity-Length"
+	corsExposeHeaders = "DAV, ETag, Lock-Token, Content-Range, Accept-Ranges, Location, Allow, Retry-After, WWW-Authenticate"
+)
+
+func truncateForLog(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
 }

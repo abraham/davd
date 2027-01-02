@@ -115,6 +115,7 @@
             <td>
               {{if .ReadOnly}}<span class="badge">Read-only</span>{{else}}<span class="badge">Read/Write</span>{{end}}
               {{if .SubPath}}<div><code>{{.SubPath}}</code></div>{{end}}
+              {{if .AllowedOrigins}}<div class="muted">Web: {{range $i, $o := .AllowedOrigins}}{{if $i}}, {{end}}<code>{{$o}}</code>{{end}}</div>{{end}}
             </td>
             <td>{{.CreatedText}}</td>
             <td>{{.LastUsedText}}</td>
@@ -202,6 +203,13 @@
           <input type="checkbox" name="read_only" value="1">
           Read-only access
         </label>
+        <div class="span-all">
+          <label>
+            <span>Allowed web origins <span class="muted">(optional)</span></span>
+            <input type="text" name="allowed_origins" maxlength="2600" autocomplete="off" spellcheck="false" placeholder="e.g. https://notes.example.com" aria-describedby="allowed-origins-help">
+          </label>
+          <p id="allowed-origins-help" class="muted hint">Only for browser-based web apps. Leave empty for desktop, mobile, and other native clients. Separate multiple origins with spaces or commas.</p>
+        </div>
       </div>
       <button type="submit" class="btn btn-primary">Add App Password</button>
     </form>

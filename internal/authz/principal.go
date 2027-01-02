@@ -28,6 +28,8 @@ type Principal struct {
 	AuthMethod  string
 	ReadOnly    bool
 	PathPrefix  string
+	// AllowedOrigins are the browser origins the credential may be used from (CORS).
+	AllowedOrigins []string
 }
 
 type principalKey struct{}

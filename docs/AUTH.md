@@ -310,6 +310,7 @@ Every App Password carries:
 - **Mandatory expiry**: Fixed menu of **30**, **90**, or **365 days** (365-day maximum).
 - **Required `path_prefix`**: MUST be exactly `/home/<vault>` (an existing vault of the user) or `/shared/<share>` (a share the user is currently authorized for). It is set automatically to `/home/<vault>` when created from a vault detail page, restricting WebDAV access strictly to that subtree. Account-wide and sub-folder passwords can no longer be minted; ones created before this rule keep working until they expire or are revoked. This keeps every new credential bound to a unit whose lifecycle `davd` controls (§5.1).
 - **Optional `read_only`**: Restricts the token to read-only WebDAV operations (`GET`, `HEAD`, `OPTIONS`, `PROPFIND`), even on writable homes or shares.
+- **Optional allowed web origins**: Browser origins the token may be used from via CORS; empty (the default) means native clients only (§3.5).
 
 ### 3.4 Background Identity Revalidation & Offboarding
 
@@ -321,6 +322,17 @@ Because App Passwords do not present a fresh IdP token on each request, `davd` t
 - **Immediate offboarding**: If the refresh fails with `invalid_grant` (user disabled or deleted at the IdP) or `access_denied` (IdP refuses the user, e.g. Pocket ID after removal from the client's allowed groups), or the user is removed from `required_group`, `davd` disables the user and immediately invalidates all caches so App Passwords stop working.
 - **Fail-closed staleness**: If `identity_validated_at` is older than **24 hours** (e.g., prolonged IdP outage or IdP not issuing refresh tokens), App Passwords for that user are rejected with `401 Unauthorized` until the next successful revalidation or interactive login.
 - **Staleness visibility**: Because native clients only see a generic `401`, the portal shows a banner on `/_/account` and every vault page whenever the user has active credentials and `identity_validated_at` is older than 2 hours (revalidation runs hourly, so at least one attempt failed): "Your app passwords and connected apps will stop working within N hours … sign in again to keep them active". Operators can alert on the `davd_revalidation_lagging_users` gauge (count of such users; a count rather than a per-user label keeps metric cardinality bounded). The most common cause is an IdP offline-session / refresh-token lifetime shorter than davd's credential lifetimes (§7).
+
+### 3.5 Browser Web Apps (CORS)
+
+An App Password may list **allowed web origins** so that a browser-based app served from one of them can call `/dav/*` directly with `fetch`/`XMLHttpRequest`. Origins are entered when the App Password is created (space- or comma-separated, at most 10) and cannot be changed afterwards; mint a new App Password instead. Leave the list empty for native clients (Finder, Windows, rclone, mobile apps, Home Assistant), which send no `Origin` header.
+
+- **Origin format**: `https://host[:port]` with no path, query, fragment, or userinfo. `http://` is accepted only for loopback hosts (`localhost`, `*.localhost`, `127.0.0.0/8`, `[::1]`) for local development. Origins are stored in their serialized form (lowercase, default port removed); wildcards and `null` are rejected.
+- **Preflight**: A browser sends `OPTIONS` with `Origin` and `Access-Control-Request-Method` but never credentials, so `davd` cannot tell which App Password will follow. It answers every preflight whose `Origin` is a valid origin (as above) with `204` and `Access-Control-Allow-Origin: <origin>`, `Access-Control-Allow-Methods` (all WebDAV methods), `Access-Control-Allow-Headers` (`Authorization`, `Depth`, `Destination`, `Overwrite`, `If`, `Lock-Token`, `Timeout`, `Content-Type`, `Range`, conditional headers, and `X-Expected-Entity-Length`), and `Access-Control-Max-Age: 600`.
+- **Enforcement on the actual request**: When a request carries an `Origin` other than `public_url`'s, `davd` authenticates the credential as usual and then rejects it with `403` (audit event `auth_origin_denied`) unless that exact origin is in the credential's list. This happens before the request reaches WebDAV, so a rejected `PUT`/`DELETE`/`MOVE` has no effect. OAuth broker tokens (§2) and App Passwords with no origins are therefore native-only. An opaque origin (`Origin: null`, e.g. from sandboxed `/dav` downloads) is never allowed and never receives CORS headers.
+- **Response headers**: Responses to valid cross-origin requests, including `401`, `403`, and `429` from this layer, carry `Access-Control-Allow-Origin: <origin>`, `Vary: Origin`, and `Access-Control-Expose-Headers: DAV, ETag, Lock-Token, Content-Range, Accept-Ranges, Location, Allow, Retry-After, WWW-Authenticate`, so the app can read them and tell a wrong password from a network error.
+- **Never credentialed**: `Access-Control-Allow-Credentials` is never sent. The app must put the App Password in the `Authorization` header itself (`fetch(url, {headers: {Authorization: "Basic " + btoa(user + ":" + password)}})`, with the default `credentials` mode). Browsers refuse to attach cached Basic credentials or cookies to a cross-origin request without that header, so the CSRF protections in [SECURITY.md](./SECURITY.md) §4 (Tampering) still hold for every origin.
+- **Not a secret boundary**: The origin list controls which *browser* apps may use a credential; anyone who obtains the App Password itself can still use it from a native client. A browser app typically keeps the password in JavaScript-readable storage, so a cross-site scripting bug in that app exposes it. Prefer read-only, short-lived App Passwords for web apps.
 
 ---
 
@@ -457,7 +469,7 @@ Credential-less `401` probes (standard native WebDAV client discovery) are **nev
 | Status | Meaning |
 | --- | --- |
 | `401 Unauthorized` | Missing credentials, invalid/expired/revoked token, bad checksum, stale (> 24 h) user identity for App Passwords or broker tokens, or a step-up login without a fresh `auth_time` |
-| `403 Forbidden` | Missing trusted `X-Forwarded-Proto: https`, user disabled/deleted, missing `required_group`, cross-origin CSRF rejection, insufficient share/token scope, or a WebDAV operation that would delete/replace a vault root (§5.1) |
+| `403 Forbidden` | Missing trusted `X-Forwarded-Proto: https`, user disabled/deleted, missing `required_group`, cross-origin CSRF rejection, a credential used from a browser origin it does not allow (§3.5), insufficient share/token scope, or a WebDAV operation that would delete/replace a vault root (§5.1) |
 | `429 Too Many Requests` | IP, `key_id`, or principal rate limit exceeded |
 | `503 Service Unavailable` | Portal login or OAuth authorization attempted before initial OIDC discovery / JWKS warm-up has completed (`/dav/*` never depends on the IdP per request) |
 

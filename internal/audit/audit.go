@@ -11,6 +11,7 @@ import (
 const (
 	EventAuthFailure               = "auth_failure"
 	EventAuthStaleIdentity         = "auth_stale_identity"
+	EventAuthOriginDenied          = "auth_origin_denied"
 	EventPortalLogin               = "portal_login"
 	EventUserProvisioned           = "user_provisioned"
 	EventLoginProviderError        = "login_provider_error"
@@ -60,7 +61,7 @@ const OtherEvent = "other"
 // Events lists every declared audit event name. It bounds the event label of
 // davd_audit_events_total and is checked against docs/OBSERVABILITY.md by tests.
 var Events = []string{
-	EventAuthFailure, EventAuthStaleIdentity, EventPortalLogin, EventUserProvisioned,
+	EventAuthFailure, EventAuthStaleIdentity, EventAuthOriginDenied, EventPortalLogin, EventUserProvisioned,
 	EventLoginProviderError, EventLoginExchangeFailed, EventLoginIDTokenInvalid,
 	EventLoginNonceMismatch, EventLoginUserInfoFailed, EventLoginGroupDenied,
 	EventLoginStepUpNotFresh, EventLoginNoRefreshToken, EventTokenMinted, EventOAuthClientRegistered,

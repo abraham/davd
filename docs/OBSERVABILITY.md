@@ -116,6 +116,7 @@ Every audit entry is emitted with `msg="audit event"`, `audit=true`, and `event=
 | --- | --- | --- | --- |
 | `auth_failure` | `WARN` | `auth_method`, `key_id` | Invalid/malformed/expired/revoked credential on `/dav/*` (excludes credential-less `401` probes) |
 | `auth_stale_identity` | `WARN` | `auth_method`, `key_id` | Credential rejected because user's `identity_validated_at` exceeds `24 h` |
+| `auth_origin_denied` | `WARN` | `auth_method`, `key_id`, `origin` | Valid credential used from a browser origin (cross-origin `Origin` header) not in its allowed web origins; answered `403` ([AUTH.md](./AUTH.md) §3.5) |
 | `revalidation_success` | `INFO` | `user_id` | Hourly background IdP refresh + group snapshot update succeeded |
 | `revalidation_invalid_grant` | `INFO` | `user_id` | IdP returned `invalid_grant`; user disabled and all tokens invalidated |
 | `revalidation_group_removed` | `INFO` | `user_id`, `idp_error` (only when the IdP refused the refresh) | User no longer belongs to `required_group`, or the IdP answered the refresh with `access_denied` (Pocket ID: removed from the client's allowed groups); user disabled immediately |
@@ -158,7 +159,7 @@ Every audit entry is emitted with `msg="audit event"`, `audit=true`, and `event=
 | --- | --- | --- | --- |
 | `vault_created` | `INFO` | `user_id`, `vault` | Vault directory created via `POST /_/vaults` |
 | `vault_deleted` | `INFO` | `user_id`, `vault`, `tokens_revoked` | Vault deleted via `POST /_/vaults/{name}/delete` after double-sweep credential revocation |
-| `token_minted` | `INFO` | `user_id`, `key_id`, `name`, `path_prefix`, `read_only`, `expires_at` | New App Password minted in portal |
+| `token_minted` | `INFO` | `user_id`, `key_id`, `name`, `path_prefix`, `read_only`, `allowed_origins`, `expires_at` | New App Password minted in portal |
 | `token_revoked` | `INFO` | `user_id`, `key_id` | App Password revoked by user in portal |
 
 ### 3.5 Storage Maintenance, Upgrades & Admin CLI
@@ -312,7 +313,7 @@ All mutating subcommands emit their audit event on `stderr`, persist it to `audi
 | `users disable <user-id>` | No (online safe) | `Strict` | `admin_user_disable` | Disables account immediately; `auth_epoch` trigger invalidates live server cache within `1 s` |
 | `users enable <user-id>` | No (online safe) | `Strict` | `admin_user_enable` | Re-enables account (and cancels pending 30-day deletion); bumps `auth_epoch` |
 | `users delete <user-id>` | No (online safe) | `Strict` | `admin_user_delete` | Soft-deletes (`deleted_at = now`), disables account, revokes all tokens, bumps `auth_epoch`; purged after 30 days |
-| `tokens list [--user <id>]` | No (online safe) | `Strict` | *(read-only)* | Lists App Passwords & OAuth tokens (`KEY_ID`, `KIND`, `GRANT_ID`, `USER_ID`, `NAME`, `READ_ONLY`, `PATH_PREFIX`, `EXPIRES`, `REVOKED`) |
+| `tokens list [--user <id>]` | No (online safe) | `Strict` | *(read-only)* | Lists App Passwords & OAuth tokens (`KEY_ID`, `KIND`, `GRANT_ID`, `USER_ID`, `NAME`, `READ_ONLY`, `PATH_PREFIX`, `EXPIRES`, `REVOKED`, `ORIGINS`) |
 | `tokens revoke <key-id>` | No (online safe) | `Strict` | `admin_token_revoke` | Revokes one token by `key_id`; bumps `auth_epoch` (`≤ 1 s` server invalidation) |
 | `tokens revoke-grant <grant-id>` | No (online safe) | `Strict` | `oauth_grant_revoked` (`via=admin_cli`) | Revokes an entire OAuth grant family (all access + refresh tokens sharing `grant_id`); bumps `auth_epoch` |
 | `quota set <user-id> <size\|default>` | No (online safe) | `Strict` | `admin_quota_set` | Sets or resets per-user `users.quota_bytes` override (applied immediately on next request via `MountResolver`) |

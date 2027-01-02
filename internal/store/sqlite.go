@@ -966,7 +966,8 @@ func scanUser(sc rowScanner) (*User, error) {
 //nolint:gosec // G101: column list, not a credential
 const appTokenColumns = `key_id, user_id, name, secret_hash, read_only, path_prefix,
 		       expires_at, revoked_at, last_used_at, created_at,
-		       kind, COALESCE(grant_id, ''), COALESCE(client_id, ''), COALESCE(parent_key_id, ''), used_at`
+		       kind, COALESCE(grant_id, ''), COALESCE(client_id, ''), COALESCE(parent_key_id, ''), used_at,
+		       allowed_origins`
 
 type execer interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
@@ -977,13 +978,21 @@ func insertAppToken(ctx context.Context, db execer, tok *AppToken, createdAt tim
 	if kind == "" {
 		kind = TokenKindAppPassword
 	}
+	origins := tok.AllowedOrigins
+	if origins == nil {
+		origins = []string{}
+	}
+	originsJSON, err := json.Marshal(origins)
+	if err != nil {
+		return nil, fmt.Errorf("encode allowed origins: %w", err)
+	}
 	return db.ExecContext(ctx, `
 		INSERT INTO app_tokens (key_id, user_id, name, secret_hash, read_only, path_prefix, expires_at, created_at,
-		                        kind, grant_id, client_id, parent_key_id)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		                        kind, grant_id, client_id, parent_key_id, allowed_origins)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, tok.KeyID, tok.UserID, tok.Name, tok.SecretHash, boolToInt(tok.ReadOnly), tok.PathPrefix,
 		tok.ExpiresAt.UTC().Unix(), createdAt.UTC().Unix(),
-		kind, nullIfEmpty(tok.GrantID), nullIfEmpty(tok.ClientID), nullIfEmpty(tok.ParentKeyID))
+		kind, nullIfEmpty(tok.GrantID), nullIfEmpty(tok.ClientID), nullIfEmpty(tok.ParentKeyID), string(originsJSON))
 }
 
 func nullIfEmpty(v string) any {
@@ -1002,15 +1011,20 @@ func scanAppToken(sc rowScanner) (*AppToken, error) {
 		lastUsedAt  sql.NullInt64
 		createdUnix int64
 		usedAt      sql.NullInt64
+		originsJSON string
 	)
 	err := sc.Scan(
 		&t.KeyID, &t.UserID, &t.Name, &t.SecretHash,
 		&readOnlyInt, &t.PathPrefix, &expiresUnix,
 		&revokedAt, &lastUsedAt, &createdUnix,
 		&t.Kind, &t.GrantID, &t.ClientID, &t.ParentKeyID, &usedAt,
+		&originsJSON,
 	)
 	if err != nil {
 		return nil, err
+	}
+	if err := json.Unmarshal([]byte(originsJSON), &t.AllowedOrigins); err != nil {
+		return nil, fmt.Errorf("decode allowed origins for %s: %w", t.KeyID, err)
 	}
 	if usedAt.Valid {
 		v := time.Unix(usedAt.Int64, 0).UTC()
